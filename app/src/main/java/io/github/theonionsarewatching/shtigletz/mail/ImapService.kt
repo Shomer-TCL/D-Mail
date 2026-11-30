@@ -9,6 +9,12 @@ import javax.mail.Message
 import javax.mail.Session
 import javax.mail.UIDFolder
 import javax.mail.internet.InternetAddress
+import javax.mail.search.BodyTerm
+import javax.mail.search.FromStringTerm
+import javax.mail.search.OrTerm
+import javax.mail.search.RecipientStringTerm
+import javax.mail.search.SearchTerm
+import javax.mail.search.SubjectTerm
 
 class ImapService(
     private val account: MailAccount,
@@ -108,15 +114,43 @@ class ImapService(
         if (total <= 0 || end < 1) return@withFolder Page(emptyList(), total, 1)
         val start = maxOf(1, end - pageSize + 1)
         val msgs = folder.getMessages(start, end)
+        folder.fetch(msgs, envelopeProfile())
+        Page(msgs.map { toEnvelope(folder, it) }.reversed(), total, start)
+    }
 
+    /** Envelope, flags, BODYSTRUCTURE metadata and UID: never body bytes. */
+    private fun envelopeProfile(): FetchProfile {
         val fp = FetchProfile()
         fp.add(FetchProfile.Item.ENVELOPE)
         fp.add(FetchProfile.Item.FLAGS)
         fp.add(FetchProfile.Item.CONTENT_INFO) // BODYSTRUCTURE metadata only
         fp.add(UIDFolder.FetchProfileItem.UID)
-        folder.fetch(msgs, fp)
+        return fp
+    }
 
-        Page(msgs.map { toEnvelope(folder, it) }.reversed(), total, start)
+    /**
+     * Server-side IMAP SEARCH over the WHOLE folder (not just the pages
+     * loaded): subject, sender, To and body text. The server does the
+     * matching; only envelopes of the newest [limit] hits come back.
+     */
+    fun search(query: String, limit: Int = 100): List<Envelope> = withFolder { folder ->
+        val q = query.trim()
+        if (q.isEmpty()) return@withFolder emptyList()
+        val term: SearchTerm = OrTerm(
+            arrayOf(
+                SubjectTerm(q),
+                FromStringTerm(q),
+                RecipientStringTerm(Message.RecipientType.TO, q),
+                BodyTerm(q)
+            )
+        )
+        val hits = folder.search(term)
+            .sortedByDescending { it.messageNumber }
+            .take(limit)
+            .toTypedArray()
+        if (hits.isEmpty()) return@withFolder emptyList()
+        folder.fetch(hits, envelopeProfile())
+        hits.map { toEnvelope(folder, it) }
     }
 
     private fun toEnvelope(folder: IMAPFolder, m: Message): Envelope {

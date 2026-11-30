@@ -123,6 +123,23 @@ class MailDb private constructor(context: Context) :
         return out
     }
 
+    /** Offline search of the cached folder: sender, subject and any cached body. */
+    fun search(accountId: String, folder: String, query: String): List<CachedMessage> {
+        val like = "%" + query.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        val out = ArrayList<CachedMessage>()
+        readableDatabase.query(
+            "messages", null,
+            "accountId=? AND folder=? AND (fromName LIKE ? ESCAPE '\\' OR fromEmail LIKE ? ESCAPE '\\' " +
+                "OR subject LIKE ? ESCAPE '\\' OR bodyPlain LIKE ? ESCAPE '\\')",
+            arrayOf(accountId, folder, like, like, like, like),
+            null, null, "dateMillis DESC"
+        ).use { c -> while (c.moveToNext()) out.add(read(c)) }
+        return out
+    }
+
+    fun messagesByUid(accountId: String, folder: String, uids: Collection<Long>): List<CachedMessage> =
+        uids.mapNotNull { message(accountId, folder, it) }
+
     fun message(accountId: String, folder: String, uid: Long): CachedMessage? {
         readableDatabase.query(
             "messages", null,

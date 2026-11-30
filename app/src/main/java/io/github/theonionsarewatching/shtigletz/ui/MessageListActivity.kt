@@ -9,6 +9,7 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -56,6 +57,9 @@ class MessageListActivity : SoftKeyActivity() {
     private var baseRows: List<MailDb.CachedMessage> = emptyList()
     /** Digits typed on the keypad: filters the list by T9 (sender, address, subject). */
     private val t9 = StringBuilder()
+    /** Search-all-mail mode: the query, and the UIDs the server found for it. */
+    private var searchQuery: String? = null
+    private var searchServerUids: Set<Long> = emptySet()
 
     private val autoRefreshHandler = Handler(Looper.getMainLooper())
     private val autoRefreshRunnable = object : Runnable {
@@ -94,7 +98,10 @@ class MessageListActivity : SoftKeyActivity() {
         updateTitle()
 
         findViewById<Button>(R.id.composeButton).setOnClickListener { compose() }
-        findViewById<Button>(R.id.refreshButton).setOnClickListener { refresh(silent = false) }
+        findViewById<Button>(R.id.refreshButton).setOnClickListener {
+            val q = searchQuery
+            if (q != null) runSearch(q) else refresh(silent = false)
+        }
         findViewById<Button>(R.id.foldersButton).setOnClickListener { pickFolder() }
         findViewById<Button>(R.id.moreButton).setOnClickListener { moreMenu() }
         loadOlder.setOnClickListener { loadOlderPage() }
@@ -140,11 +147,78 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun updateTitle() {
         val who = account.displayName.ifBlank { account.email.substringBefore("@") }
-        titleView.text = getString(R.string.list_title_fmt, who, folder)
+        val q = searchQuery
+        titleView.text = if (q != null) getString(R.string.search_title_fmt, q, folder)
+        else getString(R.string.list_title_fmt, who, folder)
+    }
+
+    // ---- Search all mail (server IMAP SEARCH + offline cache) ----
+
+    /** Server hits plus offline-cache hits, newest first, no duplicates. */
+    private fun searchRows(q: String): List<MailDb.CachedMessage> {
+        val local = db.search(account.id, folder, q)
+        val seen = local.map { it.uid }.toHashSet()
+        val server = db.messagesByUid(account.id, folder, searchServerUids.filter { it !in seen })
+        return (local + server).sortedByDescending { it.dateMillis }
+    }
+
+    private fun searchDialog() {
+        val field = EditText(this).apply {
+            setSingleLine()
+            hint = getString(R.string.search_hint)
+            setText(searchQuery ?: "")
+            setSelection(text.length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.search_title)
+            .setView(field)
+            .setPositiveButton(R.string.search_go) { _, _ ->
+                val q = field.text.toString().trim()
+                if (q.isNotEmpty()) runSearch(q)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        field.requestFocus()
+    }
+
+    private fun runSearch(q: String) {
+        searchQuery = q
+        searchServerUids = emptySet()
+        t9.setLength(0)
+        updateTitle()
+        renderCache(focusFirst = true)   // offline cache hits show at once
+        showStatus(getString(R.string.search_server))
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val found = ImapService(account, folder).search(q)
+                    for (e in found) db.upsertEnvelope(account.id, folder, e)
+                    found.map { it.uid }.toSet()
+                }
+            }
+            if (searchQuery != q) return@launch   // left search meanwhile
+            result.onSuccess { uids ->
+                searchServerUids = uids
+                renderCache(focusFirst = true)
+                showStatus(getString(R.string.search_done_fmt, adapter.itemCount))
+            }.onFailure {
+                showStatus(getString(R.string.search_offline_fmt, adapter.itemCount))
+            }
+        }
+    }
+
+    private fun exitSearch() {
+        searchQuery = null
+        searchServerUids = emptySet()
+        updateTitle()
+        status.visibility = View.GONE
+        renderCache(focusFirst = true)
     }
 
     private fun renderCache(focusFirst: Boolean) {
-        baseRows = db.messages(account.id, folder, Settings.sortUnreadFirst(this))
+        val q = searchQuery
+        baseRows = if (q == null) db.messages(account.id, folder, Settings.sortUnreadFirst(this))
+        else searchRows(q)
         show()
         updateLoadOlderVisibility()
         if (focusFirst) focusFirstRow()
@@ -199,6 +273,7 @@ class MessageListActivity : SoftKeyActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (t9.isNotEmpty()) { eraseT9Digit(); return }
+        if (searchQuery != null) { exitSearch(); return }
         @Suppress("DEPRECATION")
         super.onBackPressed()
     }
@@ -350,14 +425,17 @@ class MessageListActivity : SoftKeyActivity() {
     // ---- More menu ----
 
     private fun moreMenu() {
-        val items = arrayOf(getString(R.string.menu_accounts), getString(R.string.menu_settings))
+        val entries = ArrayList<Pair<String, () -> Unit>>()
+        entries.add(getString(R.string.menu_search) to { searchDialog() })
+        if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
+        entries.add(getString(R.string.menu_accounts) to {
+            startActivity(Intent(this, AccountsActivity::class.java))
+        })
+        entries.add(getString(R.string.menu_settings) to {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        })
         AlertDialog.Builder(this)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> startActivity(Intent(this, AccountsActivity::class.java))
-                    1 -> startActivity(Intent(this, SettingsActivity::class.java))
-                }
-            }
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second() }
             .show()
     }
 

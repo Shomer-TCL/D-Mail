@@ -285,4 +285,14 @@
     <!-- T9 search on the message list -->
     <string name="t9_status_fmt">T9 %1$s: %2$d found. Back erases.</string>
     <string name="t9_none_fmt">T9 %1$s: nothing in this list. Back erases. More &gt; Search all mail looks on the server.</string>
+    <!-- Search all mail -->
+    <string name="menu_search">Search all mail</string>
+    <string name="menu_search_exit">Leave search</string>
+    <string name="search_title">Search all mail in this folder</string>
+    <string name="search_hint">Words, name or address</string>
+    <string name="search_go">Search</string>
+    <string name="search_title_fmt">Search: %1$s (%2$s)</string>
+    <string name="search_server">Searching the server… (saved mail shown first)</string>
+    <string name="search_done_fmt">%1$d found. Back leaves the search.</string>
+    <string name="search_offline_fmt">Offline: %1$d found in saved mail only. Back leaves the search.</string>
 </resources>
