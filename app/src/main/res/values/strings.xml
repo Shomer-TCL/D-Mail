@@ -295,4 +295,12 @@
     <string name="search_server">Searching the server… (saved mail shown first)</string>
     <string name="search_done_fmt">%1$d found. Back leaves the search.</string>
     <string name="search_offline_fmt">Offline: %1$d found in saved mail only. Back leaves the search.</string>
+    <!-- Signatures -->
+    <string name="signature_open">Signatures</string>
+    <string name="signature_pick_account">Signature for which account?</string>
+    <string name="signature_no_account">Add an account first.</string>
+    <string name="signature_title_fmt">Signature: %1$s</string>
+    <string name="signature_hint">e.g. your name and phone. Leave empty for none.</string>
+    <string name="signature_save">Save</string>
+    <string name="signature_saved">Signature saved</string>
 </resources>

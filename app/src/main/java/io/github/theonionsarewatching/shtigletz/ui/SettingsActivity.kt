@@ -233,6 +233,43 @@ class SettingsActivity : SoftKeyActivity() {
 
         findViewById<android.widget.Button>(R.id.keyInfoButton).setOnClickListener { openKeyInfo() }
         updateKeyInfoVisibility()
+        findViewById<android.widget.Button>(R.id.signatureButton).setOnClickListener { pickSignatureAccount() }
+    }
+
+    /** Signatures: choose the account (if more than one), then edit its text. */
+    private fun pickSignatureAccount() {
+        val accounts = AccountStore.list(this)
+        when (accounts.size) {
+            0 -> Toast.makeText(this, R.string.signature_no_account, Toast.LENGTH_SHORT).show()
+            1 -> editSignature(accounts[0].id, accounts[0].email)
+            else -> AlertDialog.Builder(this)
+                .setTitle(R.string.signature_pick_account)
+                .setItems(accounts.map { it.email }.toTypedArray()) { _, i ->
+                    editSignature(accounts[i].id, accounts[i].email)
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun editSignature(accountId: String, email: String) {
+        val field = android.widget.EditText(this).apply {
+            minLines = 3
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            setText(Settings.signature(this@SettingsActivity, accountId))
+            setSelection(text.length)
+            hint = getString(R.string.signature_hint)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.signature_title_fmt, email))
+            .setView(field)
+            .setPositiveButton(R.string.signature_save) { _, _ ->
+                Settings.setSignature(this, accountId, field.text.toString().trimEnd())
+                Toast.makeText(this, R.string.signature_saved, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        field.requestFocus()
     }
 
     override fun onResume() {

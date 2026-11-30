@@ -14,6 +14,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import io.github.theonionsarewatching.shtigletz.FlavorConfig
 import io.github.theonionsarewatching.shtigletz.R
+import io.github.theonionsarewatching.shtigletz.Settings
 import io.github.theonionsarewatching.shtigletz.attach.AttachmentOps
 import io.github.theonionsarewatching.shtigletz.mail.MailAccount
 import io.github.theonionsarewatching.shtigletz.mail.SmtpService
@@ -30,6 +31,8 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_TO = "to"
         const val EXTRA_SUBJECT = "subject"
         const val EXTRA_BODY = "body"
+        /** true = don't add the signature (reopened draft / outbox mail already has it). */
+        const val EXTRA_NO_SIGNATURE = "noSignature"
         private const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
     }
 
@@ -78,7 +81,16 @@ class ComposeActivity : SoftKeyActivity() {
 
         to.setText(intent.getStringExtra(EXTRA_TO) ?: "")
         subject.setText(intent.getStringExtra(EXTRA_SUBJECT) ?: "")
-        body.setText(intent.getStringExtra(EXTRA_BODY) ?: "")
+        val given = intent.getStringExtra(EXTRA_BODY) ?: ""
+        val sig = Settings.signature(this, account.id)
+        if (sig.isNotBlank() && !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false)) {
+            // Signature sits above any quoted text; the cursor stays at the top.
+            val rest = if (given.isEmpty()) "" else "\n\n" + given.trimStart('\n')
+            body.setText("\n\n-- \n$sig$rest")
+            body.setSelection(0)
+        } else {
+            body.setText(given)
+        }
 
         if (FlavorConfig.ATTACHMENTS) {
             attach.visibility = View.VISIBLE

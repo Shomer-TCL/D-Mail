@@ -187,6 +187,9 @@
             android:focusable="true" android:background="@drawable/focus_bg"
             android:minHeight="48dp" />
 
+        <Button android:id="@+id/signatureButton" style="@style/DMail.Button"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/signature_open" />
         <Button android:id="@+id/keyInfoButton" style="@style/DMail.Button"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:visibility="gone"

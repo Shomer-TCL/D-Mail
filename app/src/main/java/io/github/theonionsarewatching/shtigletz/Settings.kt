@@ -72,6 +72,12 @@ object Settings {
     fun viewMode(ctx: Context): String = p(ctx).getString("viewMode", "textimg") ?: "textimg"
     fun setViewMode(ctx: Context, v: String) = p(ctx).edit().putString("viewMode", v).apply()
 
+    /** Per-account signature added under new mail, replies and forwards; "" = none. */
+    fun signature(ctx: Context, accountId: String): String =
+        p(ctx).getString("signature_$accountId", "") ?: ""
+    fun setSignature(ctx: Context, accountId: String, v: String) =
+        p(ctx).edit().putString("signature_$accountId", v).apply()
+
     /** Per account+folder timestamp of the last successful refresh. */
     fun lastRefresh(ctx: Context, accountId: String, folder: String): Long =
         p(ctx).getLong("lastRefresh_${accountId}_$folder", 0L)
