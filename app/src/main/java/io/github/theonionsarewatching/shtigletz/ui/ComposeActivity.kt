@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -56,6 +57,12 @@ class ComposeActivity : SoftKeyActivity() {
     private var draft: MailDb.Pending? = null
     private var inReplyTo = ""
     private var references = ""
+    /** Hold OK in the message body = voice note (attachment flavors only). */
+    private val holdToRecord = HoldToRecord(
+        this,
+        { if (FlavorConfig.ATTACHMENTS && ::bodyField.isInitialized) bodyField else null }
+    ) { path, mime, name -> attachRecording(File(path), mime, name) }
+
     /** What the form held when it opened; Back asks to save only if it changed. */
     private var startState = ""
 
@@ -198,6 +205,28 @@ class ComposeActivity : SoftKeyActivity() {
                 }
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (FlavorConfig.ATTACHMENTS && holdToRecord.dispatch(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onPause() {
+        holdToRecord.cancel()
+        super.onPause()
+    }
+
+    private fun attachRecording(file: File, mime: String, name: String) {
+        val size = file.length()
+        if (attached.sumOf { it.size } + size > MAX_TOTAL_BYTES) {
+            file.delete()
+            Toast.makeText(this, R.string.compose_too_big, Toast.LENGTH_LONG).show()
+            return
+        }
+        attached.add(Attached(name, mime, file, size))
+        refreshAttachedLabel()
+        Toast.makeText(this, getString(R.string.hold_rec_attached_fmt, name), Toast.LENGTH_SHORT).show()
     }
 
     // ---- Drafts and Outbox ----

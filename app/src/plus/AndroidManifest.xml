@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Hold OK in compose records a voice note (attachment flavors only). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <application>
 
         <!-- Share target: "share" a file from a file manager -> compose with it attached. -->
