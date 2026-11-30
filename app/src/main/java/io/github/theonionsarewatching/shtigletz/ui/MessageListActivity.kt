@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
@@ -23,6 +24,7 @@ import io.github.theonionsarewatching.shtigletz.mail.ImapService
 import io.github.theonionsarewatching.shtigletz.mail.MailAccount
 import io.github.theonionsarewatching.shtigletz.mail.MailText
 import io.github.theonionsarewatching.shtigletz.security.AccountStore
+import io.github.theonionsarewatching.shtigletz.util.T9
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +51,11 @@ class MessageListActivity : SoftKeyActivity() {
     private var windowStart: Int? = null
     private var loading = false
     private var pendingLoadOlder = false
+
+    /** Rows before any T9 filter (the folder's cache). */
+    private var baseRows: List<MailDb.CachedMessage> = emptyList()
+    /** Digits typed on the keypad: filters the list by T9 (sender, address, subject). */
+    private val t9 = StringBuilder()
 
     private val autoRefreshHandler = Handler(Looper.getMainLooper())
     private val autoRefreshRunnable = object : Runnable {
@@ -137,9 +144,63 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun renderCache(focusFirst: Boolean) {
-        adapter.submit(db.messages(account.id, folder, Settings.sortUnreadFirst(this)))
+        baseRows = db.messages(account.id, folder, Settings.sortUnreadFirst(this))
+        show()
         updateLoadOlderVisibility()
-        if (focusFirst) list.post { list.getChildAt(0)?.requestFocus() }
+        if (focusFirst) focusFirstRow()
+    }
+
+    private fun focusFirstRow() {
+        list.post {
+            list.scrollToPosition(0)
+            list.post { list.getChildAt(0)?.requestFocus() }
+        }
+    }
+
+    /** Push the current rows (T9-filtered when digits are typed) to the list. */
+    private fun show() {
+        val digits = t9.toString()
+        val rows = if (digits.isEmpty()) baseRows else baseRows.filter {
+            T9.matchesAny(digits, it.fromName, it.fromEmail, it.subject)
+        }
+        adapter.submit(rows)
+        if (digits.isNotEmpty()) {
+            showStatus(
+                if (rows.isEmpty()) getString(R.string.t9_none_fmt, digits)
+                else getString(R.string.t9_status_fmt, digits, rows.size)
+            )
+        }
+    }
+
+    // ---- T9: digit keys filter the list ----
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && event.repeatCount == 0) {
+            t9.append('0' + (keyCode - KeyEvent.KEYCODE_0))
+            show()
+            focusFirstRow()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_DEL && t9.isNotEmpty()) {
+            eraseT9Digit()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun eraseT9Digit() {
+        t9.setLength(t9.length - 1)
+        show()
+        if (t9.isEmpty()) hideStatus()
+        focusFirstRow()
+    }
+
+    /** Back first erases T9 digits, one per press, then leaves as usual. */
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (t9.isNotEmpty()) { eraseT9Digit(); return }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
     }
 
     /** Visible whenever older mail may exist — including before the first
@@ -474,6 +535,8 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun hideStatus() {
+        // A typed T9 filter keeps its status line visible.
+        if (t9.isNotEmpty()) { show(); return }
         status.visibility = View.GONE
     }
 }
