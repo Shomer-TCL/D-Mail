@@ -315,4 +315,17 @@
     <string name="menu_threads_off">Conversation view: turn off</string>
     <string name="thread_row_fmt">[%1$d] %2$s</string>
     <string name="thread_title_fmt">Conversation, %1$d mails (%2$s)</string>
+    <!-- Multi-select / mark all read -->
+    <string name="action_select">Select several…</string>
+    <string name="select_on_fmt">[x] %1$s</string>
+    <string name="select_off_fmt">[ ] %1$s</string>
+    <string name="select_title_fmt">%1$d selected</string>
+    <string name="select_hint">OK ticks or unticks. Hold OK for actions. Back stops selecting.</string>
+    <string name="select_none">Nothing is ticked.</string>
+    <string name="select_all">Tick all shown</string>
+    <string name="select_done">Stop selecting</string>
+    <string name="select_done_fmt">Done for %1$d mails</string>
+    <string name="select_confirm_delete_fmt">Delete %1$d mails for good? This cannot be undone.</string>
+    <string name="menu_mark_all_read">Mark all read (this folder)</string>
+    <string name="mark_all_read_done">All marked read</string>
 </resources>

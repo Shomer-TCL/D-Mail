@@ -231,6 +231,53 @@ class ImapService(
         true
     }
 
+    // ---- Bulk actions (multi-select, mark all read) ----
+
+    private fun byUids(folder: IMAPFolder, uids: Collection<Long>): Array<Message> =
+        folder.getMessagesByUID(uids.toLongArray()).filterNotNull().toTypedArray()
+
+    fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = withFolder(readWrite = true) { folder ->
+        val ms = byUids(folder, uids)
+        if (ms.isNotEmpty()) folder.setFlags(ms, Flags(Flags.Flag.SEEN), seen)
+        true
+    }
+
+    fun setFlaggedBulk(uids: Collection<Long>, flagged: Boolean): Boolean = withFolder(readWrite = true) { folder ->
+        val ms = byUids(folder, uids)
+        if (ms.isNotEmpty()) folder.setFlags(ms, Flags(Flags.Flag.FLAGGED), flagged)
+        true
+    }
+
+    fun moveBulk(uids: Collection<Long>, targetFolder: String): Boolean = withFolder(readWrite = true) { folder ->
+        val ms = byUids(folder, uids)
+        if (ms.isEmpty()) return@withFolder true
+        val dest = folder.store.getFolder(targetFolder)
+        try {
+            folder.moveMessages(ms, dest)
+        } catch (e: Exception) {
+            folder.copyMessages(ms, dest)
+            folder.setFlags(ms, Flags(Flags.Flag.DELETED), true)
+            folder.expunge()
+        }
+        true
+    }
+
+    fun deletePermanentBulk(uids: Collection<Long>): Boolean = withFolder(readWrite = true) { folder ->
+        val ms = byUids(folder, uids)
+        if (ms.isNotEmpty()) {
+            folder.setFlags(ms, Flags(Flags.Flag.DELETED), true)
+            folder.expunge()
+        }
+        true
+    }
+
+    /** Every unread message in the folder, not only the loaded pages. */
+    fun markAllSeen(): Boolean = withFolder(readWrite = true) { folder ->
+        val unread = folder.search(javax.mail.search.FlagTerm(Flags(Flags.Flag.SEEN), false))
+        if (unread.isNotEmpty()) folder.setFlags(unread, Flags(Flags.Flag.SEEN), true)
+        true
+    }
+
     /** Download one attachment part to [dest]. Plus/Pro only. */
     fun fetchAttachmentTo(uid: Long, index: Int, dest: java.io.File): Boolean =
         withFolder { folder ->

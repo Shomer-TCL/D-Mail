@@ -65,6 +65,8 @@ class MessageListActivity : SoftKeyActivity() {
     private var openThread: Set<Long>? = null
     /** UID of each shown conversation row -> all its messages. */
     private var threadOf: Map<Long, List<MailDb.CachedMessage>> = emptyMap()
+    /** Multi-select: chosen UIDs (null = not selecting). */
+    private var selected: MutableSet<Long>? = null
 
     private val autoRefreshHandler = Handler(Looper.getMainLooper())
     private val autoRefreshRunnable = object : Runnable {
@@ -154,7 +156,9 @@ class MessageListActivity : SoftKeyActivity() {
         val who = account.displayName.ifBlank { account.email.substringBefore("@") }
         val q = searchQuery
         val th = openThread
-        titleView.text = if (th != null) getString(R.string.thread_title_fmt, th.size, folder)
+        val sel = selected
+        titleView.text = if (sel != null) getString(R.string.select_title_fmt, sel.size)
+        else if (th != null) getString(R.string.thread_title_fmt, th.size, folder)
         else if (q != null) getString(R.string.search_title_fmt, q, folder)
         else getString(R.string.list_title_fmt, who, folder)
     }
@@ -270,7 +274,14 @@ class MessageListActivity : SoftKeyActivity() {
             }
         }
         if (inThread != null || !Settings.threaded(this) || searchQuery != null) threadOf = emptyMap()
-        adapter.submit(rows)
+        val sel = selected
+        adapter.submit(
+            if (sel == null) rows
+            else rows.map { r ->
+                val on = membersOf(r).all { it in sel }
+                r.copy(subject = getString(if (on) R.string.select_on_fmt else R.string.select_off_fmt, r.subject))
+            }
+        )
         if (digits.isNotEmpty()) {
             showStatus(
                 if (rows.isEmpty()) getString(R.string.t9_none_fmt, digits)
@@ -306,6 +317,7 @@ class MessageListActivity : SoftKeyActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (t9.isNotEmpty()) { eraseT9Digit(); return }
+        if (selected != null) { endSelect(); return }
         if (openThread != null) { closeThread(); return }
         if (searchQuery != null) { exitSearch(); return }
         @Suppress("DEPRECATION")
@@ -414,6 +426,15 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun openMessage(position: Int) {
         val msg = adapter.getItem(position) ?: return
+        val sel = selected
+        if (sel != null) {
+            val members = membersOf(msg)
+            if (members.all { it in sel }) sel.removeAll(members) else sel.addAll(members)
+            updateTitle()
+            show()
+            list.post { list.layoutManager?.findViewByPosition(position)?.requestFocus() }
+            return
+        }
         val group = threadOf[msg.uid]
         if (openThread == null && group != null && group.size > 1) {
             openThread = group.map { it.uid }.toSet()
@@ -475,6 +496,7 @@ class MessageListActivity : SoftKeyActivity() {
         val entries = ArrayList<Pair<String, () -> Unit>>()
         entries.add(getString(R.string.menu_search) to { searchDialog() })
         if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
+        entries.add(getString(R.string.menu_mark_all_read) to { markAllRead() })
         entries.add(
             getString(if (Settings.threaded(this)) R.string.menu_threads_off else R.string.menu_threads_on) to {
                 Settings.setThreaded(this, !Settings.threaded(this))
@@ -498,6 +520,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun showActions(position: Int) {
         val msg = adapter.getItem(position) ?: return
+        if (selected != null) { bulkActions(); return }
         val items = arrayOf(
             if (msg.seen) getString(R.string.action_mark_unread) else getString(R.string.action_mark_read),
             if (msg.flagged) getString(R.string.action_unstar) else getString(R.string.action_star),
@@ -505,7 +528,8 @@ class MessageListActivity : SoftKeyActivity() {
             getString(R.string.action_forward),
             getString(R.string.action_move),
             getString(R.string.action_trash),
-            getString(R.string.action_delete_perm)
+            getString(R.string.action_delete_perm),
+            getString(R.string.action_select)
         )
         AlertDialog.Builder(this)
             .setTitle(msg.subject.ifBlank { msg.fromName })
@@ -518,9 +542,147 @@ class MessageListActivity : SoftKeyActivity() {
                     4 -> moveDialog(msg.uid)
                     5 -> moveToTrash(msg.uid)
                     6 -> confirmDeletePermanent(msg.uid)
+                    7 -> startSelect(msg)
                 }
             }
             .show()
+    }
+
+    // ---- Multi-select and bulk actions ----
+
+    /** The UIDs a shown row stands for (a whole conversation in conversation view). */
+    private fun membersOf(row: MailDb.CachedMessage): List<Long> =
+        threadOf[row.uid]?.map { it.uid } ?: listOf(row.uid)
+
+    private fun startSelect(first: MailDb.CachedMessage) {
+        selected = membersOf(first).toMutableSet()
+        updateTitle()
+        show()
+        showStatus(getString(R.string.select_hint))
+    }
+
+    private fun endSelect() {
+        selected = null
+        status.visibility = View.GONE
+        updateTitle()
+        show()
+    }
+
+    private fun bulkActions() {
+        val sel = selected?.toList() ?: return
+        if (sel.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setMessage(R.string.select_none)
+                .setPositiveButton(R.string.select_done) { _, _ -> endSelect() }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+            return
+        }
+        val items = arrayOf(
+            getString(R.string.action_mark_read), getString(R.string.action_mark_unread),
+            getString(R.string.action_star), getString(R.string.action_unstar),
+            getString(R.string.action_move), getString(R.string.action_trash),
+            getString(R.string.action_delete_perm), getString(R.string.select_all),
+            getString(R.string.select_done)
+        )
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.select_title_fmt, sel.size))
+            .setItems(items) { _, which ->
+                when (which) {
+                    0, 1 -> bulk(sel, local = { u -> db.setSeen(account.id, folder, u, which == 0) }) {
+                        it.setSeenBulk(sel, which == 0)
+                    }
+                    2, 3 -> bulk(sel, local = { u -> db.setFlagged(account.id, folder, u, which == 2) }) {
+                        it.setFlaggedBulk(sel, which == 2)
+                    }
+                    4 -> bulkMoveDialog(sel)
+                    5 -> lifecycleScope.launch {
+                        val trash = withContext(Dispatchers.IO) {
+                            runCatching { ImapService(account).findTrashFolder() }.getOrNull()
+                        }
+                        if (trash != null && trash != folder) bulkMove(sel, trash) else bulkDeleteConfirm(sel)
+                    }
+                    6 -> bulkDeleteConfirm(sel)
+                    7 -> {
+                        selected = (0 until adapter.itemCount).mapNotNull { adapter.getItem(it) }
+                            .flatMap { membersOf(it) }.toMutableSet()
+                        updateTitle(); show()
+                    }
+                    8 -> endSelect()
+                }
+            }
+            .show()
+    }
+
+    /** Change the cache at once, then the server; the list says if the server failed. */
+    private fun bulk(
+        uids: List<Long>,
+        local: (Long) -> Unit,
+        removeLocal: Boolean = false,
+        doneText: String? = null,
+        server: (ImapService) -> Boolean
+    ) {
+        lifecycleScope.launch {
+            if (!removeLocal) { uids.forEach(local); show(); renderCache(focusFirst = false) }
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { server(ImapService(account, folder)) }.getOrDefault(false)
+            }
+            if (ok && removeLocal) uids.forEach(local)
+            endSelect()
+            renderCache(focusFirst = false)
+            Toast.makeText(
+                this@MessageListActivity,
+                if (ok) doneText ?: getString(R.string.select_done_fmt, uids.size) else getString(R.string.action_failed),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun bulkMoveDialog(uids: List<Long>) {
+        lifecycleScope.launch {
+            val folders = withContext(Dispatchers.IO) {
+                runCatching { ImapService(account).listFolders() }.getOrNull()
+            }
+            val targets = folders?.filter { it != folder }
+            if (targets.isNullOrEmpty()) {
+                Toast.makeText(this@MessageListActivity, R.string.folders_error, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            AlertDialog.Builder(this@MessageListActivity)
+                .setTitle(R.string.action_move)
+                .setItems(targets.toTypedArray()) { _, which -> bulkMove(uids, targets[which]) }
+                .show()
+        }
+    }
+
+    private fun bulkMove(uids: List<Long>, target: String) =
+        bulk(uids, local = { db.delete(account.id, folder, it) }, removeLocal = true,
+            doneText = getString(R.string.moved_fmt, target)) { it.moveBulk(uids, target) }
+
+    private fun bulkDeleteConfirm(uids: List<Long>) {
+        AlertDialog.Builder(this)
+            .setMessage(getString(R.string.select_confirm_delete_fmt, uids.size))
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                bulk(uids, local = { db.delete(account.id, folder, it) }, removeLocal = true,
+                    doneText = getString(R.string.deleted)) { it.deletePermanentBulk(uids) }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun markAllRead() {
+        db.setSeenAll(account.id, folder, true)
+        renderCache(focusFirst = false)
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { ImapService(account, folder).markAllSeen() }.getOrDefault(false)
+            }
+            Toast.makeText(
+                this@MessageListActivity,
+                if (ok) R.string.mark_all_read_done else R.string.action_failed,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 
     private fun toggleSeen(uid: Long, seen: Boolean) {
