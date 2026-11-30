@@ -303,4 +303,11 @@
     <string name="signature_hint">e.g. your name and phone. Leave empty for none.</string>
     <string name="signature_save">Save</string>
     <string name="signature_saved">Signature saved</string>
+    <!-- Contacts picker -->
+    <string name="contacts_add_to">To: contacts</string>
+    <string name="contacts_add_cc">Cc: contacts</string>
+    <string name="contacts_type_hint">Type a name on the keypad (T9). OK picks.</string>
+    <string name="contacts_filter_fmt">T9 %1$s: %2$d found. Back erases.</string>
+    <string name="contacts_need_permission">Allow Contacts, then press the button again.</string>
+    <string name="contacts_none">No contacts with an email address on this phone.</string>
 </resources>

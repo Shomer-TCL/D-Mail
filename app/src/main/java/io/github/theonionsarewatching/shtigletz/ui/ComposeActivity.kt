@@ -16,6 +16,7 @@ import io.github.theonionsarewatching.shtigletz.FlavorConfig
 import io.github.theonionsarewatching.shtigletz.R
 import io.github.theonionsarewatching.shtigletz.Settings
 import io.github.theonionsarewatching.shtigletz.attach.AttachmentOps
+import io.github.theonionsarewatching.shtigletz.contacts.ContactEmails
 import io.github.theonionsarewatching.shtigletz.mail.MailAccount
 import io.github.theonionsarewatching.shtigletz.mail.SmtpService
 import io.github.theonionsarewatching.shtigletz.security.AccountStore
@@ -102,6 +103,13 @@ class ComposeActivity : SoftKeyActivity() {
         }
         refreshAttachedLabel()
 
+        findViewById<Button>(R.id.contactsToButton).setOnClickListener {
+            pickContact(to, getString(R.string.contacts_add_to))
+        }
+        findViewById<Button>(R.id.contactsCcButton).setOnClickListener {
+            pickContact(cc, getString(R.string.contacts_add_cc))
+        }
+
         // Soft keys (when enabled): Send / Attach.
         if (FlavorConfig.ATTACHMENTS) {
             setSoftKeys(
@@ -147,6 +155,31 @@ class ComposeActivity : SoftKeyActivity() {
                         Toast.LENGTH_LONG
                     ).show()
                 }
+            }
+        }
+    }
+
+    /** Phone contacts -> T9 picker -> append "Name <addr>" to the field. */
+    private fun pickContact(field: EditText, title: String) {
+        if (!ContactEmails.hasPermission(this)) {
+            requestPermissions(arrayOf(android.Manifest.permission.READ_CONTACTS), 73)
+            Toast.makeText(this, R.string.contacts_need_permission, Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch {
+            val all = withContext(Dispatchers.IO) { ContactEmails.all(this@ComposeActivity) }
+            if (all.isEmpty()) {
+                Toast.makeText(this@ComposeActivity, R.string.contacts_none, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            ContactPickerDialog.show(this@ComposeActivity, title, all) { e ->
+                val addr = if (e.name.isBlank() || e.name == e.email) e.email
+                else "\"" + e.name.replace("\"", "") + "\" <" + e.email + ">"
+                val cur = field.text.toString().trim().trimEnd(',')
+                val next = if (cur.isEmpty()) "$addr, " else "$cur, $addr, "
+                field.setText(next)
+                field.setSelection(next.length)
+                field.requestFocus()
             }
         }
     }

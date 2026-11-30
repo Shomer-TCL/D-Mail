@@ -60,9 +60,9 @@ class SmtpService(private val account: MailAccount) {
         // uses the bare address: a From name that doesn't match the provider's
         // records (e.g. the real Google account name) trips spam filters.
         msg.setFrom(InternetAddress(account.email))
-        msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim()))
+        msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim().trimEnd(',')))
         if (cc.isNotBlank()) {
-            msg.setRecipients(Message.RecipientType.CC, InternetAddress.parse(cc.trim()))
+            msg.setRecipients(Message.RecipientType.CC, InternetAddress.parse(cc.trim().trimEnd(',')))
         }
         msg.subject = subject
         if (attachments.isEmpty()) {

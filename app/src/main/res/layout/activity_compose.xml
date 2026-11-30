@@ -24,6 +24,19 @@
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="@string/hint_cc" android:inputType="textEmailAddress" />
 
+        <LinearLayout
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal">
+            <Button android:id="@+id/contactsToButton" style="@style/DMail.Button"
+                android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                android:layout_marginEnd="4dp"
+                android:text="@string/contacts_add_to" />
+            <Button android:id="@+id/contactsCcButton" style="@style/DMail.Button"
+                android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/contacts_add_cc" />
+        </LinearLayout>
+
         <EditText android:id="@+id/composeSubject"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="@string/hint_subject" android:inputType="text" />
