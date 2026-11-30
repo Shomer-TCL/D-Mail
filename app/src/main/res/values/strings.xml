@@ -328,4 +328,35 @@
     <string name="select_confirm_delete_fmt">Delete %1$d mails for good? This cannot be undone.</string>
     <string name="menu_mark_all_read">Mark all read (this folder)</string>
     <string name="mark_all_read_done">All marked read</string>
+    <!-- Drafts / Outbox -->
+    <string name="pending_no_subject">(no subject)</string>
+    <string name="draft_no_to">(no recipient yet)</string>
+    <string name="compose_keep_editing">Keep editing</string>
+    <string name="draft_ask_title">Leave this mail?</string>
+    <string name="draft_save">Save as draft</string>
+    <string name="draft_discard">Throw it away</string>
+    <string name="draft_discard_changes">Leave without saving changes</string>
+    <string name="draft_saved">Draft saved</string>
+    <string name="drafts_title">Drafts on this phone</string>
+    <string name="drafts_none">No drafts saved on this phone. (Drafts made elsewhere are in the server\'s Drafts folder: Folders.)</string>
+    <string name="draft_edit">Open and edit</string>
+    <string name="draft_delete">Delete draft</string>
+    <string name="draft_delete_confirm">Delete this draft?</string>
+    <string name="menu_drafts_fmt">Drafts (%1$d)</string>
+    <string name="menu_outbox_fmt">Outbox (%1$d)</string>
+    <string name="outbox_title">Outbox: waiting to send</string>
+    <string name="outbox_none">The Outbox is empty.</string>
+    <string name="outbox_waiting">Waiting for a connection</string>
+    <string name="outbox_retrying_fmt">Tried %1$d times: %2$s</string>
+    <string name="outbox_stuck_fmt">Stopped trying: %1$s. Pick Send now to try again.</string>
+    <string name="outbox_send_all">Send all now</string>
+    <string name="outbox_send_now">Send now</string>
+    <string name="outbox_edit">Edit (moves it back to Drafts)</string>
+    <string name="outbox_delete">Delete</string>
+    <string name="outbox_delete_confirm">Delete this mail without sending it?</string>
+    <string name="outbox_sending">Sending from the Outbox…</string>
+    <string name="outbox_queued_offline">No connection. It is in the Outbox and goes by itself when you are back online.</string>
+    <string name="outbox_queued">Put in the Outbox. It will keep trying by itself.</string>
+    <string name="outbox_send_failed_fmt">Could not send: %1$s</string>
+    <string name="outbox_put">Put in Outbox, retry later</string>
 </resources>

@@ -17,6 +17,8 @@ import io.github.theonionsarewatching.shtigletz.R
 import io.github.theonionsarewatching.shtigletz.Settings
 import io.github.theonionsarewatching.shtigletz.attach.AttachmentOps
 import io.github.theonionsarewatching.shtigletz.contacts.ContactEmails
+import io.github.theonionsarewatching.shtigletz.db.MailDb
+import io.github.theonionsarewatching.shtigletz.mail.PendingMail
 import io.github.theonionsarewatching.shtigletz.mail.MailAccount
 import io.github.theonionsarewatching.shtigletz.mail.SmtpService
 import io.github.theonionsarewatching.shtigletz.security.AccountStore
@@ -36,6 +38,8 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_REFERENCES = "references"
         /** true = don't add the signature (reopened draft / outbox mail already has it). */
         const val EXTRA_NO_SIGNATURE = "noSignature"
+        /** Reopen a saved draft (MailDb "drafts" row id). */
+        const val EXTRA_DRAFT_ID = "draftId"
         private const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
     }
 
@@ -44,6 +48,16 @@ class ComposeActivity : SoftKeyActivity() {
     private lateinit var account: MailAccount
     private val attached = ArrayList<Attached>()
     private lateinit var attachedLabel: TextView
+    private lateinit var toField: EditText
+    private lateinit var ccField: EditText
+    private lateinit var subjectField: EditText
+    private lateinit var bodyField: EditText
+    /** The draft being edited, if any. */
+    private var draft: MailDb.Pending? = null
+    private var inReplyTo = ""
+    private var references = ""
+    /** What the form held when it opened; Back asks to save only if it changed. */
+    private var startState = ""
 
     /** System document picker — no storage permissions, dpad-friendly. */
     private val picker = registerForActivityResult(
@@ -81,12 +95,27 @@ class ComposeActivity : SoftKeyActivity() {
         val send = findViewById<Button>(R.id.sendButton)
         val attach = findViewById<Button>(R.id.attachButton)
         attachedLabel = findViewById(R.id.attachedLabel)
+        toField = to; ccField = cc; subjectField = subject; bodyField = body
+        inReplyTo = intent.getStringExtra(EXTRA_IN_REPLY_TO) ?: ""
+        references = intent.getStringExtra(EXTRA_REFERENCES) ?: ""
 
-        to.setText(intent.getStringExtra(EXTRA_TO) ?: "")
-        subject.setText(intent.getStringExtra(EXTRA_SUBJECT) ?: "")
+        val draftId = intent.getLongExtra(EXTRA_DRAFT_ID, 0L)
+        val d = if (draftId > 0) MailDb.get(this).pending(PendingMail.DRAFTS, draftId) else null
+        draft = d
+        to.setText(d?.to ?: intent.getStringExtra(EXTRA_TO) ?: "")
+        subject.setText(d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT) ?: "")
         val given = intent.getStringExtra(EXTRA_BODY) ?: ""
         val sig = Settings.signature(this, account.id)
-        if (sig.isNotBlank() && !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false)) {
+        if (d != null) {
+            cc.setText(d.cc)
+            body.setText(d.body)
+            inReplyTo = d.inReplyTo
+            references = d.refs
+            for (f in d.files) {
+                val file = File(f.path)
+                if (file.exists()) attached.add(Attached(f.name, f.mime, file, file.length()))
+            }
+        } else if (sig.isNotBlank() && !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false)) {
             // Signature sits above any quoted text; the cursor stays at the top.
             val rest = if (given.isEmpty()) "" else "\n\n" + given.trimStart('\n')
             body.setText("\n\n-- \n$sig$rest")
@@ -104,6 +133,7 @@ class ComposeActivity : SoftKeyActivity() {
             attach.visibility = View.GONE
         }
         refreshAttachedLabel()
+        startState = formState()
 
         findViewById<Button>(R.id.contactsToButton).setOnClickListener {
             pickContact(to, getString(R.string.contacts_add_to))
@@ -128,6 +158,10 @@ class ComposeActivity : SoftKeyActivity() {
                 Toast.makeText(this, R.string.compose_missing_to, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            if (!PendingMail.isOnline(this)) {
+                queueInOutbox(getString(R.string.outbox_queued_offline))
+                return@setOnClickListener
+            }
             send.isEnabled = false
             lifecycleScope.launch {
                 val error: String? = withContext(Dispatchers.IO) {
@@ -140,8 +174,8 @@ class ComposeActivity : SoftKeyActivity() {
                             attachments = attached.map {
                                 SmtpService.Attachment(it.file, it.name, it.mime)
                             },
-                            inReplyTo = intent.getStringExtra(EXTRA_IN_REPLY_TO) ?: "",
-                            references = intent.getStringExtra(EXTRA_REFERENCES) ?: ""
+                            inReplyTo = inReplyTo,
+                            references = references
                         )
                         null
                     } catch (e: Exception) {
@@ -149,18 +183,104 @@ class ComposeActivity : SoftKeyActivity() {
                     }
                 }
                 if (error == null) {
+                    draft?.let { PendingMail.discardDraft(this@ComposeActivity, it) }
                     Toast.makeText(this@ComposeActivity, R.string.compose_sent, Toast.LENGTH_SHORT).show()
                     finish()
                 } else {
                     send.isEnabled = true
-                    Toast.makeText(
-                        this@ComposeActivity,
-                        getString(R.string.compose_failed, error),
-                        Toast.LENGTH_LONG
-                    ).show()
+                    AlertDialog.Builder(this@ComposeActivity)
+                        .setMessage(getString(R.string.outbox_send_failed_fmt, error))
+                        .setPositiveButton(R.string.outbox_put) { _, _ ->
+                            queueInOutbox(getString(R.string.outbox_queued))
+                        }
+                        .setNegativeButton(R.string.compose_keep_editing, null)
+                        .show()
                 }
             }
         }
+    }
+
+    // ---- Drafts and Outbox ----
+
+    private fun formState(): String = listOf(
+        toField.text, ccField.text, subjectField.text, bodyField.text,
+        attached.joinToString("|") { it.file.path }
+    ).joinToString("\u0000")
+
+    /** The form as a pending mail; attachments copied where they will last. */
+    private fun currentPending(): MailDb.Pending {
+        val files = attached.map {
+            val kept = PendingMail.keep(this, it.file)
+            MailDb.PendingFile(kept.path, it.name, it.mime)
+        }
+        return MailDb.Pending(
+            id = draft?.id ?: 0,
+            accountId = account.id,
+            to = toField.text.toString().trim(),
+            cc = ccField.text.toString().trim(),
+            subject = subjectField.text.toString(),
+            body = bodyField.text.toString(),
+            inReplyTo = inReplyTo,
+            refs = references,
+            files = files,
+            serverUid = draft?.serverUid ?: -1,
+            serverFolder = draft?.serverFolder ?: ""
+        )
+    }
+
+    private fun saveDraft() {
+        val p = runCatching { currentPending() }.getOrElse {
+            Toast.makeText(this, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show(); return
+        }
+        val db = MailDb.get(this)
+        // Files the old version had and this one dropped.
+        draft?.files?.filter { old -> p.files.none { it.path == old.path } }?.forEach { File(it.path).delete() }
+        val id = db.savePending(PendingMail.DRAFTS, p)
+        PendingMail.syncDraft(this, id)
+        Toast.makeText(this, R.string.draft_saved, Toast.LENGTH_SHORT).show()
+        finish()
+    }
+
+    private fun queueInOutbox(message: String) {
+        val p = runCatching { currentPending() }.getOrElse {
+            Toast.makeText(this, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show(); return
+        }
+        val db = MailDb.get(this)
+        db.savePending(PendingMail.OUTBOX, p.copy(id = 0, serverUid = -1, serverFolder = "", attempts = 0, lastError = ""))
+        draft?.let { d ->
+            // The outbox row now owns the files; drop only the draft row and its server copy.
+            draft?.files?.filter { old -> p.files.none { it.path == old.path } }?.forEach { File(it.path).delete() }
+            db.deletePending(PendingMail.DRAFTS, d.id)
+            PendingMail.deleteServerDraft(this, d.accountId, d.serverFolder, d.serverUid)
+        }
+        PendingMail.kickOutbox(this)
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        finish()
+    }
+
+    @Deprecated("Back on the keypad")
+    override fun onBackPressed() {
+        val empty = toField.text.isBlank() && ccField.text.isBlank() && subjectField.text.isBlank() &&
+            bodyField.text.isBlank() && attached.isEmpty()
+        if (formState() == startState || (empty && draft == null)) {
+            @Suppress("DEPRECATION") super.onBackPressed()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.draft_ask_title)
+            .setItems(
+                arrayOf(
+                    getString(R.string.draft_save),
+                    getString(if (draft != null) R.string.draft_discard_changes else R.string.draft_discard),
+                    getString(R.string.compose_keep_editing)
+                )
+            ) { _, which ->
+                when (which) {
+                    0 -> saveDraft()
+                    1 -> finish()
+                }
+            }
+            .show()
     }
 
     /** Phone contacts -> T9 picker -> append "Name <addr>" to the field. */

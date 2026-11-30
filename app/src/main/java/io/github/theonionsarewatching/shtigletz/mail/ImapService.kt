@@ -302,6 +302,41 @@ class ImapService(
         }
 
     /** Best-effort Trash folder detection. */
+    /** The server's Drafts folder: the \\Drafts special-use mark first, then by name. */
+    fun findDraftsFolder(): String? = withStore { store ->
+        val all = store.defaultFolder.list("*")
+            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
+        val marked = all.firstOrNull { f ->
+            (f as? IMAPFolder)?.attributes?.any { it.equals("\\Drafts", true) } == true
+        }
+        (marked ?: all.firstOrNull { it.name.equals("Drafts", true) || it.name.equals("Draft", true) }
+            ?: all.firstOrNull { it.name.contains("draft", true) })?.fullName
+    }
+
+    /**
+     * Put [msg] in [draftsFolder] with the \\Draft flag and remove our older
+     * copy [oldUid] (if any). Returns the new UID, or -1 if the server gave none.
+     */
+    fun saveDraft(msg: javax.mail.internet.MimeMessage, draftsFolder: String, oldUid: Long): Long =
+        withStore { store ->
+            val folder = store.getFolder(draftsFolder) as IMAPFolder
+            folder.open(Folder.READ_WRITE)
+            try {
+                msg.setFlag(Flags.Flag.DRAFT, true)
+                msg.setFlag(Flags.Flag.SEEN, true)
+                val uids = folder.appendUIDMessages(arrayOf(msg))
+                if (oldUid > 0) {
+                    folder.getMessageByUID(oldUid)?.let {
+                        it.setFlag(Flags.Flag.DELETED, true)
+                        folder.expunge()
+                    }
+                }
+                uids?.firstOrNull()?.uid ?: -1L
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }
+
     fun findTrashFolder(): String? {
         val names = runCatching { listFolders() }.getOrDefault(emptyList())
         return names.firstOrNull { it.equals("Trash", true) }

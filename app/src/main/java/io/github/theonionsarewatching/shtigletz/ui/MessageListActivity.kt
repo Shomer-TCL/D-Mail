@@ -24,6 +24,7 @@ import io.github.theonionsarewatching.shtigletz.db.MailDb
 import io.github.theonionsarewatching.shtigletz.mail.ImapService
 import io.github.theonionsarewatching.shtigletz.mail.MailAccount
 import io.github.theonionsarewatching.shtigletz.mail.MailText
+import io.github.theonionsarewatching.shtigletz.mail.PendingMail
 import io.github.theonionsarewatching.shtigletz.security.AccountStore
 import io.github.theonionsarewatching.shtigletz.util.T9
 import io.github.theonionsarewatching.shtigletz.util.Threads
@@ -137,6 +138,8 @@ class MessageListActivity : SoftKeyActivity() {
         super.onResume()
         renderCache(focusFirst = false)
         scheduleAutoRefresh()
+        // Anything left in the Outbox goes as soon as there is a network.
+        if (db.pendingCount(PendingMail.OUTBOX) > 0) PendingMail.kickOutbox(this, now = false)
     }
 
     override fun onPause() {
@@ -461,6 +464,114 @@ class MessageListActivity : SoftKeyActivity() {
         )
     }
 
+    // ---- Drafts and Outbox ----
+
+    private fun pendingLabel(p: MailDb.Pending): String {
+        val subj = p.subject.ifBlank { getString(R.string.pending_no_subject) }
+        val to = p.to.ifBlank { getString(R.string.draft_no_to) }
+        return "$subj\n$to"
+    }
+
+    private fun draftsList() {
+        val drafts = db.pendingList(PendingMail.DRAFTS, account.id)
+        if (drafts.isEmpty()) {
+            Toast.makeText(this, R.string.drafts_none, Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.drafts_title)
+            .setItems(drafts.map { pendingLabel(it) }.toTypedArray()) { _, which ->
+                val d = drafts[which]
+                AlertDialog.Builder(this)
+                    .setTitle(pendingLabel(d))
+                    .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_delete))) { _, w ->
+                        if (w == 0) openDraft(d.id)
+                        else AlertDialog.Builder(this)
+                            .setMessage(R.string.draft_delete_confirm)
+                            .setPositiveButton(android.R.string.ok) { _, _ -> PendingMail.discardDraft(this, d) }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show()
+                    }
+                    .show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun openDraft(id: Long) {
+        val d = db.pending(PendingMail.DRAFTS, id) ?: return
+        startActivity(
+            Intent(this, ComposeActivity::class.java)
+                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, d.accountId)
+                .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)
+                .putExtra(ComposeActivity.EXTRA_NO_SIGNATURE, true)
+        )
+    }
+
+    private fun outboxList() {
+        val out = db.pendingList(PendingMail.OUTBOX, null)
+        if (out.isEmpty()) {
+            Toast.makeText(this, R.string.outbox_none, Toast.LENGTH_LONG).show()
+            return
+        }
+        val labels = out.map { p ->
+            val state = when {
+                p.attempts >= PendingMail.MAX_ATTEMPTS -> getString(R.string.outbox_stuck_fmt, p.lastError)
+                p.attempts > 0 -> getString(R.string.outbox_retrying_fmt, p.attempts, p.lastError)
+                else -> getString(R.string.outbox_waiting)
+            }
+            pendingLabel(p) + "\n" + state
+        }.toMutableList()
+        labels.add(getString(R.string.outbox_send_all))
+        AlertDialog.Builder(this)
+            .setTitle(R.string.outbox_title)
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == out.size) { sendOutboxNow(out); return@setItems }
+                val p = out[which]
+                AlertDialog.Builder(this)
+                    .setTitle(pendingLabel(p))
+                    .setItems(
+                        arrayOf(
+                            getString(R.string.outbox_send_now),
+                            getString(R.string.outbox_edit),
+                            getString(R.string.outbox_delete)
+                        )
+                    ) { _, w ->
+                        when (w) {
+                            0 -> sendOutboxNow(listOf(p))
+                            1 -> {
+                                // Editing takes it out of the Outbox and back into Drafts.
+                                db.deletePending(PendingMail.OUTBOX, p.id)
+                                val id = db.savePending(PendingMail.DRAFTS, p.copy(id = 0, attempts = 0, lastError = ""))
+                                openDraft(id)
+                            }
+                            2 -> AlertDialog.Builder(this)
+                                .setMessage(R.string.outbox_delete_confirm)
+                                .setPositiveButton(android.R.string.ok) { _, _ ->
+                                    db.deletePending(PendingMail.OUTBOX, p.id)
+                                    PendingMail.deleteFiles(this, p)
+                                }
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .show()
+                        }
+                    }
+                    .show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** Reset the try count (so stuck mail goes again) and send as soon as there is a network. */
+    private fun sendOutboxNow(items: List<MailDb.Pending>) {
+        items.forEach { db.savePending(PendingMail.OUTBOX, it.copy(attempts = 0)) }
+        PendingMail.kickOutbox(this)
+        Toast.makeText(
+            this,
+            if (PendingMail.isOnline(this)) R.string.outbox_sending else R.string.outbox_queued_offline,
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     // ---- Folder picker ----
 
     private fun pickFolder() {
@@ -496,6 +607,10 @@ class MessageListActivity : SoftKeyActivity() {
         val entries = ArrayList<Pair<String, () -> Unit>>()
         entries.add(getString(R.string.menu_search) to { searchDialog() })
         if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
+        val nDrafts = db.pendingList(PendingMail.DRAFTS, account.id).size
+        val nOut = db.pendingCount(PendingMail.OUTBOX)
+        entries.add(getString(R.string.menu_drafts_fmt, nDrafts) to { draftsList() })
+        entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })
         entries.add(getString(R.string.menu_mark_all_read) to { markAllRead() })
         entries.add(
             getString(if (Settings.threaded(this)) R.string.menu_threads_off else R.string.menu_threads_on) to {
