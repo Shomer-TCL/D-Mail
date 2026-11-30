@@ -128,8 +128,12 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
                 continue
             }
             try {
-                javax.mail.Transport.send(PendingMail.toMessage(account, p))
+                val msg = PendingMail.toMessage(account, p)
+                javax.mail.Transport.send(msg)
                 db.deletePending(PendingMail.OUTBOX, p.id)
+                // Copy for the Sent folder only after the send went through,
+                // once per mail (the row is gone, so no retry sends it again).
+                SentCopy.queue(ctx, account, msg)
                 PendingMail.deleteFiles(ctx, p)
             } catch (e: Exception) {
                 val tries = p.attempts + 1

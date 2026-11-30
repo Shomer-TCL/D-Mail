@@ -21,6 +21,7 @@ import io.github.theonionsarewatching.shtigletz.contacts.ContactEmails
 import io.github.theonionsarewatching.shtigletz.db.MailDb
 import io.github.theonionsarewatching.shtigletz.mail.PendingMail
 import io.github.theonionsarewatching.shtigletz.mail.MailAccount
+import io.github.theonionsarewatching.shtigletz.mail.SentCopy
 import io.github.theonionsarewatching.shtigletz.mail.SmtpService
 import io.github.theonionsarewatching.shtigletz.security.AccountStore
 import kotlinx.coroutines.Dispatchers
@@ -173,7 +174,7 @@ class ComposeActivity : SoftKeyActivity() {
             lifecycleScope.launch {
                 val error: String? = withContext(Dispatchers.IO) {
                     try {
-                        SmtpService(account).send(
+                        val sent = SmtpService(account).send(
                             to = toValue,
                             cc = cc.text.toString(),
                             subject = subject.text.toString(),
@@ -184,6 +185,7 @@ class ComposeActivity : SoftKeyActivity() {
                             inReplyTo = inReplyTo,
                             references = references
                         )
+                        SentCopy.queue(this@ComposeActivity, account, sent)
                         null
                     } catch (e: Exception) {
                         (e.message ?: e.javaClass.simpleName).take(200)

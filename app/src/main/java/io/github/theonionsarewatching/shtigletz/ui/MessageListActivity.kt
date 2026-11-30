@@ -140,6 +140,7 @@ class MessageListActivity : SoftKeyActivity() {
         scheduleAutoRefresh()
         // Anything left in the Outbox goes as soon as there is a network.
         if (db.pendingCount(PendingMail.OUTBOX) > 0) PendingMail.kickOutbox(this, now = false)
+        if (io.github.theonionsarewatching.shtigletz.mail.SentCopy.hasWaiting(this)) io.github.theonionsarewatching.shtigletz.mail.SentCopy.kick(this)
     }
 
     override fun onPause() {

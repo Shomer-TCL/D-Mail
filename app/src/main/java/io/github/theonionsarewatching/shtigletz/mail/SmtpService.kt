@@ -47,6 +47,7 @@ class SmtpService(private val account: MailAccount) {
      * Plain-text body always (the app composes no HTML by design).
      * Attachments are only ever passed in the Plus/Pro flavors — the compose
      * UI that collects them is flavor-gated.
+     * Returns the mail as sent, so a copy can go to the Sent folder.
      */
     fun send(
         to: String,
@@ -56,8 +57,10 @@ class SmtpService(private val account: MailAccount) {
         attachments: List<Attachment> = emptyList(),
         inReplyTo: String = "",
         references: String = ""
-    ) {
-        Transport.send(buildMessage(to, cc, subject, body, attachments, inReplyTo, references))
+    ): MimeMessage {
+        val msg = buildMessage(to, cc, subject, body, attachments, inReplyTo, references)
+        Transport.send(msg)
+        return msg
     }
 
     /** The outgoing message; also used to store a draft (empty To allowed then). */

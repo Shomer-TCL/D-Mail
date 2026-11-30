@@ -337,6 +337,51 @@ class ImapService(
             }
         }
 
+    /** What [appendSent] did. */
+    enum class SentCopy { SAVED, ALREADY_THERE, GMAIL_SKIPPED, NO_SENT_FOLDER }
+
+    /**
+     * Put a copy of a mail we just sent by SMTP into the account's Sent
+     * folder. Skipped for Gmail and Google Workspace (they file sent mail
+     * themselves; a second copy would show twice in the thread). Gmail is
+     * known by the host name, or by the server announcing X-GM-EXT-1 (which
+     * also catches Workspace accounts on their own domain). Before appending,
+     * the Sent folder is searched for the mail's Message-ID, so a retry can
+     * never leave two copies.
+     */
+    fun appendSent(raw: ByteArray): SentCopy = withStore { store ->
+        if (isGmailHost(account.imapHost) ||
+            (store as? com.sun.mail.imap.IMAPStore)?.hasCapability("X-GM-EXT-1") == true
+        ) return@withStore SentCopy.GMAIL_SKIPPED
+        val name = findSentFolder(store) ?: return@withStore SentCopy.NO_SENT_FOLDER
+        val msg = javax.mail.internet.MimeMessage(session(), raw.inputStream())
+        val folder = store.getFolder(name) as IMAPFolder
+        folder.open(Folder.READ_WRITE)
+        try {
+            val mid = msg.messageID
+            if (!mid.isNullOrBlank() &&
+                folder.search(javax.mail.search.HeaderTerm("Message-ID", mid)).isNotEmpty()
+            ) return@withStore SentCopy.ALREADY_THERE
+            msg.setFlag(Flags.Flag.SEEN, true)
+            folder.appendMessages(arrayOf(msg))
+            SentCopy.SAVED
+        } finally {
+            runCatching { folder.close(false) }
+        }
+    }
+
+    private fun findSentFolder(store: javax.mail.Store): String? {
+        val all = store.defaultFolder.list("*")
+            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
+        all.firstOrNull { f ->
+            (f as? IMAPFolder)?.attributes?.any { it.equals("\\Sent", true) } == true
+        }?.let { return it.fullName }
+        val known = listOf("Sent", "Sent Items", "Sent Mail", "[Gmail]/Sent Mail", "INBOX.Sent", "INBOX/Sent", "Sent Messages")
+        for (k in known) all.firstOrNull { it.fullName.equals(k, true) }?.let { return it.fullName }
+        for (k in known) all.firstOrNull { it.name.equals(k, true) }?.let { return it.fullName }
+        return null
+    }
+
     fun findTrashFolder(): String? {
         val names = runCatching { listFolders() }.getOrDefault(emptyList())
         return names.firstOrNull { it.equals("Trash", true) }
@@ -344,4 +389,11 @@ class ImapService(
             ?: names.firstOrNull { it.contains("trash", true) }
             ?: names.firstOrNull { it.contains("deleted", true) }
     }
+}
+
+/** Gmail / Googlemail IMAP host (Workspace on a custom domain is caught by X-GM-EXT-1). */
+fun isGmailHost(host: String): Boolean {
+    val h = host.trim().lowercase()
+    return h == "imap.gmail.com" || h == "imap.googlemail.com" ||
+        h.endsWith(".gmail.com") || h.endsWith(".googlemail.com")
 }
