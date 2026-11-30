@@ -72,6 +72,10 @@ object Settings {
     fun viewMode(ctx: Context): String = p(ctx).getString("viewMode", "textimg") ?: "textimg"
     fun setViewMode(ctx: Context, v: String) = p(ctx).edit().putString("viewMode", v).apply()
 
+    /** Conversation view on the message list. */
+    fun threaded(ctx: Context): Boolean = p(ctx).getBoolean("threaded", false)
+    fun setThreaded(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("threaded", v).apply()
+
     /** Per-account signature added under new mail, replies and forwards; "" = none. */
     fun signature(ctx: Context, accountId: String): String =
         p(ctx).getString("signature_$accountId", "") ?: ""

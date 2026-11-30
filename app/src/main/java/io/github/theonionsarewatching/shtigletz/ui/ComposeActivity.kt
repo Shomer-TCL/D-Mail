@@ -32,6 +32,8 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_TO = "to"
         const val EXTRA_SUBJECT = "subject"
         const val EXTRA_BODY = "body"
+        const val EXTRA_IN_REPLY_TO = "inReplyTo"
+        const val EXTRA_REFERENCES = "references"
         /** true = don't add the signature (reopened draft / outbox mail already has it). */
         const val EXTRA_NO_SIGNATURE = "noSignature"
         private const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
@@ -137,7 +139,9 @@ class ComposeActivity : SoftKeyActivity() {
                             body = body.text.toString(),
                             attachments = attached.map {
                                 SmtpService.Attachment(it.file, it.name, it.mime)
-                            }
+                            },
+                            inReplyTo = intent.getStringExtra(EXTRA_IN_REPLY_TO) ?: "",
+                            references = intent.getStringExtra(EXTRA_REFERENCES) ?: ""
                         )
                         null
                     } catch (e: Exception) {

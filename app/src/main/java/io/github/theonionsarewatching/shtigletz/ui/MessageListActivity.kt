@@ -26,6 +26,7 @@ import io.github.theonionsarewatching.shtigletz.mail.MailAccount
 import io.github.theonionsarewatching.shtigletz.mail.MailText
 import io.github.theonionsarewatching.shtigletz.security.AccountStore
 import io.github.theonionsarewatching.shtigletz.util.T9
+import io.github.theonionsarewatching.shtigletz.util.Threads
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,6 +61,10 @@ class MessageListActivity : SoftKeyActivity() {
     /** Search-all-mail mode: the query, and the UIDs the server found for it. */
     private var searchQuery: String? = null
     private var searchServerUids: Set<Long> = emptySet()
+    /** Conversation view: the open conversation's UIDs (null = the list of conversations). */
+    private var openThread: Set<Long>? = null
+    /** UID of each shown conversation row -> all its messages. */
+    private var threadOf: Map<Long, List<MailDb.CachedMessage>> = emptyMap()
 
     private val autoRefreshHandler = Handler(Looper.getMainLooper())
     private val autoRefreshRunnable = object : Runnable {
@@ -148,7 +153,9 @@ class MessageListActivity : SoftKeyActivity() {
     private fun updateTitle() {
         val who = account.displayName.ifBlank { account.email.substringBefore("@") }
         val q = searchQuery
-        titleView.text = if (q != null) getString(R.string.search_title_fmt, q, folder)
+        val th = openThread
+        titleView.text = if (th != null) getString(R.string.thread_title_fmt, th.size, folder)
+        else if (q != null) getString(R.string.search_title_fmt, q, folder)
         else getString(R.string.list_title_fmt, who, folder)
     }
 
@@ -207,6 +214,14 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
+    private fun closeThread() {
+        openThread = null
+        t9.setLength(0)
+        status.visibility = View.GONE
+        updateTitle()
+        renderCache(focusFirst = true)
+    }
+
     private fun exitSearch() {
         searchQuery = null
         searchServerUids = emptySet()
@@ -234,9 +249,27 @@ class MessageListActivity : SoftKeyActivity() {
     /** Push the current rows (T9-filtered when digits are typed) to the list. */
     private fun show() {
         val digits = t9.toString()
-        val rows = if (digits.isEmpty()) baseRows else baseRows.filter {
+        val filtered = if (digits.isEmpty()) baseRows else baseRows.filter {
             T9.matchesAny(digits, it.fromName, it.fromEmail, it.subject)
         }
+        val inThread = openThread
+        val rows = when {
+            inThread != null -> filtered.filter { it.uid in inThread }
+            !Settings.threaded(this) || searchQuery != null -> filtered
+            else -> {
+                val groups = Threads.group(filtered)
+                threadOf = groups.associateBy { it.first().uid }
+                groups.map { g ->
+                    if (g.size == 1) g[0]
+                    else g[0].copy(
+                        subject = getString(R.string.thread_row_fmt, g.size, g[0].subject),
+                        seen = g.all { it.seen },
+                        flagged = g.any { it.flagged }
+                    )
+                }
+            }
+        }
+        if (inThread != null || !Settings.threaded(this) || searchQuery != null) threadOf = emptyMap()
         adapter.submit(rows)
         if (digits.isNotEmpty()) {
             showStatus(
@@ -273,6 +306,7 @@ class MessageListActivity : SoftKeyActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (t9.isNotEmpty()) { eraseT9Digit(); return }
+        if (openThread != null) { closeThread(); return }
         if (searchQuery != null) { exitSearch(); return }
         @Suppress("DEPRECATION")
         super.onBackPressed()
@@ -380,6 +414,16 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun openMessage(position: Int) {
         val msg = adapter.getItem(position) ?: return
+        val group = threadOf[msg.uid]
+        if (openThread == null && group != null && group.size > 1) {
+            openThread = group.map { it.uid }.toSet()
+            t9.setLength(0)
+            status.visibility = View.GONE
+            updateTitle()
+            show()
+            focusFirstRow()
+            return
+        }
         startActivity(
             Intent(this, ReadActivity::class.java)
                 .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, account.id)
@@ -413,6 +457,9 @@ class MessageListActivity : SoftKeyActivity() {
                 .setTitle(R.string.folders_title)
                 .setItems(folders.toTypedArray()) { _, which ->
                     folder = folders[which]
+                    openThread = null
+                    searchQuery = null
+                    searchServerUids = emptySet()
                     windowStart = null
                     updateTitle()
                     renderCache(focusFirst = true)
@@ -428,6 +475,14 @@ class MessageListActivity : SoftKeyActivity() {
         val entries = ArrayList<Pair<String, () -> Unit>>()
         entries.add(getString(R.string.menu_search) to { searchDialog() })
         if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
+        entries.add(
+            getString(if (Settings.threaded(this)) R.string.menu_threads_off else R.string.menu_threads_on) to {
+                Settings.setThreaded(this, !Settings.threaded(this))
+                openThread = null
+                updateTitle()
+                renderCache(focusFirst = true)
+            }
+        )
         entries.add(getString(R.string.menu_accounts) to {
             startActivity(Intent(this, AccountsActivity::class.java))
         })
@@ -525,6 +580,8 @@ class MessageListActivity : SoftKeyActivity() {
                         if (msg.subject.startsWith("Re:", true)) msg.subject else "Re: ${msg.subject}"
                     )
                     .putExtra(ComposeActivity.EXTRA_BODY, "\n\n$quoted")
+                    .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, msg.messageId)
+                    .putExtra(ComposeActivity.EXTRA_REFERENCES, (msg.refs + " " + msg.messageId).trim())
             )
         }
     }

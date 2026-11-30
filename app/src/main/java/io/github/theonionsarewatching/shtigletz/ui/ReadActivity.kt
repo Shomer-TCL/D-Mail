@@ -592,6 +592,8 @@ class ReadActivity : SoftKeyActivity() {
                     if (msg.subject.startsWith("Re:", true)) msg.subject else "Re: ${msg.subject}"
                 )
                 .putExtra(ComposeActivity.EXTRA_BODY, "\n\n$quoted")
+                    .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, msg.messageId)
+                    .putExtra(ComposeActivity.EXTRA_REFERENCES, (msg.refs + " " + msg.messageId).trim())
         )
     }
 

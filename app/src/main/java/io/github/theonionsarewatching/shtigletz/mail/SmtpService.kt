@@ -53,18 +53,38 @@ class SmtpService(private val account: MailAccount) {
         cc: String,
         subject: String,
         body: String,
-        attachments: List<Attachment> = emptyList()
+        attachments: List<Attachment> = emptyList(),
+        inReplyTo: String = "",
+        references: String = ""
     ) {
+        Transport.send(buildMessage(to, cc, subject, body, attachments, inReplyTo, references))
+    }
+
+    /** The outgoing message; also used to store a draft (empty To allowed then). */
+    fun buildMessage(
+        to: String,
+        cc: String,
+        subject: String,
+        body: String,
+        attachments: List<Attachment> = emptyList(),
+        inReplyTo: String = "",
+        references: String = ""
+    ): MimeMessage {
         val msg = MimeMessage(session())
         // The account's display name is for the APP's UI only. Outgoing mail
         // uses the bare address: a From name that doesn't match the provider's
         // records (e.g. the real Google account name) trips spam filters.
         msg.setFrom(InternetAddress(account.email))
-        msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim().trimEnd(',')))
+        if (to.isNotBlank()) {
+            msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim().trimEnd(',')))
+        }
         if (cc.isNotBlank()) {
             msg.setRecipients(Message.RecipientType.CC, InternetAddress.parse(cc.trim().trimEnd(',')))
         }
-        msg.subject = subject
+        msg.setSubject(subject, "utf-8")
+        // Threading headers so replies stay in the same conversation.
+        if (inReplyTo.isNotBlank()) msg.setHeader("In-Reply-To", inReplyTo.trim())
+        if (references.isNotBlank()) msg.setHeader("References", references.trim())
         if (attachments.isEmpty()) {
             msg.setText(body, "utf-8")
         } else {
@@ -81,6 +101,7 @@ class SmtpService(private val account: MailAccount) {
             }
             msg.setContent(multipart)
         }
-        Transport.send(msg)
+        msg.saveChanges()
+        return msg
     }
 }

@@ -29,7 +29,11 @@ class ImapService(
         val dateMillis: Long,
         val seen: Boolean,
         val flagged: Boolean,
-        val hasAttachment: Boolean
+        val hasAttachment: Boolean,
+        /** Threading headers; "" when the fetch didn't ask for them. */
+        val messageId: String = "",
+        val inReplyTo: String = "",
+        val refs: String = ""
     )
 
     data class FullMessage(
@@ -125,6 +129,9 @@ class ImapService(
         fp.add(FetchProfile.Item.FLAGS)
         fp.add(FetchProfile.Item.CONTENT_INFO) // BODYSTRUCTURE metadata only
         fp.add(UIDFolder.FetchProfileItem.UID)
+        // Two header lines for conversation view (headers only, no body bytes).
+        fp.add("References")
+        fp.add("In-Reply-To")
         return fp
     }
 
@@ -165,9 +172,16 @@ class ImapService(
             seen = m.isSet(Flags.Flag.SEEN),
             flagged = m.isSet(Flags.Flag.FLAGGED),
             // Heuristic from BODYSTRUCTURE only — indicator, nothing downloaded.
-            hasAttachment = runCatching { m.isMimeType("multipart/mixed") }.getOrDefault(false)
+            hasAttachment = runCatching { m.isMimeType("multipart/mixed") }.getOrDefault(false),
+            messageId = runCatching { (m as? javax.mail.internet.MimeMessage)?.messageID }.getOrNull()?.trim() ?: "",
+            inReplyTo = header(m, "In-Reply-To"),
+            refs = header(m, "References")
         )
     }
+
+    private fun header(m: Message, name: String): String =
+        runCatching { m.getHeader(name)?.joinToString(" ") }.getOrNull()
+            ?.replace(Regex("\\s+"), " ")?.trim() ?: ""
 
     /**
      * Fetch one message's TEXT parts only (see BodyExtractor for the kosher
