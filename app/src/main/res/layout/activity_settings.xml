@@ -174,18 +174,6 @@
         <TextView android:id="@+id/versionText"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:textSize="12sp" android:alpha="0.8" />
-        <Button android:id="@+id/updateButton" style="@style/DMail.Button"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="@string/settings_check_updates" />
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="10dp"
-            android:text="@string/settings_delete_update" android:textStyle="bold" />
-        <Spinner android:id="@+id/deleteUpdateSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
 
         <Button android:id="@+id/signatureButton" style="@style/DMail.Button"
             android:layout_width="match_parent" android:layout_height="wrap_content"

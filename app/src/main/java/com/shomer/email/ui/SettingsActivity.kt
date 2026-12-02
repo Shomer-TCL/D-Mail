@@ -222,14 +222,6 @@ class SettingsActivity : SoftKeyActivity() {
         }.getOrNull() ?: "?"
         findViewById<android.widget.TextView>(R.id.versionText).text =
             getString(R.string.version_fmt, version)
-        findViewById<android.widget.Button>(R.id.updateButton).setOnClickListener {
-            checkForUpdates(version)
-        }
-        bindSpinner(
-            R.id.deleteUpdateSpinner,
-            listOf(getString(R.string.settings_on), getString(R.string.settings_off_label)),
-            if (Settings.deleteUpdateApk(this)) 0 else 1
-        ) { Settings.setDeleteUpdateApk(this, it == 0) }
 
         findViewById<android.widget.Button>(R.id.keyInfoButton).setOnClickListener { openKeyInfo() }
         updateKeyInfoVisibility()
@@ -317,76 +309,6 @@ class SettingsActivity : SoftKeyActivity() {
 
     private fun openKeyInfo() {
         startActivity(Intent(this, KeyInfoActivity::class.java))
-    }
-
-    private fun checkForUpdates(currentVersion: String) {
-        Toast.makeText(this, R.string.update_checking, Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val latest = withContext(Dispatchers.IO) {
-                com.shomer.email.update.UpdateChecker.fetchLatest()
-            }
-            when {
-                latest == null ->
-                    Toast.makeText(this@SettingsActivity, R.string.update_error, Toast.LENGTH_LONG).show()
-                !com.shomer.email.update.UpdateChecker
-                    .isNewer(latest.tag, currentVersion) ->
-                    Toast.makeText(
-                        this@SettingsActivity,
-                        getString(R.string.update_uptodate, currentVersion), Toast.LENGTH_SHORT
-                    ).show()
-                else -> {
-                    val b = androidx.appcompat.app.AlertDialog.Builder(this@SettingsActivity)
-                        .setTitle(R.string.update_available_title)
-                        .setMessage(getString(R.string.update_available_msg, latest.tag, currentVersion))
-                        .setNegativeButton(android.R.string.cancel, null)
-                    if (latest.apkUrl != null) {
-                        b.setPositiveButton(R.string.update_download) { _, _ ->
-                            downloadAndInstall(latest.apkUrl)
-                        }
-                    }
-                    if (latest.htmlUrl.isNotBlank()) {
-                        b.setNeutralButton(R.string.update_open_page) { _, _ ->
-                            runCatching {
-                                startActivity(
-                                    android.content.Intent(
-                                        android.content.Intent.ACTION_VIEW,
-                                        android.net.Uri.parse(latest.htmlUrl)
-                                    )
-                                )
-                            }.onFailure {
-                                Toast.makeText(
-                                    this@SettingsActivity, R.string.update_error, Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    }
-                    b.show()
-                }
-            }
-        }
-    }
-
-    private fun downloadAndInstall(url: String) {
-        Toast.makeText(this, R.string.update_downloading, Toast.LENGTH_LONG).show()
-        lifecycleScope.launch {
-            val file = withContext(Dispatchers.IO) {
-                com.shomer.email.update.UpdateChecker.downloadApk(
-                    this@SettingsActivity, url
-                )
-            }
-            if (file == null) {
-                Toast.makeText(this@SettingsActivity, R.string.update_failed, Toast.LENGTH_LONG).show()
-            } else {
-                runCatching {
-                    startActivity(
-                        com.shomer.email.update.UpdateChecker
-                            .installIntent(this@SettingsActivity, file)
-                    )
-                }.onFailure {
-                    Toast.makeText(this@SettingsActivity, R.string.update_failed, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
     }
 
     private fun bindSpinner(id: Int, labels: List<String>, selected: Int, onPick: (Int) -> Unit) {

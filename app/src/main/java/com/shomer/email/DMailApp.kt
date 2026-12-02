@@ -9,9 +9,8 @@ class DMailApp : Application() {
         super.onCreate()
         AppCompatDelegate.setDefaultNightMode(Settings.nightMode(this))
         Notifier.init(this)
-        // Clean up a leftover update APK from a previous install (default on).
-        if (Settings.deleteUpdateApk(this)) {
-            runCatching { java.io.File(getExternalFilesDir(null), "update.apk").delete() }
-        }
+        // The in-app updater is gone (the phone's own updater handles updates);
+        // clear any update APK an older version left behind.
+        runCatching { java.io.File(getExternalFilesDir(null), "update.apk").delete() }
     }
 }

@@ -63,11 +63,6 @@ object Settings {
     fun clearSenderRules(ctx: Context) =
         p(ctx).edit().remove("imagesSenders").remove("htmlSenders").apply()
 
-    /** Delete the downloaded update APK on next app start (default on). */
-    fun deleteUpdateApk(ctx: Context): Boolean = p(ctx).getBoolean("deleteUpdateApk", true)
-    fun setDeleteUpdateApk(ctx: Context, v: Boolean) =
-        p(ctx).edit().putBoolean("deleteUpdateApk", v).apply()
-
     /** Pro default message view: "text" | "textimg" | "html". */
     fun viewMode(ctx: Context): String = p(ctx).getString("viewMode", "textimg") ?: "textimg"
     fun setViewMode(ctx: Context, v: String) = p(ctx).edit().putString("viewMode", v).apply()
