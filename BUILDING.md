@@ -1,6 +1,6 @@
 # Building D-Mail
 
-(Developer notes — users just download APKs from the Releases page.)
+(Developer notes.)
 
 ## CI
 
@@ -42,3 +42,9 @@ Users generate a report via Settings → "Soft-key report for this device"
 (appears after they learn keys via Settings → Soft keys → Custom). Paste the
 `<profile … />` line from the report into
 `app/src/main/res/xml/softkey_profiles.xml`.
+
+## Package names
+
+kosher `com.shomer.email` (the main edition), plus `com.shomer.email.plus`,
+pro `com.shomer.email.pro`, gefilte (D-Mail Max) `com.shomer.email.gefilte`.
+The Kotlin namespace is `com.shomer.email`.

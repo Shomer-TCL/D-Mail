@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "io.github.theonionsarewatching.shtigletz"
+    namespace = "com.shomer.email"
     compileSdk = 34
 
     defaultConfig {
@@ -23,22 +23,22 @@ android {
     productFlavors {
         create("kosher") {
             dimension = "policy"
-            applicationId = "io.github.theonionsarewatching.shtigletz"
+            applicationId = "com.shomer.email"
             resValue("string", "app_name", "D-Mail Kosher")
         }
         create("plus") {
             dimension = "policy"
-            applicationId = "io.github.theonionsarewatching.honeymustard"
+            applicationId = "com.shomer.email.plus"
             resValue("string", "app_name", "D-Mail Plus")
         }
         create("pro") {
             dimension = "policy"
-            applicationId = "io.github.theonionsarewatching.onegshabbos"
+            applicationId = "com.shomer.email.pro"
             resValue("string", "app_name", "D-Mail Pro")
         }
         create("gefilte") {
             dimension = "policy"
-            applicationId = "io.github.theonionsarewatching.gefilte"
+            applicationId = "com.shomer.email.gefilte"
             resValue("string", "app_name", "D-Mail Max")
         }
     }

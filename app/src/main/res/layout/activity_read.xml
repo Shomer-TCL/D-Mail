@@ -70,7 +70,7 @@
         android:layout_height="3dp"
         android:max="100" android:progress="0" />
 
-    <io.github.theonionsarewatching.shtigletz.ui.SafeWebView
+    <com.shomer.email.ui.SafeWebView
         android:id="@+id/bodyView"
         android:layout_width="match_parent"
         android:layout_height="0dp"

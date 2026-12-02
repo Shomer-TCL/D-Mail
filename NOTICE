@@ -1,0 +1,17 @@
+Shomer Email (com.shomer.email and its editions)
+
+Required Notice: Copyright (c) 2026 theOnionsAreWatching (https://github.com/theOnionsAreWatching)
+
+This is a modified version of D-Mail (repository "Shtigletz") by theOnionsAreWatching,
+https://github.com/theOnionsAreWatching/Shtigletz, licensed under the PolyForm
+Noncommercial License 1.0.0 (see LICENSE.md, or
+https://polyformproject.org/licenses/noncommercial/1.0.0).
+Modified by Shomer in 2026: package renamed to com.shomer.email (editions
+com.shomer.email.plus, .pro, .gefilte), and the features listed in README.md under
+"Added for Shomer".
+
+The license allows noncommercial use only. Upstream's README states that selling it or
+any commercial use requires written permission from the copyright holder.
+
+Libraries used at build time keep their own licenses; see THIRD-PARTY-NOTICES.md.
+No third-party source, fonts or data files are bundled in this tree.
