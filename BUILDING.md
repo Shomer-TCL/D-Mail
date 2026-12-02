@@ -23,8 +23,9 @@ Signing secrets (repo Settings → Secrets and variables → **Actions**):
 
 ## Local build
 
-`./gradlew assembleDebug` with JDK 17 and the Android SDK (compileSdk 34).
-Per-flavor: `./gradlew assembleKosherDebug`, `assembleProRelease`, etc.
+`gradle assembleDebug` with JDK 17, the Android SDK (compileSdk 34) and Gradle 8.9
+(there is no Gradle wrapper in this repo).
+Per-flavor: `gradle assembleKosherDebug`, `assembleProRelease`, etc.
 
 ## Flavors
 

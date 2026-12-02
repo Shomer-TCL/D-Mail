@@ -37,12 +37,13 @@ loads on its own, and links never open by themselves. The enforcement lives in
 
 ## Building
 
-Needs JDK 17 and the Android SDK (compileSdk 34).
+Needs JDK 17, the Android SDK (compileSdk 34) and Gradle 8.9 (the repo has no Gradle
+wrapper; CI uses `gradle-version: '8.9'`).
 
 ```
-./gradlew assembleKosherRelease    # app/build/outputs/apk/kosher/release/
-./gradlew assembleRelease          # all four editions
-./gradlew assembleKosherDebug      # debug build of the main edition
+gradle assembleKosherRelease    # app/build/outputs/apk/kosher/release/app-kosher-release(-unsigned).apk
+gradle assembleRelease          # all four editions
+gradle assembleKosherDebug      # debug build of the main edition
 ```
 
 Release signing reads `KEYSTORE_FILE` (default `/tmp/release.keystore`),
