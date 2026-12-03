@@ -2,6 +2,7 @@ package com.shomer.email.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -13,6 +14,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
 import com.shomer.email.db.MailDb
+import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
@@ -27,12 +29,22 @@ class AccountsActivity : SoftKeyActivity() {
 
     private val rows = ArrayList<Row>()
     private lateinit var adapter: Adapter
+    private var list: RecyclerView? = null
+
+    override val okClicksOnRelease = true
+
+    // up/down: exactly one account per press
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (list?.stepRow(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_accounts)
         com.shomer.email.input.SoftKeys.maybeOfferSetup(this)
         val list = findViewById<RecyclerView>(R.id.accountList)
+        this.list = list
         list.layoutManager = LinearLayoutManager(this)
         adapter = Adapter()
         list.adapter = adapter

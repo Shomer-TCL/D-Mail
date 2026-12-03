@@ -21,6 +21,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
 import com.shomer.email.Settings
 import com.shomer.email.db.MailDb
+import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailText
@@ -292,6 +293,19 @@ class MessageListActivity : SoftKeyActivity() {
                 else getString(R.string.t9_status_fmt, digits, rows.size)
             )
         }
+    }
+
+    override val okClicksOnRelease = true
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // a Menu key opens More, on key up so the menu's window doesn't get the release
+        if (event.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled && ::list.isInitialized) moreMenu()
+            return true
+        }
+        // up/down: exactly one message per press
+        if (::list.isInitialized && list.stepRow(event)) return true
+        return super.dispatchKeyEvent(event)
     }
 
     // ---- T9: digit keys filter the list ----

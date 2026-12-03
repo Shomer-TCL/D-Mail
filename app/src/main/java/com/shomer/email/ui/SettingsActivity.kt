@@ -1,6 +1,8 @@
 package com.shomer.email.ui
 
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.ViewGroup
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -20,12 +22,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.shomer.email.R
+import com.shomer.email.dpad.pageStep
 import com.shomer.email.Settings
 import com.shomer.email.input.SoftKeys
 import com.shomer.email.notify.Notifier
 import com.shomer.email.security.AccountStore
 
 class SettingsActivity : SoftKeyActivity() {
+
+    override val okClicksOnRelease = true
+
+    // up/down: the next setting if it's near, else the page scrolls a fixed step
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (findViewById<ViewGroup>(R.id.settingsScroll)?.pageStep(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
 
     private val pageSizes = listOf(25, 50, 100, 200)
     // -1 = refresh on open only when stale (>15 min); 0 = off; 1440 = daily.

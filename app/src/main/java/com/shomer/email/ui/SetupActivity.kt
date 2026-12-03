@@ -30,6 +30,8 @@ class SetupActivity : SoftKeyActivity() {
         const val EXTRA_ACCOUNT_ID = "accountId"
     }
 
+    override val okClicksOnRelease = true
+
     private data class Preset(
         val label: String,
         val imapHost: String, val imapPort: Int, val imapSsl: Boolean,

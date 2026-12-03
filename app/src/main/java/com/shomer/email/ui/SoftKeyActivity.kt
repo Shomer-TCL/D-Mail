@@ -6,6 +6,7 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.shomer.email.R
+import com.shomer.email.dpad.OkHold
 import com.shomer.email.input.SoftKeys
 
 /**
@@ -18,6 +19,13 @@ open class SoftKeyActivity : ScaledActivity() {
     private var leftAction: (() -> Unit)? = null
     private var rightAction: (() -> Unit)? = null
     private var bar: View? = null
+
+    /**
+     * True for a screen where OK clicks on release and a held OK runs the focused row's long-click once (its actions).
+     * Reading (the message view keeps OK for links) and Compose (hold OK to record) keep it false.
+     */
+    protected open val okClicksOnRelease = false
+    private val okHold = OkHold()
 
     override fun setContentView(layoutResID: Int) {
         val root = LinearLayout(this)
@@ -79,6 +87,9 @@ open class SoftKeyActivity : ScaledActivity() {
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) action()
                 return true // consume DOWN and UP so nothing else reacts
             }
+        }
+        if (okClicksOnRelease && okHold.handle(event, currentFocus)) {
+            return true
         }
         return super.dispatchKeyEvent(event)
     }
