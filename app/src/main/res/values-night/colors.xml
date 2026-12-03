@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shomer modern look (store palette) -->
+    <color name="colorPrimary">#3D8BFF</color>
+    <color name="cardBg">#FF161B22</color>
+    <color name="cardFocus">#FF1E2A3C</color>
+    <color name="focusHighlight">#4D3D8BFF</color>
+    <color name="avatarBackground">#2A313C</color>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shomer modern look: rounded card per list row, small gap between rows,
+     focus = lighter fill + 2dp accent outline. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="4dp" android:insetRight="4dp"
+    android:insetTop="2dp" android:insetBottom="2dp">
+    <selector>
+        <item android:state_focused="true">
+            <shape android:shape="rectangle">
+                <corners android:radius="12dp" />
+                <solid android:color="@color/cardFocus" />
+                <stroke android:width="2dp" android:color="@color/focusStroke" />
+            </shape>
+        </item>
+        <item android:state_pressed="true">
+            <shape android:shape="rectangle">
+                <corners android:radius="12dp" />
+                <solid android:color="@color/cardFocus" />
+            </shape>
+        </item>
+        <item>
+            <shape android:shape="rectangle">
+                <corners android:radius="12dp" />
+                <solid android:color="@color/cardBg" />
+            </shape>
+        </item>
+    </selector>
+</inset>

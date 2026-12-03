@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shomer modern look: dark slate page, card surfaces, one blue accent. -->
+    <style name="Theme.DMail" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/colorAccent</item>
+        <item name="colorSecondaryContainer">#1E2A3C</item>
+        <item name="colorOnSecondaryContainer">#F2F4F7</item>
+        <item name="android:windowBackground">#0B0E13</item>
+        <item name="android:colorBackground">#0B0E13</item>
+        <item name="colorSurface">#0B0E13</item>
+        <item name="colorSurfaceContainer">#161B22</item>
+        <item name="colorSurfaceContainerHigh">#1E2A3C</item>
+        <item name="colorSurfaceVariant">#2A313C</item>
+        <item name="colorOnSurface">#F2F4F7</item>
+        <item name="colorOnBackground">#F2F4F7</item>
+        <item name="colorOnSurfaceVariant">#9AA4B2</item>
+        <item name="colorOutline">#9AA4B2</item>
+        <item name="android:textColorPrimary">#F2F4F7</item>
+        <item name="android:textColorSecondary">#9AA4B2</item>
+        <item name="android:statusBarColor">#0B0E13</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

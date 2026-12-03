@@ -108,7 +108,15 @@ object Settings {
     fun setNotifyShowHeader(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("notifyShowHeader", v).apply()
 
     /** Theme: "system" | "light" | "dark". */
-    fun theme(ctx: Context): String = p(ctx).getString("theme", "system") ?: "system"
+    fun theme(ctx: Context): String {
+        val sp = p(ctx)
+        // Shomer modern look (modern-1): dark Shomer palette by default, and
+        // once for existing installs; Light / System stay in Settings.
+        if (!sp.getBoolean("shomer_modern_applied", false)) {
+            sp.edit().putString("theme", "dark").putBoolean("shomer_modern_applied", true).apply()
+        }
+        return sp.getString("theme", "dark") ?: "dark"
+    }
     fun setTheme(ctx: Context, v: String) = p(ctx).edit().putString("theme", v).apply()
     fun nightMode(ctx: Context): Int = when (theme(ctx)) {
         "light" -> AppCompatDelegate.MODE_NIGHT_NO

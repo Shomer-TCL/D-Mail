@@ -2,9 +2,12 @@
 <resources>
     <color name="colorPrimary">#3D6DB5</color>
     <color name="colorPrimaryDark">#123A6D</color>
-    <color name="colorAccent">#3D8BFD</color>
-    <color name="focusHighlight">#333D8BFD</color>
-    <color name="focusStroke">#3D8BFD</color>
+    <color name="colorAccent">#3D8BFF</color>
+    <color name="focusHighlight">#333D8BFF</color>
+    <color name="focusStroke">#3D8BFF</color>
+    <!-- list cards (Shomer modern look); dark values in values-night -->
+    <color name="cardBg">#FFF2F4F7</color>
+    <color name="cardFocus">#FFDCE8FB</color>
     <color name="avatarBackground">#455A64</color>
     <color name="ic_launcher_background">#1A4D8F</color>
 </resources>

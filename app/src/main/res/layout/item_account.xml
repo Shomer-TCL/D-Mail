@@ -3,12 +3,13 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
-    android:padding="8dp"
+    android:paddingStart="12dp" android:paddingEnd="12dp"
+    android:paddingTop="10dp" android:paddingBottom="10dp"
     android:gravity="center_vertical"
     android:focusable="true"
     android:clickable="true"
     android:longClickable="true"
-    android:background="@drawable/focus_bg">
+    android:background="@drawable/card_bg">
 
     <LinearLayout
         android:layout_width="0dp"
