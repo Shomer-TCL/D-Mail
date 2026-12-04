@@ -57,6 +57,8 @@ class SettingsActivity : SoftKeyActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
+        // Shomer: label the left soft key so the bar shows on this screen too.
+        setSoftKeys(getString(R.string.soft_back), { finish() })
 
         bindSpinner(
             R.id.themeSpinner,

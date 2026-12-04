@@ -145,12 +145,14 @@
     <string name="learn_title">Learn soft keys</string>
     <string name="learn_press_left">Press the LEFT soft key</string>
     <string name="learn_press_right">Now press the RIGHT soft key</string>
-    <string name="learn_done">Both keys captured — select Save.</string>
+    <string name="learn_done">Both keys captured.</string>
     <string name="learn_captured_left">Left soft key captured (code %1$d).</string>
     <string name="learn_captured_both">Left: code %1$d · Right: code %2$d</string>
     <string name="learn_reserved">That\'s a normal key (code %1$d) — it keeps working as usual. Press the soft key itself.</string>
     <string name="learn_same_key">That\'s the same key as the left one — press the RIGHT soft key.</string>
     <string name="learn_save">Save</string>
+    <string name="learn_soft_press">Press this key</string>
+    <string name="learn_soft_retry">Retry</string>
     <string name="learn_note">Normal keys (arrows, numbers, letters, volume, Back…) can\'t be captured and keep their usual function during setup and afterwards.</string>
 
     <!-- Notifications -->
@@ -169,7 +171,7 @@
     </plurals>
 
     <!-- Tap-to-copy / pure text -->
-    <string name="settings_tap_contacts">Tap-to-copy emails &amp; phone numbers</string>
+    <string name="settings_tap_contacts">OK-to-copy emails &amp; phone numbers</string>
     <string name="settings_on">On</string>
     <string name="settings_off_label">Off</string>
     <string name="email_dialog_title">Email address</string>
@@ -200,8 +202,8 @@
 
     <!-- v0.7: attachments (Plus/Pro) -->
     <plurals name="read_attachments_fmt">
-        <item quantity="one">📎 %d attachment — tap to open or save</item>
-        <item quantity="other">📎 %d attachments — tap to open or save</item>
+        <item quantity="one">📎 %d attachment</item>
+        <item quantity="other">📎 %d attachments</item>
     </plurals>
     <string name="read_attachments_title">Attachments</string>
     <string name="att_open">Open with another app</string>
@@ -212,7 +214,7 @@
     <string name="att_saved_fmt">Saved to %1$s</string>
     <string name="att_save_failed">Could not save.</string>
     <string name="compose_attach">Attach</string>
-    <string name="compose_attached_fmt">📎 %1$d attached: %2$s — tap to remove</string>
+    <string name="compose_attached_fmt">📎 %1$d attached: %2$s</string>
     <string name="compose_remove_title">Remove attachment</string>
     <string name="compose_too_big">Attachments too large (20 MB total limit).</string>
     <string name="compose_attach_failed">Could not attach that file.</string>
@@ -220,12 +222,12 @@
     <!-- v0.7: images (Pro) -->
     <string name="settings_view_mode">Default message view</string>
     <string name="view_text">Text only</string>
-    <string name="view_textimg">Text + images (tap to load)</string>
+    <string name="view_textimg">Text + images (OK to load)</string>
     <string name="view_html">Original HTML</string>
-    <string name="read_meta_pro_fmt">%1$s · %2$s — tap to change view</string>
+    <string name="read_meta_pro_fmt">%1$s · %2$s</string>
     <plurals name="images_load_all_fmt">
-        <item quantity="one">🖼 %d image — tap to load</item>
-        <item quantity="other">🖼 %d images — tap to load all</item>
+        <item quantity="one">🖼 %d image</item>
+        <item quantity="other">🖼 %d images</item>
     </plurals>
     <string name="images_all_loaded">🖼 %1$d image(s) loaded</string>
     <string name="images_load_html">🖼 Load images</string>
@@ -262,7 +264,7 @@
     <string name="font_serif">Serif</string>
     <string name="font_mono">Monospace</string>
     <string name="settings_images_auto">Auto-load images</string>
-    <string name="images_auto_never">Never (tap each time)</string>
+    <string name="images_auto_never">Never (OK each time)</string>
     <string name="images_auto_always">Always</string>
     <string name="settings_reset_senders">Reset per-sender image rules</string>
     <string name="senders_cleared">Per-sender rules cleared.</string>
@@ -295,7 +297,7 @@
     <!-- Contacts picker -->
     <string name="contacts_add_to">To: contacts</string>
     <string name="contacts_add_cc">Cc: contacts</string>
-    <string name="contacts_type_hint">Type a name on the keypad (T9). OK picks.</string>
+    <string name="contacts_type_hint">Type a name on the keypad (T9).</string>
     <string name="contacts_filter_fmt">T9 %1$s: %2$d found. Back erases.</string>
     <string name="contacts_need_permission">Allow Contacts, then press the button again.</string>
     <string name="contacts_none">No contacts with an email address on this phone.</string>
@@ -309,7 +311,9 @@
     <string name="select_on_fmt">[x] %1$s</string>
     <string name="select_off_fmt">[ ] %1$s</string>
     <string name="select_title_fmt">%1$d selected</string>
-    <string name="select_hint">OK ticks or unticks. Hold OK for actions. Back stops selecting.</string>
+    <string name="soft_back">Back</string>
+    <string name="select_soft_done">Done</string>
+    <string name="select_actions">Actions</string>
     <string name="select_none">Nothing is ticked.</string>
     <string name="select_all">Tick all shown</string>
     <string name="select_done">Stop selecting</string>
@@ -350,7 +354,7 @@
     <string name="outbox_put">Put in Outbox, retry later</string>
     <!-- Hold-to-record voice note -->
     <string name="mic_permission_hint">Allow the microphone, then hold OK again to record.</string>
-    <string name="hold_rec_hint">Recording… let go of OK to attach. Any other key throws it away.</string>
+    <string name="hold_rec_hint">Recording…</string>
     <string name="rec_failed">Could not start the microphone</string>
     <string name="hold_rec_too_short">Too short; nothing attached</string>
     <string name="hold_rec_attached_fmt">Voice note attached: %1$s</string>

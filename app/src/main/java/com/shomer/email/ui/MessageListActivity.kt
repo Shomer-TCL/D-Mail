@@ -116,10 +116,7 @@ class MessageListActivity : SoftKeyActivity() {
         loadOlder.setOnClickListener { loadOlderPage() }
 
         // Soft keys (when enabled): most-used actions for this screen.
-        setSoftKeys(
-            getString(R.string.list_compose), { compose() },
-            getString(R.string.list_folders), { pickFolder() }
-        )
+        normalSoftKeys()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
             != PackageManager.PERMISSION_GRANTED
@@ -688,12 +685,23 @@ class MessageListActivity : SoftKeyActivity() {
         selected = membersOf(first).toMutableSet()
         updateTitle()
         show()
-        showStatus(getString(R.string.select_hint))
+        // Shomer: no hint line; the soft-key bar names what the keys do while selecting.
+        setSoftKeys(
+            getString(R.string.select_soft_done), { endSelect() },
+            getString(R.string.select_actions), { bulkActions() }
+        )
     }
+
+    /** Soft keys (when enabled): most-used actions for this screen. */
+    private fun normalSoftKeys() = setSoftKeys(
+        getString(R.string.list_compose), { compose() },
+        getString(R.string.list_folders), { pickFolder() }
+    )
 
     private fun endSelect() {
         selected = null
         status.visibility = View.GONE
+        normalSoftKeys()
         updateTitle()
         show()
     }
