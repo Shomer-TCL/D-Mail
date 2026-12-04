@@ -7,7 +7,8 @@
     left / right = Android keyCode integers sent by the physical soft keys.
 
     When "Soft keys" is set to Automatic (the default), the feature turns on
-    ONLY for devices listed here. To add a device, have its owner use
+    for devices listed here, or whose keypad reports the standard
+    SOFT_LEFT / SOFT_RIGHT keys. To add a device, have its owner use
     Settings > Soft keys > Custom once, then Settings > "Soft-key report for
     this device" produces a ready-to-paste profile line.
 -->
@@ -16,4 +17,9 @@
     <profile model="SC3218" left="1" right="2" />
     <!-- Summit Boost Flip -->
     <profile model="SL006D" left="1" right="2" />
+    <!-- TCL Flip 2 / Go Flip 2 (4058G confirmed by a published build fingerprint;
+         T408DL and 4058L are the sibling model numbers, unverified as Build.MODEL) -->
+    <profile model="T408DL" left="1" right="2" />
+    <profile model="4058G" left="1" right="2" />
+    <profile model="4058L" left="1" right="2" />
 </profiles>

@@ -1,6 +1,7 @@
 package com.shomer.email.input
 
 import android.content.Context
+import android.view.KeyCharacterMap
 import android.os.Build
 import android.view.KeyEvent
 import com.shomer.email.R
@@ -55,8 +56,20 @@ object SoftKeys {
         if (!profilesLoaded) {
             profilesLoaded = true
             profileCodes = runCatching { parseProfiles(ctx, Build.MODEL) }.getOrNull()
+                ?: runCatching { keypadSoftKeys() }.getOrNull()
         }
         return profileCodes
+    }
+
+    /**
+     * Fallback for models not in the list: if the built-in keypad reports the
+     * standard soft-key codes (KEYCODE_SOFT_LEFT = 1, KEYCODE_SOFT_RIGHT = 2),
+     * as e.g. the TCL Flip 2 keypad does, use those.
+     */
+    private fun keypadSoftKeys(): Pair<Int, Int>? {
+        val codes = intArrayOf(KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
+        val has = KeyCharacterMap.deviceHasKeys(codes)
+        return if (has.all { it }) KeyEvent.KEYCODE_SOFT_LEFT to KeyEvent.KEYCODE_SOFT_RIGHT else null
     }
 
     private fun parseProfiles(ctx: Context, model: String): Pair<Int, Int>? {

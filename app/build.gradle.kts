@@ -75,6 +75,14 @@ android {
         jvmTarget = "17"
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            it.systemProperty("robolectric.graphicsMode", "NATIVE")
+            System.getenv("SHOTS_DIR")?.let { d -> it.systemProperty("shots.dir", d) }
+        }
+    }
+
     packaging {
         resources.excludes += setOf(
             "META-INF/LICENSE", "META-INF/LICENSE.txt", "META-INF/LICENSE.md",
@@ -98,4 +106,7 @@ dependencies {
     // attachment bytes are never requested from the server at all.
     implementation("com.sun.mail:android-mail:1.6.7")
     implementation("com.sun.mail:android-activation:1.6.7")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.13")
 }
