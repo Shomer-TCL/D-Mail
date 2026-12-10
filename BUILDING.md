@@ -4,9 +4,11 @@
 
 ## CI
 
-GitHub Actions (`.github/workflows/build.yml`) builds on every push:
+When GitHub Actions is enabled, `.github/workflows/build.yml` first runs a
+mandatory four-edition `EditionPrivacyTest` matrix. If any edition fails, no
+APK job, signing step, or release upload runs.
 
-- Always: unsigned **debug APKs** for all four flavors, as an Actions artifact.
+- After the gate passes: **debug APKs** for all four flavors, as an Actions artifact.
 - With signing secrets configured: signed **release APKs** for all four.
 - Pushing a tag starting with `v` (e.g. `v0.7.1`) publishes a GitHub Release
   with `D-Mail-Kosher-…`, `D-Mail-Plus-…`, `D-Mail-Pro-…`, and
@@ -27,15 +29,26 @@ Signing secrets (repo Settings → Secrets and variables → **Actions**):
 (there is no Gradle wrapper in this repo).
 Per-flavor: `gradle assembleKosherDebug`, `assembleProRelease`, etc.
 
+The same gate can be run locally with Gradle 8.9 before building:
+
+```sh
+DMAIL_EXPECTED_EDITION=kosher gradle :app:testKosherDebugUnitTest --tests '*EditionPrivacyTest'
+DMAIL_EXPECTED_EDITION=plus gradle :app:testPlusDebugUnitTest --tests '*EditionPrivacyTest'
+DMAIL_EXPECTED_EDITION=pro gradle :app:testProDebugUnitTest --tests '*EditionPrivacyTest'
+DMAIL_EXPECTED_EDITION=gefilte gradle :app:testGefilteDebugUnitTest --tests '*EditionPrivacyTest'
+```
+
 ## Flavors
 
 `app/build.gradle.kts` defines four product flavors (dimension `policy`):
 kosher, plus, pro, gefilte. Each has its own `applicationId`, display name
 (via `resValue`), and a `FlavorConfig.kt` in `app/src/<flavor>/java/…`
 declaring compile-time capabilities (`ATTACHMENTS`, `IMAGES`,
-`WEBVIEW_IMAGES`). Kosher-critical enforcement lives in
-`mail/BodyExtractor.kt` and `ui/SafeWebView.kt`, both gated on those
-constants. **Do not weaken those two files.**
+`WEBVIEW_IMAGES`). Privacy enforcement lives in `mail/BodyExtractor.kt`,
+`ui/ReadPrivacyPolicy.kt`, `ui/SafeWebView.kt` and the per-message reader state.
+`EditionPrivacyTest` checks compile-time capabilities, metadata-only handling of
+blocked MIME parts, opt-in defaults, and isolation between messages. It is not
+a device-level WebView or IMAP integration test.
 
 ## Adding a soft-key device profile
 

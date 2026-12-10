@@ -11,16 +11,20 @@ One codebase builds four editions (Gradle product flavors, dimension `policy`). 
 installs side by side with its own accounts and cache. What each may do is fixed at
 compile time in `app/src/<flavor>/java/com/shomer/email/FlavorConfig.kt`.
 
-| Flavor | App name | Package | Attachments | Images |
+| Edition | Flavor / package | Attachment bytes | Images in text view | Remote images in HTML view |
 | --- | --- | --- | --- | --- |
-| `kosher` (main) | D-Mail Kosher | `com.shomer.email` | never downloaded | never |
-| `plus` | D-Mail Plus | `com.shomer.email.plus` | open / save / send | never |
-| `pro` | D-Mail Pro | `com.shomer.email.pro` | open / save / send | on request, fetched by the app |
-| `gefilte` | D-Mail Max | `com.shomer.email.gefilte` | open / save / send | on request, loaded by the WebView |
+| **D-Mail Kosher** | `kosher` / `com.shomer.email` | Never downloaded; metadata only | Not available | Not available |
+| **D-Mail Plus** | `plus` / `com.shomer.email.plus` | Open, save or send on request | Not available | Not available |
+| **D-Mail Pro** | `pro` / `com.shomer.email.pro` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Loaded by WebView only after opt-in |
+| **D-Mail Max** | `gefilte` / `com.shomer.email.gefilte` | Open, save or send on request | Remote images loaded by WebView after opt-in; embedded images fetched by the app | Loaded by WebView only after opt-in |
 
-In every edition message bodies are shown as plain text by default, remote content never
-loads on its own, and links never open by themselves. The enforcement lives in
-`mail/BodyExtractor.kt` and `ui/SafeWebView.kt`; do not weaken those files.
+All editions open messages as text by default (Pro/Max can show unloaded image
+placeholders or use a chosen default view). Remote images are off by default;
+Pro/Max can load them for one message or use an explicitly enabled automatic
+setting. A one-message approval never carries over to the next message. Links
+do not navigate automatically, and JavaScript and file/content access remain
+off even when images are enabled. The four-edition privacy suite gates future
+CI builds and releases; see [BUILDING.md](BUILDING.md).
 
 ## Features
 

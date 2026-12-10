@@ -17,15 +17,15 @@ import com.shomer.email.mail.MailText
 import java.io.ByteArrayInputStream
 
 /**
- * KOSHER ENFORCEMENT — RENDER LAYER (kosher/plus flavors). Compiled in per flavor.
+ * Privacy enforcement for rendering, using the capabilities compiled into each edition.
  *
  * Default state: a WebView that cannot make any network request. JavaScript
  * off, network loads blocked, every resource request intercepted with an
  * empty response, navigation swallowed, file/content access off. Bodies are
  * converted to plain text in the app's own theme — no colors, no buttons.
  *
- * D-Mail Pro adds two opt-in render modes, gated on FlavorConfig.IMAGES and
- * only ever activated by an explicit user action:
+ * Pro and Max offer separate render modes; remote content still requires a
+ * per-message action or a previously enabled image auto-load preference:
  *  - TEXT_IMG: pure text + [image] placeholders; a tapped image is fetched
  *    by the app and re-rendered inline as a data: URI (no WebView network).
  *  - HTML: sanitized original HTML; network image loading is enabled ONLY
@@ -52,8 +52,8 @@ class SafeWebView @JvmOverloads constructor(
     /** Reading position 0–100 while the body scrolls. */
     var onScrollPercent: ((Int) -> Unit)? = null
 
-    /** When true (Pro HTML mode, after "Load images"), requests pass through. */
-    private var allowNetwork = false
+    @Volatile private var allowNetwork = false
+    @Volatile private var allowLocalImages = false
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
@@ -94,9 +94,10 @@ class SafeWebView @JvmOverloads constructor(
                 view: WebView,
                 request: WebResourceRequest
             ): WebResourceResponse? {
-                // Pro HTML mode with images explicitly loaded: let requests through.
-                if (allowNetwork && FlavorConfig.IMAGES) return null
-                // Otherwise: no resource request of any scheme is ever allowed out.
+                if (ReadPrivacyPolicy.mayAllowResource(
+                        request.url.scheme, request.isForMainFrame, allowLocalImages, allowNetwork
+                    )) return null
+                // The document CSP further restricts allowed HTTP(S) requests to images.
                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
             }
 
@@ -110,6 +111,7 @@ class SafeWebView @JvmOverloads constructor(
 
     private fun lockNetwork() {
         allowNetwork = false
+        allowLocalImages = false
         settings.blockNetworkLoads = true
         settings.blockNetworkImage = true
         settings.loadsImagesAutomatically = false
@@ -169,13 +171,14 @@ class SafeWebView @JvmOverloads constructor(
         cidImages: Map<String, String> = emptyMap(),
         networkImages: Boolean = false
     ): List<String> {
-        val effMode = if (FlavorConfig.IMAGES) mode else RenderMode.TEXT
+        val effMode = if (ReadPrivacyPolicy.mayRenderImages(mode != RenderMode.TEXT)) mode else RenderMode.TEXT
         settings.textZoom = (Settings.textScale(context) * 100).toInt()
 
         // Data URIs need image rendering on; network stays locked unless the
         // Pro user explicitly loaded images in HTML mode.
         lockNetwork()
         if (effMode != RenderMode.TEXT) {
+            allowLocalImages = true
             // data: URIs are not "network images", but some OEM WebViews get
             // this wrong — blockNetworkImage stays off whenever images are
             // expected. The network itself remains dead via blockNetworkLoads
@@ -186,9 +189,9 @@ class SafeWebView @JvmOverloads constructor(
 
         // Native WebView image loading: HTML mode after "Load images", or
         // D-Mail Max TEXT_IMG once the user loaded a remote image.
-        val netHtml = effMode == RenderMode.HTML && networkImages && FlavorConfig.IMAGES
-        val netTextImg = effMode == RenderMode.TEXT_IMG && FlavorConfig.WEBVIEW_IMAGES &&
-                loadedImages.containsValue(NET_MARK)
+        val netHtml = effMode == RenderMode.HTML && ReadPrivacyPolicy.mayLoadRemoteImagesInHtml(networkImages)
+        val netTextImg = effMode == RenderMode.TEXT_IMG &&
+                ReadPrivacyPolicy.mayLoadNativeImagesInText(loadedImages.containsValue(NET_MARK))
         if (netHtml || netTextImg) {
             allowNetwork = true
             settings.blockNetworkLoads = false
@@ -199,7 +202,7 @@ class SafeWebView @JvmOverloads constructor(
         val doc: String = when {
             effMode == RenderMode.HTML && !html.isNullOrBlank() -> {
                 setBackgroundColor(Color.WHITE) // HTML emails assume a light canvas
-                buildHtmlDoc(html, cidImages)
+                buildHtmlDoc(html, cidImages, netHtml)
             }
             else -> {
                 setBackgroundColor(textBgColor())
@@ -215,16 +218,12 @@ class SafeWebView @JvmOverloads constructor(
 
     // ---- Documents ----
 
-    private fun headMeta(allowNetImg: Boolean): String {
-        val img = if (allowNetImg) "data: http: https:" else "data:"
-        return "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src $img; style-src 'unsafe-inline'\">" +
+    private fun headMeta(allowNetImg: Boolean, colorScheme: String = "light dark"): String {
+        val csp = ReadPrivacyPolicy.contentSecurityPolicy(allowNetImg)
+        return "<meta http-equiv=\"Content-Security-Policy\" content=\"$csp\">" +
                 "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-                "<meta name=\"color-scheme\" content=\"light dark\">"
+                "<meta name=\"color-scheme\" content=\"$colorScheme\">"
     }
-
-    private val htmlHeadMeta =
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-                "<meta name=\"color-scheme\" content=\"light\">"
 
     private fun baseCss(): String {
         val (bg, fg, link) = textColors()
@@ -258,7 +257,7 @@ class SafeWebView @JvmOverloads constructor(
     }
 
     /** Pro HTML mode: sanitized original markup; cid: images substituted with data URIs. */
-    private fun buildHtmlDoc(html: String, cidImages: Map<String, String>): String {
+    private fun buildHtmlDoc(html: String, cidImages: Map<String, String>, networkImages: Boolean): String {
         var out = stripActiveContent(html)
         if (cidImages.isNotEmpty()) {
             out = Regex("(?i)(src\\s*=\\s*([\"']))cid:([^\"']+)\\2").replace(out) { m ->
@@ -268,7 +267,7 @@ class SafeWebView @JvmOverloads constructor(
             }
         }
         val style = "<style>img{max-width:100%;height:auto;}body{margin:8px;}</style>"
-        return "<html><head>$htmlHeadMeta$style</head><body>$out</body></html>"
+        return "<html><head>${headMeta(networkImages, "light")}$style</head><body>$out</body></html>"
     }
 
     // ---- Text pipeline ----
@@ -382,6 +381,8 @@ class SafeWebView @JvmOverloads constructor(
             .replace(Regex("(?is)<iframe.*?</iframe>"), "")
             .replace(Regex("(?is)<object.*?</object>"), "")
             .replace(Regex("(?is)<embed[^>]*>"), "")
+            .replace(Regex("(?is)<meta\\b[^>]*>"), "")
+            .replace(Regex("(?is)<base\\b[^>]*>"), "")
             .replace(Regex("(?is)\\son\\w+\\s*=\\s*\"[^\"]*\""), "")
             .replace(Regex("(?is)\\son\\w+\\s*=\\s*'[^']*'"), "")
 }

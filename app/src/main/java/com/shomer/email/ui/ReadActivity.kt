@@ -60,6 +60,9 @@ class ReadActivity : SoftKeyActivity() {
     private val loadedImages = HashMap<Int, String>()   // TEXT_IMG: idx -> data URI
     private val cidImages = HashMap<String, String>()   // HTML: cid -> data URI
     private var htmlImagesOn = false
+    private val messageScope = ReadMessageScope()
+    private var autoTextImagesAttempted = false
+    private var autoHtmlImagesAttempted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -126,8 +129,11 @@ class ReadActivity : SoftKeyActivity() {
         if (index in uids.indices) db.message(account.id, folder, uids[index]) else null
 
     private fun load() {
+        // Late results from the old message cannot change the current reader state.
+        val requestToken = messageScope.next()
         if (index !in uids.indices) { finish(); return }
-        // Per-message image state resets.
+        autoTextImagesAttempted = false
+        autoHtmlImagesAttempted = false
         imageSrcs = emptyList()
         loadedImages.clear()
         cidImages.clear()
@@ -161,6 +167,7 @@ class ReadActivity : SoftKeyActivity() {
                     }
                 }
             }
+            if (!messageScope.isCurrent(requestToken)) return@launch
             val msg = db.message(account.id, folder, uid)
             if (msg != null) applyMessageDefaults(msg)
             if (result.isFailure || msg == null || !msg.bodyFetched) {
@@ -215,15 +222,23 @@ class ReadActivity : SoftKeyActivity() {
 
     /** "Always load" (global or this sender) kicks in right after render. */
     private fun autoLoadIfWanted(msg: MailDb.CachedMessage) {
-        if (!FlavorConfig.IMAGES) return
-        val auto = Settings.imagesAuto(this) == "always" ||
-                (sender(msg).isNotBlank() && Settings.imagesSenders(this).contains(sender(msg)))
+        val from = sender(msg)
+        val auto = ReadPrivacyPolicy.mayAutoLoadImages(
+            globalOptIn = Settings.imagesAuto(this) == "always",
+            senderOptIn = from.isNotBlank() && Settings.imagesSenders(this).contains(from)
+        )
         if (!auto) return
         when (viewMode) {
             SafeWebView.RenderMode.TEXT_IMG ->
-                if (imageSrcs.indices.any { it !in loadedImages }) loadAllImages(silent = true)
+                if (!autoTextImagesAttempted && imageSrcs.indices.any { it !in loadedImages }) {
+                    autoTextImagesAttempted = true
+                    loadAllImages(silent = true)
+                }
             SafeWebView.RenderMode.HTML ->
-                if (!htmlImagesOn) enableHtmlImages(silent = true)
+                if (!autoHtmlImagesAttempted && !htmlImagesOn) {
+                    autoHtmlImagesAttempted = true
+                    enableHtmlImages(silent = true)
+                }
             else -> {}
         }
     }
@@ -412,9 +427,11 @@ class ReadActivity : SoftKeyActivity() {
         if (index !in uids.indices || idx !in imageSrcs.indices || loadedImages.containsKey(idx)) return
         val uid = uids[index]
         val src = imageSrcs[idx]
+        val requestToken = messageScope.token
         Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
             val dataUri = withContext(Dispatchers.IO) { runCatching { fetchOneImage(src, uid) }.getOrNull() }
+            if (!messageScope.isCurrent(requestToken)) return@launch
             if (dataUri == null) {
                 Toast.makeText(this@ReadActivity, R.string.images_failed, Toast.LENGTH_SHORT).show()
             } else {
@@ -427,19 +444,18 @@ class ReadActivity : SoftKeyActivity() {
     private fun loadAllImages(silent: Boolean = false) {
         if (index !in uids.indices) return
         val uid = uids[index]
-        val todo = imageSrcs.indices.filter { it !in loadedImages }
+        val requestToken = messageScope.token
+        val todo = imageSrcs.withIndex().filter { it.index !in loadedImages }
         if (todo.isEmpty()) return
         if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
-            var failures = 0
-            withContext(Dispatchers.IO) {
-                for (i in todo) {
-                    val dataUri = runCatching { fetchOneImage(imageSrcs[i], uid) }.getOrNull()
-                    if (dataUri != null) loadedImages[i] = dataUri else failures++
-                }
+            val results = withContext(Dispatchers.IO) {
+                todo.associate { (i, src) -> i to runCatching { fetchOneImage(src, uid) }.getOrNull() }
             }
+            if (!messageScope.isCurrent(requestToken)) return@launch
+            results.forEach { (i, dataUri) -> if (dataUri != null) loadedImages[i] = dataUri }
             current()?.let { render(it) }
-            if (failures > 0) {
+            if (results.values.any { it == null }) {
                 Toast.makeText(this@ReadActivity, R.string.images_some_failed, Toast.LENGTH_SHORT).show()
             }
         }
@@ -449,21 +465,24 @@ class ReadActivity : SoftKeyActivity() {
     private fun enableHtmlImages(silent: Boolean = false) {
         if (index !in uids.indices || htmlImagesOn) return
         val uid = uids[index]
+        val requestToken = messageScope.token
         val html = current()?.bodyHtml ?: ""
         val cids = Regex("(?i)src\\s*=\\s*([\"'])cid:([^\"']+)\\1").findAll(html)
             .map { it.groupValues[2].trim() }.distinct().toList()
         if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
-            withContext(Dispatchers.IO) {
-                for (cid in cids) {
+            val results = withContext(Dispatchers.IO) {
+                val imap = ImapService(account, folder)
+                cids.mapNotNull { cid ->
                     runCatching {
-                        ImapService(account, folder).fetchEmbeddedByCid(uid, cid)?.let { (bytes, mime) ->
-                            cidImages[cid] =
-                                "data:$mime;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        imap.fetchEmbeddedByCid(uid, cid)?.let { (bytes, mime) ->
+                            cid to ("data:$mime;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP))
                         }
-                    }
+                    }.getOrNull()
                 }
             }
+            if (!messageScope.isCurrent(requestToken)) return@launch
+            cidImages.putAll(results)
             htmlImagesOn = true
             current()?.let { render(it) }
         }

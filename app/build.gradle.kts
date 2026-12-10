@@ -15,10 +15,8 @@ android {
         versionName = "0.8.2"
     }
 
-    // Three apps, one codebase. The dial is "how much of the message gets
-    // through": kosher = text only; plus = + attachments; pro = + images.
-    // Each flavor supplies its own FlavorConfig.kt (src/<flavor>/java/...)
-    // and its own applicationId so all three install side by side.
+    // Four installable editions. Each supplies a separate FlavorConfig.kt
+    // (src/<flavor>/java/...) and applicationId. See the privacy matrix in README.md.
     flavorDimensions += "policy"
     productFlavors {
         create("kosher") {

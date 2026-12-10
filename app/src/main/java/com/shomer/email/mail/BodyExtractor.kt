@@ -15,8 +15,8 @@ import javax.mail.internet.MimeUtility
  * their names/sizes recorded from BODYSTRUCTURE — metadata only; their BYTES
  * are never requested unless a fetch function below is called, and those
  * functions hard-require the flavor capability:
- *  - findBlockedPart: FlavorConfig.ATTACHMENTS (Plus, Pro)
- *  - findCidPart:     FlavorConfig.IMAGES      (Pro)
+ *  - findBlockedPart: FlavorConfig.ATTACHMENTS (Plus, Pro, Max)
+ *  - findCidPart:     FlavorConfig.IMAGES      (Pro, Max)
  * In the Kosher flavor both constants are false, so no code path can read a
  * non-text part's content. Do not weaken this class.
  */
@@ -67,11 +67,15 @@ object BodyExtractor {
      * Blocked-part numbering is identical in every mode by construction.
      */
     private fun traverse(part: Part, out: Extracted?, seekIndex: Int, seekCid: String?, counter: IntArray): Part? {
-        val disposition = runCatching { part.disposition }.getOrNull()
-        val isAttachment = disposition != null && disposition.equals(Part.ATTACHMENT, ignoreCase = true)
+        val disposition = runCatching { part.disposition }.getOrElse { return null }
+        val filename = runCatching { part.fileName }.getOrElse { return null }
+        // Some senders omit Content-Disposition and set only a filename.
+        // Explicit/named multipart attachments are opaque too: don't traverse
+        // their children and accidentally fetch an attached text body.
+        val isAttachment = disposition.equals(Part.ATTACHMENT, ignoreCase = true) || !filename.isNullOrBlank()
 
         when {
-            part.isMimeType("multipart/*") -> {
+            part.isMimeType("multipart/*") && !isAttachment -> {
                 // Structure only — this does not pull part bodies over IMAP.
                 val mp = part.content as? Multipart ?: return null
                 for (i in 0 until mp.count) {
@@ -94,7 +98,7 @@ object BodyExtractor {
                     out.attachments.add(
                         AttachmentMeta(
                             index = idx,
-                            name = runCatching { part.fileName?.let { MimeUtility.decodeText(it) } }
+                            name = runCatching { filename?.let { MimeUtility.decodeText(it) } }
                                 .getOrNull() ?: "part-$idx",
                             mime = runCatching { part.contentType.substringBefore(';').trim().lowercase() }
                                 .getOrDefault("application/octet-stream"),
@@ -103,7 +107,7 @@ object BodyExtractor {
                     )
                 }
                 if (seekIndex == idx) return part
-                if (seekCid != null) {
+                if (seekCid != null && part.isMimeType("image/*")) {
                     val partCid = runCatching { part.getHeader("Content-ID")?.firstOrNull() }
                         .getOrNull()?.trim()?.removePrefix("<")?.removeSuffix(">")
                     if (partCid != null && partCid.equals(seekCid, ignoreCase = true)) return part
