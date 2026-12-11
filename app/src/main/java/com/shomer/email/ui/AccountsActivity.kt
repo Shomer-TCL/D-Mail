@@ -40,9 +40,11 @@ class AccountsActivity : SoftKeyActivity() {
     private var navigationVersion = 0L
     private var counters: Job? = null
 
-    private fun accountAt(holder: RecyclerView.ViewHolder?): Row? =
-        holder?.bindingAdapterPosition?.takeIf { it != RecyclerView.NO_POSITION }
-            ?.let(rows::getOrNull)?.takeIf { stableIds[it.account.id] == holder.itemId }
+    private fun accountAt(holder: RecyclerView.ViewHolder?): Row? {
+        holder ?: return null
+        return rows.getOrNull(holder.bindingAdapterPosition)
+            ?.takeIf { stableIds[it.account.id] == holder.itemId }
+    }
 
     override fun focusedRowIdentity(view: View?): Long? =
         if (view == null) null else list?.findContainingViewHolder(view)?.itemId
