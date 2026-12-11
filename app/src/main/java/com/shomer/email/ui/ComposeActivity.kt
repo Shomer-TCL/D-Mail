@@ -418,6 +418,7 @@ class ComposeActivity : SoftKeyActivity() {
             findViewById(R.id.sendButton), findViewById(R.id.attachButton),
             findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
         holdToRecord.cancel()
+        writeRecovery()
         queueing = true
         controls.forEach { it.isEnabled = false }
         val ctx = applicationContext
@@ -435,7 +436,7 @@ class ComposeActivity : SoftKeyActivity() {
                     val record = PendingMail.queue(ctx, message.copy(files = copied), token)
                     record.replaced?.let { old -> runCatching {
                         PendingMail.deleteFiles(ctx, old)
-                        PendingMail.deleteServerDraft(ctx, old.accountId, old.serverFolder, old.serverUid)
+                        PendingMail.deleteServerDraft(ctx, old.accountId, old.serverFolder, old.serverUid, old.serverUidValidity)
                     } }
                     true
                 } catch (_: Exception) {

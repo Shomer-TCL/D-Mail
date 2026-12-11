@@ -17,8 +17,8 @@ import com.shomer.email.mail.ImapService
  * BodyExtractor — attachments were never fetched, so nothing non-kosher can
  * end up in this cache.
  */
-class MailDb private constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 3) {
+class MailDb internal constructor(context: Context) :
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 4) {
 
     data class CachedMessage(
         val accountId: String,
@@ -40,8 +40,15 @@ class MailDb private constructor(context: Context) :
         /** Threading headers (v3): Message-ID, In-Reply-To, References. */
         val messageId: String = "",
         val inReplyTo: String = "",
-        val refs: String = ""
-    )
+        val refs: String = "",
+        val uidValidity: Long = 0,
+        val replyToAddresses: String? = null,
+        val originalToAddresses: String? = null,
+        val originalCcAddresses: String? = null
+    ) {
+        val hasReplyHeaders: Boolean get() =
+            replyToAddresses != null && originalToAddresses != null && originalCcAddresses != null
+    }
 
     /** A file kept with a draft or outbox mail (copied into app storage). */
     data class PendingFile(val path: String, val name: String, val mime: String)
@@ -63,7 +70,8 @@ class MailDb private constructor(context: Context) :
         /** Outbox: send tries so far and the last error. */
         val attempts: Int = 0,
         val lastError: String = "",
-        val updatedMillis: Long = System.currentTimeMillis()
+        val updatedMillis: Long = System.currentTimeMillis(),
+        val serverUidValidity: Long = 0
     )
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -84,18 +92,21 @@ class MailDb private constructor(context: Context) :
                 blockedParts INTEGER NOT NULL DEFAULT 0,
                 bodyFetched INTEGER NOT NULL DEFAULT 0,
                 attachmentsJson TEXT,
+                messageId TEXT NOT NULL DEFAULT '',
+                inReplyTo TEXT NOT NULL DEFAULT '',
+                refs TEXT NOT NULL DEFAULT '',
+                uidValidity INTEGER NOT NULL DEFAULT 0,
+                replyToAddresses TEXT,
+                originalToAddresses TEXT,
+                originalCcAddresses TEXT,
                 PRIMARY KEY(accountId, folder, uid))"""
         )
         db.execSQL("CREATE INDEX idx_messages_list ON messages(accountId, folder, dateMillis DESC)")
-        createV3(db, withMessageColumns = false)
+        createPendingTables(db)
+        createMailboxes(db)
     }
 
-    private fun createV3(db: SQLiteDatabase, withMessageColumns: Boolean) {
-        if (withMessageColumns) {
-            db.execSQL("ALTER TABLE messages ADD COLUMN messageId TEXT NOT NULL DEFAULT ''")
-            db.execSQL("ALTER TABLE messages ADD COLUMN inReplyTo TEXT NOT NULL DEFAULT ''")
-            db.execSQL("ALTER TABLE messages ADD COLUMN refs TEXT NOT NULL DEFAULT ''")
-        }
+    private fun createPendingTables(db: SQLiteDatabase) {
         for (t in listOf("drafts", "outbox")) {
             db.execSQL(
                 """CREATE TABLE IF NOT EXISTS $t(
@@ -110,6 +121,7 @@ class MailDb private constructor(context: Context) :
                     files TEXT NOT NULL DEFAULT '[]',
                     serverUid INTEGER NOT NULL DEFAULT -1,
                     serverFolder TEXT NOT NULL DEFAULT '',
+                    serverUidValidity INTEGER NOT NULL DEFAULT 0,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     lastError TEXT NOT NULL DEFAULT '',
                     updatedMillis INTEGER NOT NULL DEFAULT 0)"""
@@ -117,17 +129,71 @@ class MailDb private constructor(context: Context) :
         }
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 2) {
-            db.execSQL("ALTER TABLE messages ADD COLUMN attachmentsJson TEXT")
+    private fun createMailboxes(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS mailboxes(
+            accountId TEXT NOT NULL, folder TEXT NOT NULL, uidValidity INTEGER NOT NULL,
+            PRIMARY KEY(accountId, folder))""")
+    }
+
+    private fun ensureColumn(db: SQLiteDatabase, table: String, column: String, spec: String) {
+        val exists = db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            val i = c.getColumnIndexOrThrow("name")
+            generateSequence { if (c.moveToNext()) c.getString(i) else null }.any { it == column }
         }
-        if (oldVersion < 3) {
-            createV3(db, withMessageColumns = true)
+        if (!exists) db.execSQL("ALTER TABLE $table ADD COLUMN $column $spec")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion >= 4) return
+        ensureColumn(db, "messages", "attachmentsJson", "TEXT")
+        listOf("messageId", "inReplyTo", "refs").forEach {
+            ensureColumn(db, "messages", it, "TEXT NOT NULL DEFAULT ''")
+        }
+        listOf("replyToAddresses", "originalToAddresses", "originalCcAddresses").forEach {
+            ensureColumn(db, "messages", it, "TEXT")
+        }
+        ensureColumn(db, "messages", "uidValidity", "INTEGER NOT NULL DEFAULT 0")
+        createMailboxes(db)
+        createPendingTables(db)
+        for (table in listOf("drafts", "outbox")) {
+            ensureColumn(db, table, "serverUidValidity", "INTEGER NOT NULL DEFAULT 0")
         }
     }
 
+    private val observations = mutableMapOf<Pair<String, String>, Long>()
+
+    fun mailboxUidValidity(accountId: String, folder: String): Long =
+        readableDatabase.rawQuery("SELECT uidValidity FROM mailboxes WHERE accountId=? AND folder=?",
+            arrayOf(accountId, folder)).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+
+    @Synchronized
+    fun observeMailbox(accountId: String, folder: String, uidValidity: Long, observedAt: Long): Boolean {
+        if (uidValidity <= 0 || observedAt <= 0) return false
+        val key = accountId to folder
+        val latest = observations[key] ?: 0L
+        if (observedAt < latest) return false
+        if (mailboxUidValidity(accountId, folder) != uidValidity) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete("messages", "accountId=? AND folder=?", arrayOf(accountId, folder))
+                val row = ContentValues().apply {
+                    put("accountId", accountId)
+                    put("folder", folder)
+                    put("uidValidity", uidValidity)
+                }
+                check(db.insertWithOnConflict("mailboxes", null, row, SQLiteDatabase.CONFLICT_REPLACE) >= 0)
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+        }
+        observations[key] = observedAt
+        return true
+    }
+
     /** Upsert envelope fields, preserving any cached body. */
+    @Synchronized
     fun upsertEnvelope(accountId: String, folder: String, e: ImapService.Envelope) {
+        if (e.uid <= 0 || !observeMailbox(accountId, folder, e.uidValidity, e.mailboxObservation)) return
         val db = writableDatabase
         val cv = ContentValues().apply {
             put("fromName", e.fromName)
@@ -137,6 +203,10 @@ class MailDb private constructor(context: Context) :
             put("seen", if (e.seen) 1 else 0)
             put("flagged", if (e.flagged) 1 else 0)
             put("hasAttachment", if (e.hasAttachment) 1 else 0)
+            put("uidValidity", e.uidValidity)
+            e.replyToAddresses?.let { put("replyToAddresses", it) }
+            e.originalToAddresses?.let { put("originalToAddresses", it) }
+            e.originalCcAddresses?.let { put("originalCcAddresses", it) }
             // Only overwrite threading headers when the fetch brought them.
             if (e.messageId.isNotEmpty()) put("messageId", e.messageId)
             if (e.inReplyTo.isNotEmpty()) put("inReplyTo", e.inReplyTo)
@@ -157,7 +227,7 @@ class MailDb private constructor(context: Context) :
 
     fun saveBody(
         accountId: String, folder: String, uid: Long,
-        plain: String?, html: String?, blockedParts: Int, attachmentsJson: String?
+        plain: String?, html: String?, blockedParts: Int, attachmentsJson: String?, uidValidity: Long
     ) {
         val cv = ContentValues().apply {
             put("bodyPlain", plain)
@@ -168,8 +238,8 @@ class MailDb private constructor(context: Context) :
         }
         writableDatabase.update(
             "messages", cv,
-            "accountId=? AND folder=? AND uid=?",
-            arrayOf(accountId, folder, uid.toString())
+            "accountId=? AND folder=? AND uid=? AND uidValidity=?",
+            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
         )
     }
 
@@ -202,37 +272,37 @@ class MailDb private constructor(context: Context) :
     fun messagesByUid(accountId: String, folder: String, uids: Collection<Long>): List<CachedMessage> =
         uids.mapNotNull { message(accountId, folder, it) }
 
-    fun message(accountId: String, folder: String, uid: Long): CachedMessage? {
+    fun message(accountId: String, folder: String, uid: Long, uidValidity: Long? = null): CachedMessage? {
         readableDatabase.query(
             "messages", null,
             "accountId=? AND folder=? AND uid=?",
             arrayOf(accountId, folder, uid.toString()),
             null, null, null
-        ).use { c -> return if (c.moveToFirst()) read(c) else null }
+        ).use { c -> return if (c.moveToFirst()) read(c).takeIf { uidValidity == null || it.uidValidity == uidValidity } else null }
     }
 
-    fun setSeen(accountId: String, folder: String, uid: Long, seen: Boolean) {
+    fun setSeen(accountId: String, folder: String, uid: Long, seen: Boolean, uidValidity: Long) {
         val cv = ContentValues().apply { put("seen", if (seen) 1 else 0) }
         writableDatabase.update(
-            "messages", cv, "accountId=? AND folder=? AND uid=?",
-            arrayOf(accountId, folder, uid.toString())
+            "messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?",
+            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
         )
     }
 
-    fun setFlagged(accountId: String, folder: String, uid: Long, flagged: Boolean) {
+    fun setFlagged(accountId: String, folder: String, uid: Long, flagged: Boolean, uidValidity: Long) {
         val cv = ContentValues().apply { put("flagged", if (flagged) 1 else 0) }
         writableDatabase.update(
-            "messages", cv, "accountId=? AND folder=? AND uid=?",
-            arrayOf(accountId, folder, uid.toString())
+            "messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?",
+            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
         )
     }
 
     /** Remove a local row (after server delete, or after a move — the target
      *  folder assigns a new UID, so the next refresh of that folder re-caches it). */
-    fun delete(accountId: String, folder: String, uid: Long) {
+    fun delete(accountId: String, folder: String, uid: Long, uidValidity: Long) {
         writableDatabase.delete(
-            "messages", "accountId=? AND folder=? AND uid=?",
-            arrayOf(accountId, folder, uid.toString())
+            "messages", "accountId=? AND folder=? AND uid=? AND uidValidity=?",
+            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
         )
     }
 
@@ -245,6 +315,7 @@ class MailDb private constructor(context: Context) :
 
     fun clearAccount(accountId: String) {
         writableDatabase.delete("messages", "accountId=?", arrayOf(accountId))
+        writableDatabase.delete("mailboxes", "accountId=?", arrayOf(accountId))
         writableDatabase.delete("drafts", "accountId=?", arrayOf(accountId))
         writableDatabase.delete("outbox", "accountId=?", arrayOf(accountId))
     }
@@ -267,14 +338,18 @@ class MailDb private constructor(context: Context) :
         attachmentsJson = c.getString(c.getColumnIndexOrThrow("attachmentsJson")),
         messageId = c.getString(c.getColumnIndexOrThrow("messageId")) ?: "",
         inReplyTo = c.getString(c.getColumnIndexOrThrow("inReplyTo")) ?: "",
-        refs = c.getString(c.getColumnIndexOrThrow("refs")) ?: ""
+        refs = c.getString(c.getColumnIndexOrThrow("refs")) ?: "",
+        uidValidity = c.getLong(c.getColumnIndexOrThrow("uidValidity")),
+        replyToAddresses = c.getString(c.getColumnIndexOrThrow("replyToAddresses")),
+        originalToAddresses = c.getString(c.getColumnIndexOrThrow("originalToAddresses")),
+        originalCcAddresses = c.getString(c.getColumnIndexOrThrow("originalCcAddresses"))
     )
 
     // ---- Seen flags in bulk ----
 
-    fun setSeenAll(accountId: String, folder: String, seen: Boolean) {
+    fun setSeenAll(accountId: String, folder: String, seen: Boolean, uidValidity: Long) {
         val cv = ContentValues().apply { put("seen", if (seen) 1 else 0) }
-        writableDatabase.update("messages", cv, "accountId=? AND folder=?", arrayOf(accountId, folder))
+        writableDatabase.update("messages", cv, "accountId=? AND folder=? AND uidValidity=?", arrayOf(accountId, folder, uidValidity.toString()))
     }
 
     // ---- Drafts and outbox ----
@@ -304,6 +379,7 @@ class MailDb private constructor(context: Context) :
         put("files", filesToJson(p.files))
         put("serverUid", p.serverUid)
         put("serverFolder", p.serverFolder)
+        put("serverUidValidity", p.serverUidValidity)
         put("attempts", p.attempts)
         put("lastError", p.lastError)
         put("updatedMillis", p.updatedMillis)
@@ -323,14 +399,40 @@ class MailDb private constructor(context: Context) :
         serverFolder = c.getString(c.getColumnIndexOrThrow("serverFolder")),
         attempts = c.getInt(c.getColumnIndexOrThrow("attempts")),
         lastError = c.getString(c.getColumnIndexOrThrow("lastError")),
-        updatedMillis = c.getLong(c.getColumnIndexOrThrow("updatedMillis"))
+        updatedMillis = c.getLong(c.getColumnIndexOrThrow("updatedMillis")),
+        serverUidValidity = c.getLong(c.getColumnIndexOrThrow("serverUidValidity"))
     )
 
     /** Insert (id == 0) or update; returns the row id. table = "drafts" | "outbox". */
     fun savePending(table: String, p: Pending): Long {
         val cv = pendingValues(p)
         return if (p.id == 0L) writableDatabase.insert(table, null, cv)
-        else if (writableDatabase.update(table, cv, "id=?", arrayOf(p.id.toString())) == 1) p.id else -1
+        else {
+            if (table == "drafts") {
+                listOf("serverUid", "serverFolder", "serverUidValidity").forEach(cv::remove)
+            }
+            if (writableDatabase.update(table, cv, "id=?", arrayOf(p.id.toString())) == 1) p.id else -1L
+        }
+    }
+
+    fun removeDraft(id: Long): Pending? {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val row = pending("drafts", id)
+            deletePending("drafts", id)
+            db.setTransactionSuccessful()
+            return row
+        } finally { db.endTransaction() }
+    }
+
+    fun updateDraftCopy(id: Long, folder: String, copy: ImapService.DraftCopy): Boolean {
+        val cv = ContentValues().apply {
+            put("serverUid", copy.uid)
+            put("serverFolder", folder)
+            put("serverUidValidity", copy.uidValidity)
+        }
+        return writableDatabase.update("drafts", cv, "id=?", arrayOf(id.toString())) == 1
     }
 
     fun pending(table: String, id: Long): Pending? =

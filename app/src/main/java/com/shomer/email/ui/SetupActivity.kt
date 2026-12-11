@@ -150,6 +150,15 @@ class SetupActivity : SoftKeyActivity() {
                 showStatus(getString(R.string.setup_missing_fields))
                 return@setOnClickListener
             }
+            if (editingId != null) {
+                val prior = AccountStore.get(this, editingId)
+                if (prior == null || !account.email.equals(prior.email, true) ||
+                    !account.imapHost.equals(prior.imapHost, true) ||
+                    account.imapPort != prior.imapPort || account.imapSsl != prior.imapSsl) {
+                    showStatus(getString(R.string.setup_new_account_for_changed_mailbox))
+                    return@setOnClickListener
+                }
+            }
             validateAndSave(account, saveButton)
         }
     }

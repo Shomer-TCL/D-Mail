@@ -1,6 +1,10 @@
 package com.shomer.email.mail
 
 import com.sun.mail.imap.IMAPFolder
+import com.sun.mail.iap.Argument
+import com.sun.mail.imap.protocol.BASE64MailboxEncoder
+import com.sun.mail.imap.protocol.IMAPProtocol
+import java.util.concurrent.atomic.AtomicLong
 import java.util.Properties
 import javax.mail.FetchProfile
 import javax.mail.Flags
@@ -18,8 +22,13 @@ import javax.mail.search.SubjectTerm
 
 class ImapService(
     private val account: MailAccount,
-    private val folderName: String = "INBOX"
+    private val folderName: String = "INBOX",
+    private val expectedUidValidity: Long? = null
 ) {
+
+    class MailboxChanged : Exception()
+    class SafeDeleteUnavailable : Exception()
+    companion object { private val observationSequence = AtomicLong() }
 
     data class Envelope(
         val uid: Long,
@@ -33,7 +42,12 @@ class ImapService(
         /** Threading headers; "" when the fetch didn't ask for them. */
         val messageId: String = "",
         val inReplyTo: String = "",
-        val refs: String = ""
+        val refs: String = "",
+        val uidValidity: Long = 0,
+        val mailboxObservation: Long = 0,
+        val replyToAddresses: String? = null,
+        val originalToAddresses: String? = null,
+        val originalCcAddresses: String? = null
     )
 
     data class FullMessage(
@@ -45,7 +59,9 @@ class ImapService(
     data class Page(
         val envelopes: List<Envelope>,
         val totalCount: Int,
-        val windowStart: Int   // lowest sequence number fetched; >1 means older mail exists
+        val windowStart: Int,
+        val uidValidity: Long,
+        val mailboxObservation: Long
     )
 
     private fun session(): Session {
@@ -79,16 +95,30 @@ class ImapService(
         }
     }
 
-    private fun <T> withFolder(readWrite: Boolean = false, block: (IMAPFolder) -> T): T =
-        withStore { store ->
+    private fun <T> withFolder(
+        readWrite: Boolean = false, uidTarget: Boolean = false, block: (IMAPFolder) -> T
+    ): T = withObservedFolder(readWrite, uidTarget) { folder, _ -> block(folder) }
+
+    private fun <T> withObservedFolder(
+        readWrite: Boolean = false, uidTarget: Boolean = false, block: (IMAPFolder, Long) -> T
+    ): T {
+        if (uidTarget && (expectedUidValidity ?: 0L) <= 0) throw MailboxChanged()
+        val stamp = observationSequence.incrementAndGet()
+        return withStore { store ->
             val folder = store.getFolder(folderName) as IMAPFolder
             folder.open(if (readWrite) Folder.READ_WRITE else Folder.READ_ONLY)
             try {
-                block(folder)
+                val validity = folder.uidValidity
+                if (validity <= 0 || (expectedUidValidity != null && expectedUidValidity != validity)) {
+                    throw MailboxChanged()
+                }
+                if (readWrite && folder.mode != Folder.READ_WRITE) throw javax.mail.ReadOnlyFolderException(folder)
+                block(folder, stamp)
             } finally {
                 runCatching { folder.close(false) }
             }
         }
+    }
 
     /** Connect + open the folder and disconnect. Used by setup validation. */
     fun testConnection() {
@@ -113,14 +143,15 @@ class ImapService(
      * Pass beforeSeq=null for the newest page; pass the previous Page's
      * windowStart to load the next older page.
      */
-    fun fetchPage(beforeSeq: Int?, pageSize: Int): Page = withFolder { folder ->
+    fun fetchPage(beforeSeq: Int?, pageSize: Int): Page =
+        withObservedFolder(uidTarget = beforeSeq != null) { folder, stamp ->
         val total = folder.messageCount
-        val end = (beforeSeq?.minus(1) ?: total)
-        if (total <= 0 || end < 1) return@withFolder Page(emptyList(), total, 1)
+        val end = minOf(beforeSeq?.minus(1) ?: total, total)
+        if (total <= 0 || end < 1) return@withObservedFolder Page(emptyList(), total, 1, folder.uidValidity, stamp)
         val start = maxOf(1, end - pageSize + 1)
         val msgs = folder.getMessages(start, end)
         folder.fetch(msgs, envelopeProfile())
-        Page(msgs.map { toEnvelope(folder, it) }.reversed(), total, start)
+        Page(msgs.map { toEnvelope(folder, it, stamp) }.reversed(), total, start, folder.uidValidity, stamp)
     }
 
     /** Envelope, flags, BODYSTRUCTURE metadata and UID: never body bytes. */
@@ -133,6 +164,9 @@ class ImapService(
         // Two header lines for conversation view (headers only, no body bytes).
         fp.add("References")
         fp.add("In-Reply-To")
+        fp.add("Reply-To")
+        fp.add("To")
+        fp.add("Cc")
         return fp
     }
 
@@ -141,9 +175,11 @@ class ImapService(
      * loaded): subject, sender, To and body text. The server does the
      * matching; only envelopes of the newest [limit] hits come back.
      */
-    fun search(query: String, limit: Int = 100): List<Envelope> = withFolder { folder ->
+    fun search(query: String, limit: Int = 100): List<Envelope> = searchPage(query, limit).envelopes
+
+    fun searchPage(query: String, limit: Int = 100): Page = withObservedFolder { folder, stamp ->
         val q = query.trim()
-        if (q.isEmpty()) return@withFolder emptyList()
+        if (q.isEmpty()) return@withObservedFolder Page(emptyList(), folder.messageCount, 1, folder.uidValidity, stamp)
         val term: SearchTerm = OrTerm(
             arrayOf(
                 SubjectTerm(q),
@@ -156,12 +192,12 @@ class ImapService(
             .sortedByDescending { it.messageNumber }
             .take(limit)
             .toTypedArray()
-        if (hits.isEmpty()) return@withFolder emptyList()
+        if (hits.isEmpty()) return@withObservedFolder Page(emptyList(), folder.messageCount, 1, folder.uidValidity, stamp)
         folder.fetch(hits, envelopeProfile())
-        hits.map { toEnvelope(folder, it) }
+        Page(hits.map { toEnvelope(folder, it, stamp) }, folder.messageCount, 1, folder.uidValidity, stamp)
     }
 
-    private fun toEnvelope(folder: IMAPFolder, m: Message): Envelope {
+    private fun toEnvelope(folder: IMAPFolder, m: Message, observation: Long): Envelope {
         val from = runCatching { m.from?.firstOrNull() as? InternetAddress }.getOrNull()
         return Envelope(
             uid = folder.getUID(m),
@@ -176,9 +212,18 @@ class ImapService(
             hasAttachment = runCatching { m.isMimeType("multipart/mixed") }.getOrDefault(false),
             messageId = runCatching { (m as? javax.mail.internet.MimeMessage)?.messageID }.getOrNull()?.trim() ?: "",
             inReplyTo = header(m, "In-Reply-To"),
-            refs = header(m, "References")
+            refs = header(m, "References"),
+            uidValidity = folder.uidValidity,
+            mailboxObservation = observation,
+            replyToAddresses = addressHeader(m, "Reply-To"),
+            originalToAddresses = addressHeader(m, "To"),
+            originalCcAddresses = addressHeader(m, "Cc")
         )
     }
+
+    private fun addressHeader(m: Message, field: String): String? =
+        runCatching { m.getHeader(field)?.joinToString(", ")?.replace(Regex("[\r\n]+"), " ") ?: "" }
+            .getOrNull()
 
     private fun header(m: Message, name: String): String =
         runCatching { m.getHeader(name)?.joinToString(" ") }.getOrNull()
@@ -190,98 +235,96 @@ class ImapService(
      * seen unless markSeen is true.
      */
     fun fetchMessage(uid: Long, markSeen: Boolean): FullMessage? =
-        withFolder(readWrite = markSeen) { folder ->
-            val m = folder.getMessageByUID(uid) ?: return@withFolder null
+        withObservedFolder(readWrite = markSeen, uidTarget = true) { folder, stamp ->
+            val m = folder.getMessageByUID(uid) ?: return@withObservedFolder null
             val body = BodyExtractor.extract(m)
+            val envelope = toEnvelope(folder, m, stamp)
             if (markSeen) {
-                runCatching { folder.setFlags(arrayOf(m), Flags(Flags.Flag.SEEN), true) }
+                storeFlag(folder, listOf(uid), "\\Seen", true)
+                FullMessage(envelope.copy(seen = true), body)
+            } else FullMessage(envelope, body)
+        }
+
+    fun setSeen(uid: Long, seen: Boolean): Boolean = setSeenBulk(listOf(uid), seen)
+    fun setFlagged(uid: Long, flagged: Boolean): Boolean = setFlaggedBulk(listOf(uid), flagged)
+    fun moveTo(uid: Long, targetFolder: String): Boolean = moveBulk(listOf(uid), targetFolder)
+    fun deletePermanent(uid: Long): Boolean = deletePermanentBulk(listOf(uid))
+
+    private fun uidArguments(uids: Collection<Long>) = Argument().apply {
+        require(uids.isNotEmpty() && uids.all { it in 1..0xffffffffL })
+        writeAtom(uids.distinct().sorted().joinToString(","))
+    }
+
+    private fun storeFlag(protocol: IMAPProtocol, uids: Collection<Long>, flag: String, add: Boolean) {
+        val args = uidArguments(uids).apply {
+            writeAtom(if (add) "+FLAGS.SILENT" else "-FLAGS.SILENT")
+            writeArgument(Argument().apply { writeAtom(flag) })
+        }
+        protocol.simpleCommand("UID STORE", args)
+    }
+
+    private fun storeFlag(folder: IMAPFolder, uids: Collection<Long>, flag: String, add: Boolean) {
+        folder.doCommand { protocol -> storeFlag(protocol, uids, flag, add); null }
+    }
+
+    private fun allPresent(folder: IMAPFolder, ids: Collection<Long>): Boolean =
+        ids.isNotEmpty() && folder.getMessagesByUID(ids.distinct().toLongArray()).all { it != null }
+
+    private fun setFlags(uids: Collection<Long>, flag: String, enabled: Boolean): Boolean =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            if (!allPresent(folder, uids)) return@withFolder false
+            storeFlag(folder, uids, flag, enabled)
+            true
+        }
+
+    fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = setFlags(uids, "\\Seen", seen)
+    fun setFlaggedBulk(uids: Collection<Long>, flag: Boolean): Boolean = setFlags(uids, "\\Flagged", flag)
+
+    fun moveBulk(uids: Collection<Long>, targetFolder: String): Boolean =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            if (folder.fullName == targetFolder || !allPresent(folder, uids)) return@withFolder false
+            folder.doCommand { protocol ->
+                val nativeMove = protocol.hasCapability("MOVE")
+                if (!nativeMove && !protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
+                val args = uidArguments(uids).apply {
+                    if (protocol.supportsUtf8()) writeString(targetFolder, Charsets.UTF_8)
+                    else writeString(BASE64MailboxEncoder.encode(targetFolder))
+                }
+                protocol.simpleCommand(if (nativeMove) "UID MOVE" else "UID COPY", args)
+                if (!nativeMove) deleteExact(protocol, uids)
+                null
             }
-            FullMessage(toEnvelope(folder, m), body)
+            true
         }
 
-    fun setSeen(uid: Long, seen: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        folder.setFlags(arrayOf(m), Flags(Flags.Flag.SEEN), seen)
-        true
+    private fun deleteExact(protocol: IMAPProtocol, uids: Collection<Long>) {
+        if (!protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
+        storeFlag(protocol, uids, "\\Deleted", true)
+        protocol.simpleCommand("UID EXPUNGE", uidArguments(uids))
     }
 
-    fun setFlagged(uid: Long, flagged: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        folder.setFlags(arrayOf(m), Flags(Flags.Flag.FLAGGED), flagged)
-        true
-    }
-
-    fun deletePermanent(uid: Long): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        folder.setFlags(arrayOf(m), Flags(Flags.Flag.DELETED), true)
-        folder.expunge()
-        true
-    }
-
-    /** MOVE if the server supports it, otherwise COPY + delete + expunge. */
-    fun moveTo(uid: Long, targetFolder: String): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        val dest = folder.store.getFolder(targetFolder)
-        try {
-            folder.moveMessages(arrayOf(m), dest)
-        } catch (e: Exception) {
-            folder.copyMessages(arrayOf(m), dest)
-            folder.setFlags(arrayOf(m), Flags(Flags.Flag.DELETED), true)
-            folder.expunge()
+    fun deletePermanentBulk(uids: Collection<Long>): Boolean =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            if (!allPresent(folder, uids)) return@withFolder false
+            folder.doCommand { protocol -> deleteExact(protocol, uids); null }
+            true
         }
-        true
-    }
 
-    // ---- Bulk actions (multi-select, mark all read) ----
-
-    private fun byUids(folder: IMAPFolder, uids: Collection<Long>): Array<Message> =
-        folder.getMessagesByUID(uids.toLongArray()).filterNotNull().toTypedArray()
-
-    fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isNotEmpty()) folder.setFlags(ms, Flags(Flags.Flag.SEEN), seen)
-        true
-    }
-
-    fun setFlaggedBulk(uids: Collection<Long>, flagged: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isNotEmpty()) folder.setFlags(ms, Flags(Flags.Flag.FLAGGED), flagged)
-        true
-    }
-
-    fun moveBulk(uids: Collection<Long>, targetFolder: String): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isEmpty()) return@withFolder true
-        val dest = folder.store.getFolder(targetFolder)
-        try {
-            folder.moveMessages(ms, dest)
-        } catch (e: Exception) {
-            folder.copyMessages(ms, dest)
-            folder.setFlags(ms, Flags(Flags.Flag.DELETED), true)
-            folder.expunge()
-        }
-        true
-    }
-
-    fun deletePermanentBulk(uids: Collection<Long>): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isNotEmpty()) {
-            folder.setFlags(ms, Flags(Flags.Flag.DELETED), true)
-            folder.expunge()
-        }
-        true
-    }
-
-    /** Every unread message in the folder, not only the loaded pages. */
-    fun markAllSeen(): Boolean = withFolder(readWrite = true) { folder ->
+    fun markAllSeen(): Boolean = withFolder(readWrite = true, uidTarget = true) { folder ->
         val unread = folder.search(javax.mail.search.FlagTerm(Flags(Flags.Flag.SEEN), false))
-        if (unread.isNotEmpty()) folder.setFlags(unread, Flags(Flags.Flag.SEEN), true)
+        if (unread.isNotEmpty()) {
+            val profile = FetchProfile().apply { add(UIDFolder.FetchProfileItem.UID) }
+            folder.fetch(unread, profile)
+            unread.map { folder.getUID(it) }.filter { it > 0 }.chunked(200).forEach {
+                storeFlag(folder, it, "\\Seen", true)
+            }
+        }
         true
     }
 
     /** Download one attachment part to [dest]. Plus/Pro only. */
     fun fetchAttachmentTo(uid: Long, index: Int, dest: java.io.File): Boolean =
-        withFolder { folder ->
+        withFolder(uidTarget = true) { folder ->
             val m = folder.getMessageByUID(uid) ?: return@withFolder false
             val part = BodyExtractor.findBlockedPart(m, index) ?: return@withFolder false
             dest.parentFile?.mkdirs()
@@ -295,7 +338,7 @@ class ImapService(
 
     /** Bytes + mime of an embedded cid: image. Pro only. */
     fun fetchEmbeddedByCid(uid: Long, cid: String, maxBytes: Int = 3_000_000): Pair<ByteArray, String>? =
-        withFolder { folder ->
+        withFolder(uidTarget = true) { folder ->
             val m = folder.getMessageByUID(uid) ?: return@withFolder null
             val part = BodyExtractor.findCidPart(m, cid) ?: return@withFolder null
             val mime = runCatching { part.contentType.substringBefore(';').trim().lowercase() }
@@ -320,25 +363,27 @@ class ImapService(
             ?: all.firstOrNull { it.name.contains("draft", true) })?.fullName
     }
 
-    /**
-     * Put [msg] in [draftsFolder] with the \\Draft flag and remove our older
-     * copy [oldUid] (if any). Returns the new UID, or -1 if the server gave none.
-     */
-    fun saveDraft(msg: javax.mail.internet.MimeMessage, draftsFolder: String, oldUid: Long): Long =
+    data class DraftCopy(val uid: Long, val uidValidity: Long)
+
+    /** Replace only a previously confirmed copy in this same mailbox generation. */
+    fun saveDraft(msg: javax.mail.internet.MimeMessage, draftsFolder: String, oldUid: Long, oldUidValidity: Long): DraftCopy =
         withStore { store ->
             val folder = store.getFolder(draftsFolder) as IMAPFolder
             folder.open(Folder.READ_WRITE)
             try {
+                val validity = folder.uidValidity
+                if (validity <= 0) throw MailboxChanged()
                 msg.setFlag(Flags.Flag.DRAFT, true)
                 msg.setFlag(Flags.Flag.SEEN, true)
-                val uids = folder.appendUIDMessages(arrayOf(msg))
-                if (oldUid > 0) {
-                    folder.getMessageByUID(oldUid)?.let {
-                        it.setFlag(Flags.Flag.DELETED, true)
-                        folder.expunge()
+                val append = folder.appendUIDMessages(arrayOf(msg))?.firstOrNull()
+                val uid = if (append?.uidvalidity == validity) append.uid else -1L
+                if (uid > 0 && oldUid != uid && oldUid > 0 && oldUidValidity == validity) {
+                    // A failure to clean the older copy must not retry the successful APPEND.
+                    runCatching {
+                        folder.doCommand { protocol -> deleteExact(protocol, listOf(oldUid)); null }
                     }
                 }
-                uids?.firstOrNull()?.uid ?: -1L
+                DraftCopy(uid, validity)
             } finally {
                 runCatching { folder.close(false) }
             }
@@ -389,12 +434,11 @@ class ImapService(
         return null
     }
 
-    fun findTrashFolder(): String? {
-        val names = runCatching { listFolders() }.getOrDefault(emptyList())
-        return names.firstOrNull { it.equals("Trash", true) }
-            ?: names.firstOrNull { it.substringAfterLast('/').equals("Trash", true) }
-            ?: names.firstOrNull { it.contains("trash", true) }
-            ?: names.firstOrNull { it.contains("deleted", true) }
+    fun findTrashFolder(): String? = withStore { store ->
+        val all = store.defaultFolder.list("*").filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
+        (all.firstOrNull { folder ->
+            (folder as? IMAPFolder)?.attributes?.any { it.equals("\\Trash", true) } == true
+        } ?: all.firstOrNull { it.name.equals("Trash", true) || it.name.equals("Deleted Items", true) })?.fullName
     }
 }
 

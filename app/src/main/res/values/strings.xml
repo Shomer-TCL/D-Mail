@@ -390,4 +390,10 @@
     <string name="outbox_remove_record">Remove this record</string>
     <string name="outbox_remove_uncertain_confirm">Remove this Outbox record? The message may already have been sent.</string>
     <string name="outbox_changed">This message changed. Reopen the Outbox to check it.</string>
+    <string name="setup_new_account_for_changed_mailbox">Add this as a new account to keep its mail and drafts separate.</string>
+    <string name="mailbox_changed_refresh">This folder changed. Refresh it and try again.</string>
+    <string name="mailbox_targeted_delete_unavailable">This server cannot safely delete only the selected mail.</string>
+    <string name="mailbox_no_trash">Trash is unavailable. Nothing was deleted.</string>
+    <string name="mailbox_already_trash">This mail is already in Trash.</string>
+    <string name="mailbox_flag_failed">Couldn’t update the mailbox. The change wasn’t saved here.</string>
 </resources>

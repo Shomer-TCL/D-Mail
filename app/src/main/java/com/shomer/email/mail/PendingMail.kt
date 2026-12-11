@@ -148,20 +148,20 @@ object PendingMail {
     }
 
     /** Remove our server copy of a draft (after it was sent or thrown away). */
-    fun deleteServerDraft(ctx: Context, accountId: String, folder: String, uid: Long) {
-        if (uid <= 0 || folder.isBlank()) return
+    fun deleteServerDraft(ctx: Context, accountId: String, folder: String, uid: Long, uidValidity: Long) {
+        if (uid <= 0 || uidValidity <= 0 || folder.isBlank()) return
         val req = OneTimeWorkRequestBuilder<DraftSyncWorker>()
             .setConstraints(online)
-            .setInputData(workDataOf("deleteAccount" to accountId, "deleteFolder" to folder, "deleteUid" to uid))
+            .setInputData(workDataOf("deleteAccount" to accountId, "deleteFolder" to folder, "deleteUid" to uid, "deleteUidValidity" to uidValidity))
             .build()
         WorkManager.getInstance(ctx).enqueue(req)
     }
 
     /** Throw a draft away: row, files and server copy. */
     fun discardDraft(ctx: Context, p: MailDb.Pending) {
-        MailDb.get(ctx).deletePending(DRAFTS, p.id)
-        deleteFiles(ctx, p)
-        deleteServerDraft(ctx, p.accountId, p.serverFolder, p.serverUid)
+        val current = MailDb.get(ctx).removeDraft(p.id) ?: return
+        deleteFiles(ctx, current)
+        deleteServerDraft(ctx, current.accountId, current.serverFolder, current.serverUid, current.serverUidValidity)
     }
 }
 
@@ -247,14 +247,25 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
 }
 
 class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    override fun doWork(): Result {
+    companion object { private val syncLock = Any() }
+    override fun doWork(): Result = synchronized(syncLock) { sync() }
+
+    private fun sync(): Result {
+        if (isStopped) return Result.success()
         val ctx = applicationContext
         val delUid = inputData.getLong("deleteUid", -1)
         if (delUid > 0) {
             val account = AccountStore.get(ctx, inputData.getString("deleteAccount")) ?: return Result.success()
             val folder = inputData.getString("deleteFolder") ?: return Result.success()
+            val validity = inputData.getLong("deleteUidValidity", 0)
+            if (validity <= 0L) return Result.success()
             return try {
-                ImapService(account, folder).deletePermanent(delUid); Result.success()
+                ImapService(account, folder, validity).deletePermanent(delUid)
+                Result.success()
+            } catch (_: ImapService.MailboxChanged) {
+                Result.success()
+            } catch (_: ImapService.SafeDeleteUnavailable) {
+                Result.success()
             } catch (e: Exception) {
                 if (runAttemptCount < 3) Result.retry() else Result.success()
             }
@@ -266,11 +277,12 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
         return try {
             val imap = ImapService(account)
             val folder = p.serverFolder.ifBlank { imap.findDraftsFolder() ?: return Result.success() }
-            val uid = imap.saveDraft(PendingMail.toMessage(account, p), folder, p.serverUid)
-            // The draft may have been edited or deleted meanwhile; only update if still there.
-            val now = db.pending(PendingMail.DRAFTS, id)
-            if (now != null) db.savePending(PendingMail.DRAFTS, now.copy(serverUid = uid, serverFolder = folder))
-            else if (uid > 0) ImapService(account, folder).deletePermanent(uid)
+            val copy = imap.saveDraft(PendingMail.toMessage(account, p), folder,
+                p.serverUid, p.serverUidValidity)
+            if (copy.uid > 0L && !db.updateDraftCopy(id, folder, copy)) {
+                // The draft was sent or removed while APPEND was in flight.
+                runCatching { PendingMail.deleteServerDraft(ctx, account.id, folder, copy.uid, copy.uidValidity) }
+            }
             Result.success()
         } catch (e: Exception) {
             if (runAttemptCount < 3) Result.retry() else Result.success()
