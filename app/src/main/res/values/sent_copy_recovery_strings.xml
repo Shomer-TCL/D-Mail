@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sent_manage_copies">Manage unfiled Sent copies</string>
+    <string name="sent_local_failed">Filing failed</string>
+    <string name="sent_local_waiting">Waiting to file</string>
+    <string name="sent_local_discard">Discard this local copy?</string>
+    <string name="sent_local_confirm">%1$s\n\nThis delete affects only the unfiled copy on this phone. The message was sent already and will not be sent again.</string>
+    <string name="sent_local_discard_copy">Discard local copy</string>
+    <string name="sent_local_changed">That copy has already changed or been filed.</string>
+    <string name="sent_local_busy">A copy is being handled now. Try again when it finishes.</string>
+    <string name="sent_local_removed">Local Sent copy discarded.</string>
+</resources>

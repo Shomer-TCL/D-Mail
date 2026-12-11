@@ -12,9 +12,15 @@ import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.shomer.email.security.AccountStore
+import com.shomer.email.db.MailDb
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import javax.mail.internet.InternetHeaders
 import javax.mail.internet.MimeMessage
+import javax.mail.internet.MimeUtility
 import javax.mail.util.SharedFileInputStream
 
 /**
@@ -77,7 +83,7 @@ object SentCopy {
     data class Status(val pending: Int, val failed: Int, val missingFolder: Int)
 
     private const val NO_SENT_FOLDER = MAX_RUNS + 1
-    private val appendLock = Any()
+    private val appendLock = ReentrantLock()
     private val markerLock = Any()
 
     private fun files(ctx: Context, accountId: String? = null): List<File> =
@@ -108,6 +114,66 @@ object SentCopy {
         return Status(a.count { it < MAX_RUNS }, a.count { it >= MAX_RUNS }, a.count { it == NO_SENT_FOLDER })
     }
 
+    // A filing operation keeps its exact file until the server confirms or it
+    // was already filed. An Outbox row is removed only after this file is staged.
+    fun count(ctx: Context, accountId: String): Int = checkNotNull(dir(ctx).listFiles { file ->
+        file.isFile && file.name.endsWith(".eml") && file.name.substringBefore("__") == accountId
+    }).size
+
+    internal data class LocalCopy(
+        val name: String, val lastModified: Long, val bytes: Long, val subject: String, val failed: Boolean
+    )
+
+    private fun subject(file: File): String = runCatching {
+        // Display bounded headers only, never load an attachment or a full MIME body.
+        val header = ByteArray(32 * 1024)
+        val size = file.inputStream().buffered().use { input ->
+            var total = 0
+            var previous = -1
+            var lineBytes = 0
+            while (total < header.size) {
+                val next = input.read()
+                if (next == -1) break
+                header[total++] = next.toByte()
+                if (next == 10) {
+                    if (lineBytes == 0 || (lineBytes == 1 && previous == 13)) break
+                    lineBytes = 0
+                } else lineBytes++
+                previous = next
+            }
+            total
+        }
+        val value = InternetHeaders(ByteArrayInputStream(header, 0, size))
+            .getHeader("Subject", null).orEmpty()
+        MimeUtility.decodeText(MimeUtility.unfold(value)).take(160).trim()
+    }.getOrDefault("")
+
+    internal fun localCopies(ctx: Context, accountId: String): List<LocalCopy> =
+        files(ctx, accountId).map { LocalCopy(it.name, it.lastModified(), it.length(), subject(it),
+            attempts(it) >= MAX_RUNS) }
+
+    internal enum class Discard { REMOVED, CHANGED, BUSY, FAILED }
+
+    internal fun discardLocalCopy(ctx: Context, accountId: String, selected: LocalCopy): Discard {
+        if (appendLock.isHeldByCurrentThread || !appendLock.tryLock()) return Discard.BUSY
+        try {
+            val file = files(ctx, accountId).singleOrNull {
+                it.name == selected.name && it.lastModified() == selected.lastModified &&
+                    it.length() == selected.bytes
+            } ?: return Discard.CHANGED
+            // An accepted Outbox item is still transferring ownership of this
+            // file; do not discard/recreate it in that window.
+            val queueId = file.name.substringAfter("__").removeSuffix(".eml")
+                .takeIf { it.startsWith("outbox-") }?.removePrefix("outbox-")?.toLongOrNull()
+            if (queueId != null && MailDb.get(ctx).pending("outbox", queueId)?.accountId == accountId)
+                return Discard.BUSY
+            remove(file)
+            return if (file.exists()) Discard.FAILED else Discard.REMOVED
+        } finally {
+            appendLock.unlock()
+        }
+    }
+
     fun hasWaiting(ctx: Context): Boolean = files(ctx).any { attempts(it) < MAX_RUNS }
 
     fun retryFailed(ctx: Context, accountId: String) {
@@ -117,7 +183,7 @@ object SentCopy {
 
     private fun deleteMarker(file: File) = synchronized(markerLock) { marker(file).delete() }
 
-    internal fun resetAttempts(ctx: Context, accountId: String) = synchronized(appendLock) {
+    internal fun resetAttempts(ctx: Context, accountId: String) = appendLock.withLock {
         files(ctx, accountId).filter { attempts(it) >= MAX_RUNS }.forEach(::deleteMarker)
     }
 
@@ -141,7 +207,7 @@ object SentCopy {
         append: (MailAccount, File) -> ImapService.SentCopy = { account, file ->
             SharedFileInputStream(file).use { ImapService(account).appendSent(it) }
         }
-    ): Boolean = synchronized(appendLock) {
+    ): Boolean = appendLock.withLock {
         var retry = false
         for (file in files(ctx)) {
             if (stopped()) break

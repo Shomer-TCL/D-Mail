@@ -7,6 +7,8 @@ import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
+import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.SentCopy
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.ComposeActivity
 import java.io.File
@@ -81,5 +83,48 @@ class AccountRemovalTest {
         MailDb.get(ctx).deletePending(PendingMail.OUTBOX, queued.id)
         assertEquals(AccountRemoval.Result.Removed, AccountRemoval.tryRemove(ctx, target.id))
         assertNotNull(ComposerJournal(ctx).get(key)) // no broad file deletion
+    }
+    @Test fun filingKeepsAccountUntilSuccessfulServerResultAndPreventsSimultaneousDiscard() {
+        val target = account("filing")
+        AccountStore.save(ctx, target)
+        val file = File(SentCopy.dir(ctx), "${target.id}__test.eml").apply {
+            writeText("Subject: Exact subject\r\n\r\nMessage already sent")
+        }
+        val selected = SentCopy.localCopies(ctx, target.id).single()
+        assertEquals("Exact subject", selected.subject)
+        assertFalse(SentCopy.runOnce(ctx, { false }, { target }) { _, active ->
+            assertEquals(file, active)
+            assertEquals(AccountRemoval.Result.Blocked(0, 0, 0, 0, 1), AccountRemoval.tryRemove(ctx, target.id))
+            assertEquals(SentCopy.Discard.BUSY, SentCopy.discardLocalCopy(ctx, target.id, selected))
+            assertEquals(target, AccountStore.get(ctx, target.id))
+            ImapService.SentCopy.SAVED
+        })
+        assertFalse(file.exists())
+        assertEquals(AccountRemoval.Result.Removed, AccountRemoval.tryRemove(ctx, target.id))
+    }
+
+    @Test fun discardTouchesOnlyExactFailedCopyNotNeighborOrAcceptedOutboxTransfer() {
+        val target = account("target-copy")
+        val other = account("other-copy")
+        AccountStore.save(ctx, target)
+        AccountStore.save(ctx, other)
+        val outbox = AccountRemoval.enqueue(ctx, message(target.id), null).id
+        val transfer = File(SentCopy.dir(ctx), "${target.id}__outbox-$outbox.eml").apply { writeText("Stage") }
+        val chosen = File(SentCopy.dir(ctx), "${target.id}__orphan.eml").apply { writeText("Old") }
+        val neighbor = File(SentCopy.dir(ctx), "${other.id}__orphan.eml").apply { writeText("Other") }
+        val staged = SentCopy.localCopies(ctx, target.id).single { it.name == transfer.name }
+        assertEquals(SentCopy.Discard.BUSY, SentCopy.discardLocalCopy(ctx, target.id, staged))
+        val selection = SentCopy.localCopies(ctx, target.id).single { it.name == chosen.name }
+        chosen.writeText("Changed length")
+        assertEquals(SentCopy.Discard.CHANGED, SentCopy.discardLocalCopy(ctx, target.id, selection))
+        val marker = File(SentCopy.dir(ctx), "${chosen.name}.attempts").apply { writeText(SentCopy.MAX_RUNS.toString()) }
+        val failed = SentCopy.localCopies(ctx, target.id).single { it.name == chosen.name }
+        assertTrue(failed.failed)
+        assertEquals(AccountRemoval.Result.Blocked(0, 1, 0, 0, 2), AccountRemoval.tryRemove(ctx, target.id))
+        assertEquals(SentCopy.Discard.REMOVED, SentCopy.discardLocalCopy(ctx, target.id, failed))
+        assertFalse(chosen.exists())
+        assertFalse(marker.exists())
+        assertEquals("Other", neighbor.readText())
+        assertEquals("Stage", transfer.readText())
     }
 }

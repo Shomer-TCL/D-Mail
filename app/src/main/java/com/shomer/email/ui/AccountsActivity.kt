@@ -207,11 +207,17 @@ class AccountsActivity : SoftKeyActivity() {
                 AccountRemoval.Result.Failed -> AlertDialog.Builder(this@AccountsActivity)
                     .setMessage(R.string.remove_account_failed)
                     .setPositiveButton(android.R.string.ok, null).show()
-                is AccountRemoval.Result.Blocked -> AlertDialog.Builder(this@AccountsActivity)
-                    .setTitle(R.string.remove_account_blocked)
-                    .setMessage(getString(R.string.remove_account_unsent_counts, result.drafts,
-                        result.outbox, result.recovered, result.openComposers))
-                    .setPositiveButton(android.R.string.ok, null).show()
+                is AccountRemoval.Result.Blocked -> {
+                    val detail = AlertDialog.Builder(this@AccountsActivity)
+                        .setTitle(R.string.remove_account_blocked)
+                        .setMessage(getString(R.string.remove_account_unsent_counts, result.drafts,
+                            result.outbox, result.recovered, result.openComposers, result.sentCopies))
+                        .setPositiveButton(android.R.string.ok, null)
+                    if (result.sentCopies > 0) detail.setNeutralButton(R.string.sent_manage_copies) { _, _ ->
+                        SentCopyRecovery.show(this@AccountsActivity, id)
+                    }
+                    detail.show()
+                }
             }
         }
     }

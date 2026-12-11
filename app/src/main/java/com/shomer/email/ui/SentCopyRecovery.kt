@@ -1,0 +1,69 @@
+package com.shomer.email.ui
+
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.shomer.email.R
+import com.shomer.email.mail.SentCopy
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal object SentCopyRecovery {
+    fun show(activity: AppCompatActivity, accountId: String) {
+        val ctx = activity.applicationContext
+        activity.lifecycleScope.launch {
+            val copies = withContext(Dispatchers.IO) { SentCopy.localCopies(ctx, accountId) }
+            if (copies.isEmpty()) {
+                Toast.makeText(activity, R.string.sent_copy_none, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val choices = copies.map {
+                val subject = it.subject.ifBlank { activity.getString(R.string.draft_sync_no_subject) }
+                val date = DateFormat.getDateTimeInstance().format(Date(it.lastModified))
+                val status = activity.getString(if (it.failed) R.string.sent_local_failed else R.string.sent_local_waiting)
+                "$subject\n$date · $status"
+            }
+            AlertDialog.Builder(activity)
+                .setTitle(R.string.sent_manage_copies)
+                .setItems(choices.toTypedArray()) { _, which ->
+                    val selected = copies[which]
+                    AlertDialog.Builder(activity)
+                        .setTitle(R.string.sent_local_discard)
+                        .setMessage(activity.getString(R.string.sent_local_confirm, choices[which]))
+                        .setPositiveButton(R.string.sent_local_discard_copy) { _, _ ->
+                            activity.lifecycleScope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    SentCopy.discardLocalCopy(ctx, accountId, selected)
+                                }
+                                val message = when (result) {
+                                    SentCopy.Discard.REMOVED -> R.string.sent_local_removed
+                                    SentCopy.Discard.CHANGED -> R.string.sent_local_changed
+                                    SentCopy.Discard.BUSY -> R.string.sent_local_busy
+                                    SentCopy.Discard.FAILED -> R.string.action_failed
+                                }
+                                Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+                                show(activity, accountId)
+                            }
+                        }
+                        .setNegativeButton(android.R.string.cancel) { _, _ -> show(activity, accountId) }
+                        .show()
+                }
+                .setNeutralButton(R.string.sent_copy_retry) { _, _ ->
+                    activity.lifecycleScope.launch {
+                        val scheduled = withContext(Dispatchers.IO) {
+                            runCatching { SentCopy.retryFailed(ctx, accountId) }.isSuccess
+                        }
+                        Toast.makeText(activity,
+                            if (scheduled) R.string.sent_copy_retry_queued else R.string.action_failed,
+                            Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+}

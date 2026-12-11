@@ -2,6 +2,7 @@ package com.shomer.email.mail
 
 import android.content.Context
 import com.shomer.email.db.MailDb
+import com.shomer.email.notify.Notifier
 import com.shomer.email.security.AccountStore
 
 /** One process-local gate for account removal, composer registration and queue commits. */
@@ -9,8 +10,9 @@ internal object AccountRemoval {
     sealed interface Result {
         data object Removed : Result
         data object Failed : Result
-        data class Blocked(val drafts: Int, val outbox: Int, val recovered: Int, val openComposers: Int) : Result {
-            val hasWork get() = drafts != 0 || outbox != 0 || recovered != 0 || openComposers != 0
+        data class Blocked(val drafts: Int, val outbox: Int, val recovered: Int, val openComposers: Int,
+            val sentCopies: Int = 0) : Result {
+            val hasWork get() = drafts != 0 || outbox != 0 || recovered != 0 || openComposers != 0 || sentCopies != 0
         }
     }
 
@@ -38,12 +40,14 @@ internal object AccountRemoval {
         val (drafts, outbox) = db.unsentCounts(id)
         // A queued journal record is only a stale recovery copy, not an alternate draft.
         val recovered = ComposerJournal(context).list(id).count { !db.hasQueuedComposer(it.key) }
-        val blockers = Result.Blocked(drafts, outbox, recovered, composers.values.count { it == id })
+        val blockers = Result.Blocked(drafts, outbox, recovered, composers.values.count { it == id },
+            SentCopy.count(context, id))
         if (blockers.hasWork) blockers
         else {
             AccountStore.remove(context, id)
             // Credentials are removed; never report failure solely for later local cache eviction.
             runCatching { db.clearMailboxCache(id) }
+            runCatching { Notifier.cancelAccount(context, id) }
             Result.Removed
         }
     } catch (_: Exception) {

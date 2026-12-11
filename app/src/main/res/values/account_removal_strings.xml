@@ -3,5 +3,5 @@
     <string name="remove_account_confirm">Remove account</string>
     <string name="remove_account_blocked">Account not removed</string>
     <string name="remove_account_failed">Couldn’t remove this account. Your unsent mail was not deleted.</string>
-    <string name="remove_account_unsent_counts">Saved drafts: %1$d\nOutbox messages: %2$d\nRecovered edits: %3$d\nOpen composers: %4$d\n\nResolve Drafts and Outbox and close any open composer, then try again. If delivery is uncertain, check Sent before deciding what to do.</string>
+    <string name="remove_account_unsent_counts">Saved drafts: %1$d\nOutbox messages: %2$d\nRecovered edits: %3$d\nOpen composers: %4$d\nUnfiled Sent copies: %5$d\n\nResolve Drafts and Outbox, close any open composer, and finish or discard any unfiled Sent copies before trying again. If delivery is uncertain, check Sent before deciding what to do.</string>
 </resources>
