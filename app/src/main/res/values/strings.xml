@@ -358,4 +358,5 @@
     <string name="rec_failed">Could not start the microphone</string>
     <string name="hold_rec_too_short">Too short; nothing attached</string>
     <string name="hold_rec_attached_fmt">Voice note attached: %1$s</string>
+    <string name="att_download_too_big">This attachment is too large for D-Mail.</string>
 </resources>

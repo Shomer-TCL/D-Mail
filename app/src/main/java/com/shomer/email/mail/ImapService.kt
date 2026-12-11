@@ -52,6 +52,7 @@ class ImapService(
         val props = Properties()
         props["mail.store.protocol"] = "imap"
         props["mail.imap.host"] = account.imapHost
+        props["mail.imap.ssl.checkserveridentity"] = "true"
         props["mail.imap.port"] = account.imapPort.toString()
         if (account.imapSsl) {
             props["mail.imap.ssl.enable"] = "true"
@@ -285,7 +286,9 @@ class ImapService(
             val part = BodyExtractor.findBlockedPart(m, index) ?: return@withFolder false
             dest.parentFile?.mkdirs()
             part.inputStream.use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
+                dest.outputStream().use { output ->
+                    com.shomer.email.attach.AttachmentCache.copyBounded(input, output)
+                }
             }
             true
         }
@@ -297,8 +300,12 @@ class ImapService(
             val part = BodyExtractor.findCidPart(m, cid) ?: return@withFolder null
             val mime = runCatching { part.contentType.substringBefore(';').trim().lowercase() }
                 .getOrDefault("image/*")
-            val bytes = part.inputStream.use { it.readBytes() }
-            if (bytes.size > maxBytes) null else bytes to mime
+            if (part.size > maxBytes) return@withFolder null
+            val output = java.io.ByteArrayOutputStream()
+            part.inputStream.use { input ->
+                com.shomer.email.attach.AttachmentCache.copyBounded(input, output, maxBytes.toLong())
+            }
+            output.toByteArray() to mime
         }
 
     /** Best-effort Trash folder detection. */

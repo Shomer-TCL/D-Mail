@@ -48,8 +48,12 @@ object AttachmentOps {
     fun sanitize(name: String): String =
         name.replace(Regex("""[/\\:*?"<>|]"""), "_").take(120).ifBlank { "attachment" }
 
-    fun cacheFile(context: Context, uid: Long, name: String): File =
-        File(context.cacheDir, "attachments/$uid/${sanitize(name)}")
+    fun cacheFile(
+        context: Context, account: String, folder: String, validity: Long, uid: Long, part: Int, name: String
+    ): File {
+        val identity = AttachmentCache.identity(account, folder, validity, uid, part)
+        return File(context.cacheDir, "attachments/v2/$identity/${sanitize(name)}")
+    }
 
     fun sizeLabel(bytes: Int): String = when {
         bytes < 0 -> ""
@@ -81,19 +85,34 @@ object AttachmentOps {
                 val cv = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, clean)
                     put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = context.contentResolver.insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv
                 ) ?: return null
-                context.contentResolver.openOutputStream(uri).use { out ->
-                    file.inputStream().use { it.copyTo(out!!) }
+                var complete = false
+                try {
+                    val out = context.contentResolver.openOutputStream(uri) ?: return null
+                    out.use { target -> file.inputStream().use { it.copyTo(target) } }
+                    val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                    if (context.contentResolver.update(uri, ready, null, null) != 1) return null
+                    complete = true
+                    "Downloads/$clean"
+                } finally {
+                    if (!complete) runCatching { context.contentResolver.delete(uri, null, null) }
                 }
-                "Downloads/$clean"
             } else {
                 val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return null
-                val dest = File(dir, clean)
-                file.copyTo(dest, overwrite = true)
-                dest.absolutePath
+                if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return null
+                val temp = File.createTempFile(".save-", ".tmp", dir)
+                try {
+                    file.copyTo(temp, overwrite = true)
+                    val dest = File(dir, clean)
+                    if (!temp.renameTo(dest)) return null
+                    dest.absolutePath
+                } finally {
+                    temp.delete()
+                }
             }
         }.getOrNull()
     }

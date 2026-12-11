@@ -16,6 +16,7 @@ import androidx.lifecycle.lifecycleScope
 import com.shomer.email.FlavorConfig
 import com.shomer.email.R
 import com.shomer.email.Settings
+import com.shomer.email.attach.AttachmentCache
 import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.BodyExtractor
@@ -261,7 +262,10 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun attachmentDialog() {
-        val metas = attachments()
+        if (!FlavorConfig.ATTACHMENTS) return
+        val origin = current() ?: return
+        val token = messageScope.token
+        val metas = AttachmentOps.metasFromJson(origin.attachmentsJson)
         if (metas.isEmpty()) return
         val names = metas.map { m ->
             val size = AttachmentOps.sizeLabel(m.sizeBytes)
@@ -269,52 +273,56 @@ class ReadActivity : SoftKeyActivity() {
         }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.read_attachments_title)
-            .setItems(names) { _, which -> attachmentActions(metas[which]) }
+            .setItems(names) { _, which ->
+                if (messageScope.isCurrent(token)) attachmentActions(origin, token, metas[which])
+            }
             .setNegativeButton(R.string.link_close, null)
             .show()
     }
 
-    private fun attachmentActions(meta: BodyExtractor.AttachmentMeta) {
-        val actions = arrayOf(getString(R.string.att_open), getString(R.string.att_save))
-        AlertDialog.Builder(this)
-            .setTitle(meta.name)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> withAttachmentFile(meta) { file ->
-                        if (!AttachmentOps.open(this, file, meta.mime)) {
-                            Toast.makeText(this, R.string.att_no_app, Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    1 -> withAttachmentFile(meta) { file ->
-                        val where = AttachmentOps.saveToDownloads(this, file, meta.name, meta.mime)
-                        Toast.makeText(
-                            this,
-                            if (where != null) getString(R.string.att_saved_fmt, where)
-                            else getString(R.string.att_save_failed),
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
+    private fun attachmentActions(origin: MailDb.CachedMessage, token: Long, meta: BodyExtractor.AttachmentMeta) {
+        AlertDialog.Builder(this).setTitle(meta.name)
+            .setItems(arrayOf(getString(R.string.att_open), getString(R.string.att_save))) { _, which ->
+                withAttachmentFile(origin, token, meta, save = which == 1)
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .setNegativeButton(android.R.string.cancel, null).show()
     }
 
-    /** Download (once) then act. */
-    private fun withAttachmentFile(meta: BodyExtractor.AttachmentMeta, action: (java.io.File) -> Unit) {
-        if (index !in uids.indices) return
-        val uid = uids[index]
-        val dest = AttachmentOps.cacheFile(this, uid, meta.name)
-        if (dest.exists() && dest.length() > 0) { action(dest); return }
-        Toast.makeText(this, R.string.att_downloading, Toast.LENGTH_SHORT).show()
+    private fun withAttachmentFile(
+        origin: MailDb.CachedMessage, token: Long, meta: BodyExtractor.AttachmentMeta, save: Boolean
+    ) {
+        if (!messageScope.isCurrent(token)) return
+        if (origin.uidValidity <= 0 || meta.sizeBytes.toLong() > AttachmentCache.MAX_BYTES) {
+            Toast.makeText(this, if (origin.uidValidity <= 0) R.string.att_download_failed else
+                R.string.att_download_too_big, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dest = AttachmentOps.cacheFile(
+            this, origin.accountId, origin.folder, origin.uidValidity, origin.uid, meta.index, meta.name
+        )
+        if (!dest.isFile) Toast.makeText(this, R.string.att_downloading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 runCatching {
-                    ImapService(account, folder).fetchAttachmentTo(uid, meta.index, dest)
+                    AttachmentCache.ensure(dest) { temp ->
+                        ImapService(account, origin.folder, origin.uidValidity)
+                            .fetchAttachmentTo(origin.uid, meta.index, temp)
+                    }
                 }.getOrDefault(false)
             }
-            if (ok) action(dest)
-            else Toast.makeText(this@ReadActivity, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
+            if (!messageScope.isCurrent(token) || current()?.uidValidity != origin.uidValidity) return@launch
+            if (!ok) {
+                Toast.makeText(this@ReadActivity, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
+            } else if (save) {
+                val where = withContext(Dispatchers.IO) {
+                    AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime)
+                }
+                Toast.makeText(this@ReadActivity,
+                    if (where != null) getString(R.string.att_saved_fmt, where) else getString(R.string.att_save_failed),
+                    Toast.LENGTH_LONG).show()
+            } else if (!AttachmentOps.open(this@ReadActivity, dest, meta.mime)) {
+                Toast.makeText(this@ReadActivity, R.string.att_no_app, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -410,12 +418,12 @@ class ReadActivity : SoftKeyActivity() {
             .show()
     }
 
-    private fun fetchOneImage(src: String, uid: Long): String? {
+    private fun fetchOneImage(src: String, uid: Long, validity: Long): String? {
         val isRemote = !src.startsWith("cid:", true)
         // D-Mail Max: the WebView loads approved remote images itself.
         if (isRemote && FlavorConfig.WEBVIEW_IMAGES) return SafeWebView.NET_MARK
         val result = if (!isRemote) {
-            ImapService(account, folder).fetchEmbeddedByCid(uid, src.substringAfter(":"))
+            ImapService(account, folder, validity).fetchEmbeddedByCid(uid, src.substringAfter(":"))
         } else {
             HttpFetcher.getImage(src)
         } ?: return null
@@ -426,11 +434,12 @@ class ReadActivity : SoftKeyActivity() {
     private fun loadImage(idx: Int) {
         if (index !in uids.indices || idx !in imageSrcs.indices || loadedImages.containsKey(idx)) return
         val uid = uids[index]
+        val validity = current()?.uidValidity ?: return
         val src = imageSrcs[idx]
         val requestToken = messageScope.token
         Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
-            val dataUri = withContext(Dispatchers.IO) { runCatching { fetchOneImage(src, uid) }.getOrNull() }
+            val dataUri = withContext(Dispatchers.IO) { runCatching { fetchOneImage(src, uid, validity) }.getOrNull() }
             if (!messageScope.isCurrent(requestToken)) return@launch
             if (dataUri == null) {
                 Toast.makeText(this@ReadActivity, R.string.images_failed, Toast.LENGTH_SHORT).show()
@@ -444,13 +453,14 @@ class ReadActivity : SoftKeyActivity() {
     private fun loadAllImages(silent: Boolean = false) {
         if (index !in uids.indices) return
         val uid = uids[index]
+        val validity = current()?.uidValidity ?: return
         val requestToken = messageScope.token
         val todo = imageSrcs.withIndex().filter { it.index !in loadedImages }
         if (todo.isEmpty()) return
         if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
             val results = withContext(Dispatchers.IO) {
-                todo.associate { (i, src) -> i to runCatching { fetchOneImage(src, uid) }.getOrNull() }
+                todo.associate { (i, src) -> i to runCatching { fetchOneImage(src, uid, validity) }.getOrNull() }
             }
             if (!messageScope.isCurrent(requestToken)) return@launch
             results.forEach { (i, dataUri) -> if (dataUri != null) loadedImages[i] = dataUri }
@@ -465,6 +475,7 @@ class ReadActivity : SoftKeyActivity() {
     private fun enableHtmlImages(silent: Boolean = false) {
         if (index !in uids.indices || htmlImagesOn) return
         val uid = uids[index]
+        val validity = current()?.uidValidity ?: return
         val requestToken = messageScope.token
         val html = current()?.bodyHtml ?: ""
         val cids = Regex("(?i)src\\s*=\\s*([\"'])cid:([^\"']+)\\1").findAll(html)
@@ -472,7 +483,7 @@ class ReadActivity : SoftKeyActivity() {
         if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
             val results = withContext(Dispatchers.IO) {
-                val imap = ImapService(account, folder)
+                val imap = ImapService(account, folder, validity)
                 cids.mapNotNull { cid ->
                     runCatching {
                         imap.fetchEmbeddedByCid(uid, cid)?.let { (bytes, mime) ->
