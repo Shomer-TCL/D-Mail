@@ -1,0 +1,121 @@
+package com.shomer.email
+
+import android.app.Notification
+import android.app.NotificationManager
+import com.shomer.email.db.MailDb
+import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.MailAccount
+import com.shomer.email.notify.MailCheckStatus
+import com.shomer.email.notify.Notifier
+import com.shomer.email.notify.PendingMailNotice
+import com.shomer.email.security.AccountStore
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30], application = TestDMailApp::class)
+class PendingMailNoticeTest {
+    private val ctx get() = RuntimeEnvironment.getApplication()
+    private val manager get() = ctx.getSystemService(NotificationManager::class.java)
+    private val account = MailAccount("notice-pending", "Test", "test@example.test", "unused",
+        "imap.example.test", 993, true, "smtp.example.test", 465, true)
+    private fun active() = manager.activeNotifications.firstOrNull { it.tag == account.id }?.notification
+
+    private fun start() {
+        AccountStore.save(ctx, account)
+        Notifier.updatePolicy(ctx) { Settings.setNotifyMode(ctx, "all") }
+    }
+
+    private fun batch(validity: Long, through: Long, uids: List<Long>, more: Boolean = false) =
+        ImapService.NotificationBatch(validity, through + 1, through, more, uids.map {
+            ImapService.Envelope(it, "Sender", "from@example.test", "Message $it",
+                0L, false, false, false, uidValidity = validity, mailboxObservation = through + 1)
+        })
+
+    private fun accept(batch: ImapService.NotificationBatch, ticket: Notifier.Ticket = Notifier.begin(ctx, account.id)): Boolean {
+        MailDb.get(ctx).observeMailbox(account.id, "INBOX", batch.uidValidity, batch.mailboxObservation)
+        batch.unread.forEach { MailDb.get(ctx).upsertEnvelope(account.id, "INBOX", it) }
+        return Notifier.acceptBatch(ctx, account, ticket, batch) { true }
+    }
+
+    private fun notice() = checkNotNull(PendingMailNotice.decode(
+        MailCheckStatus.state(ctx).getString("pendingNotice_${account.id}", null)))
+
+    @Test fun twoBatchesShareOneExactSummaryAndAnOldDismissOnlyAcknowledgesItsPrefix() {
+        start()
+        assertTrue(accept(batch(10, 0, emptyList())))
+        val initialTicket = Notifier.begin(ctx, account.id)
+        assertTrue(accept(batch(10, 512, (1L..512L).toList(), true), initialTicket))
+        val first = notice()
+        val firstDismiss = shadowOf(checkNotNull(active()?.deleteIntent)).savedIntent.data
+        assertEquals("512 new messages", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertTrue(accept(batch(10, 513, listOf(513))))
+        assertFalse(accept(batch(10, 512, listOf(512)), initialTicket))
+        assertEquals(513L, notice().count)
+        assertEquals((509L..513L).toList(), notice().previews)
+        val secondDismiss = shadowOf(checkNotNull(active()?.deleteIntent)).savedIntent.data
+        assertNotEquals(firstDismiss, secondDismiss)
+        Notifier.acknowledge(ctx, account.id, first.epoch, first.deliveredThrough)
+        assertEquals(1L, notice().count)
+        assertEquals("1 new message", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        val latest = notice()
+        Notifier.acknowledge(ctx, account.id, latest.epoch, latest.deliveredThrough)
+        assertNull(active())
+        assertTrue(accept(batch(10, 513, emptyList())))
+        assertNull(active())
+    }
+
+    @Test fun mailboxResetAndOptOutInvalidateOldNoticeKeysWithoutReplayingMail() {
+        start()
+        assertTrue(accept(batch(20, 0, emptyList())))
+        assertTrue(accept(batch(20, 1, listOf(1))))
+        val old = notice()
+        assertTrue(accept(batch(21, 10, emptyList())))
+        assertNull(active())
+        assertTrue(accept(batch(21, 11, listOf(11))))
+        Notifier.acknowledge(ctx, account.id, old.epoch, old.deliveredThrough)
+        assertEquals(1L, notice().count)
+        assertNotNull(active())
+
+        val inFlight = Notifier.begin(ctx, account.id)
+        Notifier.updatePolicy(ctx) { Settings.setNotifyMode(ctx, "off") }
+        assertNull(active())
+        assertNull(Notifier.begin(ctx, account.id).cursor)
+        Notifier.updatePolicy(ctx) { Settings.setNotifyMode(ctx, "all") }
+        assertFalse(accept(batch(21, 12, listOf(12)), inFlight))
+        assertTrue(accept(batch(21, 12, emptyList())))
+        assertNull(active())
+    }
+
+    @Test fun turningOffHeaderPreviewsImmediatelyReplacesTheActiveNotification() {
+        start()
+        Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, true) }
+        assertTrue(accept(batch(30, 0, emptyList())))
+        assertTrue(accept(batch(30, 1, listOf(1))))
+        assertTrue(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.any {
+            it.contains("Message 1")
+        } == true)
+        Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, false) }
+        assertNull(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
+        assertEquals(1L, notice().count)
+    }
+
+    @Test fun persistedStateIsBoundedAndDeduplicatesABatchAndStaleAcknowledgements() {
+        val initial = PendingMailNotice.empty(123)
+        val added = initial.add((1L..300L).toList() + 300L)
+        assertEquals(300L, added.count)
+        assertEquals((296L..300L).toList(), added.previews)
+        assertTrue(added.encode().length < 256)
+        val restored = PendingMailNotice.decode(added.encode())
+        assertEquals(added, restored)
+        assertEquals(added, added.acknowledge("wrong epoch", 300))
+        assertEquals(added, added.acknowledge(initial.epoch, 301))
+        assertEquals(2L, added.acknowledge(initial.epoch, 298).count)
+        assertEquals(listOf(299L, 300L), added.acknowledge(initial.epoch, 298).previews)
+    }
+}

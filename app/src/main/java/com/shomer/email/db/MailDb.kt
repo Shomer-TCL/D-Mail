@@ -352,6 +352,14 @@ class MailDb internal constructor(context: Context) :
         return out
     }
 
+    /** Exact narrow preview query for the newest pending notice; no cached body is read. */
+    internal fun notificationPreview(accountId: String, validity: Long, uid: Long): Pair<String, String>? =
+        readableDatabase.query("messages", arrayOf("fromName", "subject"),
+            "accountId=? AND folder=? AND uidValidity=? AND uid=? AND seen=0",
+            arrayOf(accountId, "INBOX", validity.toString(), uid.toString()), null, null, null).use { c ->
+            if (c.moveToFirst()) c.getString(0) to c.getString(1) else null
+        }
+
     fun messagesByUid(accountId: String, folder: String, uids: Collection<Long>): List<CachedMessage> =
         uids.mapNotNull { message(accountId, folder, it) }
 

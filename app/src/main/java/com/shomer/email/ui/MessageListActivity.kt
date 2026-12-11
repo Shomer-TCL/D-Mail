@@ -130,6 +130,8 @@ class MessageListActivity : SoftKeyActivity() {
             return
         }
         account = loaded
+        // Opening an old shade card acknowledges only the arrivals shown on it.
+        com.shomer.email.notify.Notifier.acknowledgeAsync(this, intent, "open")
         folder = savedInstanceState?.getString(EXTRA_FOLDER) ?: intent.getStringExtra(EXTRA_FOLDER) ?: "INBOX"
         db = MailDb.get(this)
 

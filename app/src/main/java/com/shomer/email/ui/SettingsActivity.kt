@@ -191,7 +191,7 @@ class SettingsActivity : SoftKeyActivity() {
             val mode = notifyModes[it]
             val changed = mode != Settings.notifyMode(this)
             if (changed) {
-                Settings.setNotifyMode(this, mode)
+                Notifier.updatePolicy(this) { Settings.setNotifyMode(this, mode) }
                 if (mode != "off") requestNotifyPermission()
             }
             updateNotificationControls()
@@ -214,7 +214,10 @@ class SettingsActivity : SoftKeyActivity() {
             R.id.notifyContentSpinner,
             listOf(getString(R.string.settings_notify_show), getString(R.string.settings_notify_hide)),
             if (Settings.notifyShowHeader(this)) 0 else 1
-        ) { Settings.setNotifyShowHeader(this, it == 0) }
+        ) {
+            if (Settings.notifyShowHeader(this) != (it == 0))
+                Notifier.updatePolicy(this) { Settings.setNotifyShowHeader(this, it == 0) }
+        }
 
         bindSpinner(
             R.id.softkeySpinner,
@@ -355,7 +358,7 @@ class SettingsActivity : SoftKeyActivity() {
                 if (checked) selected.add(accounts[i].id) else selected.remove(accounts[i].id)
             }
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                Settings.setNotifyAccountIds(this, selected)
+                Notifier.updatePolicy(this) { Settings.setNotifyAccountIds(this, selected) }
                 Notifier.ensureScheduled(this)
             }
             .setNegativeButton(android.R.string.cancel, null)

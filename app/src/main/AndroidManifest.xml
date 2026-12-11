@@ -36,6 +36,8 @@
         <activity android:name=".ui.SoftKeyLearnActivity" android:exported="false" />
         <activity android:name=".ui.KeyInfoActivity" android:exported="false" />
 
+        <receiver android:name=".notify.MailNoticeAcknowledgeReceiver" android:exported="false" />
+
         <!-- Shares files we explicitly grant: attachments (Plus/Pro/Max). -->
         <provider
             android:name="androidx.core.content.FileProvider"

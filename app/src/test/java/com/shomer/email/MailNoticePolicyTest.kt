@@ -31,19 +31,6 @@ class MailNoticePolicyTest {
             NotificationCatchUp.window(NotificationCatchUp.Cursor(11, 650), 11, 649))
     }
 
-    @Test fun rejectedPostDoesNotAdvanceCheckpoint() {
-        var committed = false
-        assertFalse(NotificationCatchUp.commitIfHandled(20, post = { false }, commit = { committed = true; true }))
-        assertFalse(committed)
-        assertTrue(NotificationCatchUp.commitIfHandled(20, post = { true }, commit = { committed = true; true }))
-        assertTrue(committed)
-    }
-
-    @Test fun readOrMissingMessagesAdvanceWithoutPostingAndRespectWriteFailure() {
-        assertTrue(NotificationCatchUp.commitIfHandled(0, post = { error("nothing to post") }, commit = { true }))
-        assertFalse(NotificationCatchUp.commitIfHandled(0, post = { error("nothing to post") }, commit = { false }))
-    }
-
     @Test fun separatesSignInTlsNetworkFolderAndServerErrorsIncludingWrappedCauses() {
         assertEquals(ConnectionFailure.NETWORK, ConnectionFailure.from(MessagingException("details", SocketTimeoutException())))
         assertEquals(ConnectionFailure.SECURITY, ConnectionFailure.from(MessagingException("details", SSLException("TLS"))))

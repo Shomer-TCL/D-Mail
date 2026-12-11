@@ -13,7 +13,4 @@ internal object NotificationCatchUp {
         val through = minOf(prior.through + WINDOW, ceiling)
         return Window(through, true, through < ceiling)
     }
-
-    fun commitIfHandled(unread: Int, post: () -> Boolean, commit: () -> Boolean): Boolean =
-        (unread == 0 || post()) && commit()
 }
