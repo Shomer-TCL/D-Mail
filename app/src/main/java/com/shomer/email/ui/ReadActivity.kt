@@ -77,6 +77,8 @@ class ReadActivity : SoftKeyActivity() {
     private var autoTextImagesAttempted = false
     private var autoHtmlImagesAttempted = false
     private var bodyFailure: ReaderBodyFailure? = null
+    private var bodyAwaiting = false
+    private val bodyLane = ReaderBodyLane()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -154,6 +156,8 @@ class ReadActivity : SoftKeyActivity() {
     private fun load() {
         // Late results from the old message cannot change the current reader state.
         val requestToken = messageScope.next()
+        bodyLane.clear()
+        bodyAwaiting = false
         if (index !in uids.indices) { finish(); return }
         bodyFailure = null
         autoTextImagesAttempted = false
@@ -205,42 +209,69 @@ class ReadActivity : SoftKeyActivity() {
         findViewById<ProgressBar>(R.id.readProgress).progress = 0
         web.showPlaceholder(getString(R.string.read_loading))
         updateSoftKeys()
+        bodyAwaiting = true
+        bodyLane.want(ReaderBodyLane.Target(uid, requestToken))
+        startBodyFetch()
+    }
+
+    private fun startBodyFetch() {
+        if (!readerInForeground || isFinishing || isDestroyed) return
+        val request = bodyLane.start() ?: return
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    ImapService(account, folder, mailboxUidValidity).fetchMessage(uid, markSeen = false)?.also { full ->
-                        db.upsertEnvelope(account.id, folder, full.envelope)
-                        db.saveBody(
-                            account.id, folder, uid,
-                            full.body.plain, full.body.html, full.body.blockedParts,
-                            AttachmentOps.metasToJson(full.body.attachments), mailboxUidValidity
-                        )
-                    }
+            try {
+                val result = withContext(Dispatchers.IO) { fetchBody(request.uid) }
+                val target = bodyLane.finish(request)
+                if (target != null && readerInForeground && !isFinishing &&
+                    messageScope.isCurrent(target.token) && uids.getOrNull(index) == target.uid) {
+                    deliverBody(target.uid, result)
                 }
+            } finally {
+                // Do not release the lane until JavaMail's blocking call has actually exited.
+                bodyLane.finish(request)
+                startBodyFetch()
             }
-            if (!messageScope.isCurrent(requestToken)) return@launch
-            val msg = db.message(account.id, folder, uid, mailboxUidValidity)
-            val error = result.exceptionOrNull()
-            val failure = when {
-                error != null -> ReaderBodyFailure.from(error)
-                result.getOrNull() == null -> ReaderBodyFailure.MISSING
-                db.mailboxUidValidity(account.id, folder) != mailboxUidValidity -> ReaderBodyFailure.MAILBOX_CHANGED
-                msg == null || !msg.bodyFetched -> ReaderBodyFailure.SERVER
-                else -> null
+        }
+    }
+
+    private fun fetchBody(uid: Long): Result<ReaderBodyFailure?> = runCatching {
+        if (db.mailboxUidValidity(account.id, folder) != mailboxUidValidity)
+            return@runCatching ReaderBodyFailure.MAILBOX_CHANGED
+        val cached = db.message(account.id, folder, uid, mailboxUidValidity)
+        if (cached?.bodyTooLarge == true) return@runCatching ReaderBodyFailure.TOO_LARGE
+        if (cached?.bodyFetched == true) return@runCatching null
+        val full = ImapService(account, folder, mailboxUidValidity)
+            .fetchMessage(uid, markSeen = false) ?: return@runCatching ReaderBodyFailure.MISSING
+        if (full.envelope.uid != uid || full.envelope.uidValidity != mailboxUidValidity)
+            return@runCatching ReaderBodyFailure.MAILBOX_CHANGED
+        db.upsertEnvelope(account.id, folder, full.envelope)
+        db.saveBody(account.id, folder, uid, full.body.plain, full.body.html, full.body.blockedParts,
+            AttachmentOps.metasToJson(full.body.attachments), mailboxUidValidity)
+        null
+    }
+
+    private fun deliverBody(uid: Long, result: Result<ReaderBodyFailure?>) {
+        bodyAwaiting = false
+        val msg = db.message(account.id, folder, uid, mailboxUidValidity)
+        val failure = when {
+            db.mailboxUidValidity(account.id, folder) != mailboxUidValidity -> ReaderBodyFailure.MAILBOX_CHANGED
+            result.isFailure -> ReaderBodyFailure.from(result.exceptionOrNull()!!)
+            result.getOrNull() != null -> result.getOrNull()
+            msg?.bodyTooLarge == true -> ReaderBodyFailure.TOO_LARGE
+            msg == null || !msg.bodyFetched -> ReaderBodyFailure.SERVER
+            else -> null
+        }
+        if (failure != null || msg == null) {
+            val state = failure ?: ReaderBodyFailure.SERVER
+            bodyFailure = state
+            val hint = getString(state.message)
+            metaText.text = hint
+            msg?.let {
+                fromText.text = it.fromName
+                subjectText.text = it.subject
             }
-            if (failure != null || msg == null) {
-                val state = failure ?: ReaderBodyFailure.SERVER
-                bodyFailure = state
-                val hint = getString(state.message)
-                metaText.text = hint
-                msg?.let {
-                    fromText.text = it.fromName
-                    subjectText.text = it.subject
-                }
-                web.showPlaceholder(hint)
-                updateSoftKeys()
-                return@launch
-            }
+            web.showPlaceholder(hint)
+            updateSoftKeys()
+        } else {
             applyMessageDefaults(msg)
             show(msg)
             if (!msg.seen) markSeen(uid)
@@ -333,12 +364,27 @@ class ReadActivity : SoftKeyActivity() {
     override fun onResume() {
         super.onResume()
         readerInForeground = true
-        if (::account.isInitialized && ::db.isInitialized && !isFinishing)
-            current()?.takeIf { it.bodyFetched && !it.bodyTooLarge }?.let(::autoLoadIfWanted)
+        if (::account.isInitialized && ::db.isInitialized && !isFinishing) {
+            val cached = current()
+            if (bodyAwaiting) {
+                // A request that completed while paused may already have cached the body.
+                uids.getOrNull(index)?.let { uid ->
+                    if (cached?.bodyFetched == true || cached?.bodyTooLarge == true) {
+                        deliverBody(uid, Result.success(null))
+                    } else {
+                        bodyLane.want(ReaderBodyLane.Target(uid, messageScope.token))
+                        startBodyFetch()
+                    }
+                }
+            } else {
+                cached?.takeIf { it.bodyFetched && !it.bodyTooLarge }?.let(::autoLoadIfWanted)
+            }
+        }
     }
 
     override fun onPause() {
         readerInForeground = false
+        bodyLane.clear()
         cancelImages()
         attachmentAction.pause()
         super.onPause()
