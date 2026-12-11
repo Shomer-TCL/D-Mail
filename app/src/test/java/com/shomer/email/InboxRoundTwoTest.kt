@@ -61,6 +61,7 @@ class InboxRoundTwoTest {
         Settings.setAutoRefreshMinutes(ctx, -1)
         Settings.setLastRefresh(ctx, id, "INBOX")
         Settings.setThreaded(ctx, true)
+        com.shomer.email.input.SoftKeys.setMode(ctx, "off")
         AccountStore.save(ctx, MailAccount(id, "Test", "$id@example.test", "x",
             "imap.example.test", 993, true, "smtp.example.test", 465, true))
         val db = MailDb.get(ctx)
