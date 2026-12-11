@@ -96,6 +96,7 @@ class SetupValidationTest {
     private fun setup() = Robolectric.buildActivity(SetupActivity::class.java).apply {
         SoftKeys.setMode(ctx, "off")
     }.setup().also { c ->
+        c.get().findViewById<Spinner>(R.id.providerSpinner).setSelection(0)
         c.get().findViewById<EditText>(R.id.email).setText("test@example.test")
         c.get().findViewById<EditText>(R.id.password).setText("fixture-secret")
     }
