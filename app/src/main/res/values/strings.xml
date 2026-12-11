@@ -360,6 +360,15 @@
     <string name="hold_rec_attached_fmt">Voice note attached: %1$s</string>
     <string name="att_download_too_big">This attachment is too large for D-Mail.</string>
     <string name="read_view_mode">View mode</string>
+    <string name="read_details_title">Message details</string>
+    <string name="read_details_from">From</string>
+    <string name="read_details_reply_to">Reply-To</string>
+    <string name="read_details_to">To</string>
+    <string name="read_details_cc">Cc</string>
+    <string name="read_details_account">Mailbox account</string>
+    <string name="read_details_not_cached">Not saved on this phone</string>
+    <string name="read_details_not_present">Not included</string>
+    <string name="read_details_unavailable">Address unavailable</string>
     <string name="action_reply_all">Reply all</string>
     <string name="reply_recipient_missing">No reply address for this message.</string>
     <string name="compose_source_unavailable">Couldn’t load this message. Refresh and try again.</string>

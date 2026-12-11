@@ -105,10 +105,10 @@ class ReadActivity : SoftKeyActivity() {
         attachmentsLine.setOnClickListener { attachmentDialog() }
         imagesLine.setOnClickListener { onImagesLine() }
         if (FlavorConfig.IMAGES) {
-            // Touch path for cycling the view (soft key does it too).
             metaText.setOnClickListener { cycleViewMode() }
         }
 
+        setMetaModeShortcut(false)
         // Focus the body upon entry, not when a body finishes loading. In particular,
         // this leaves a navigation button (or any newer user focus choice) alone.
         if (savedInstanceState == null) web.requestFocus()
@@ -175,6 +175,7 @@ class ReadActivity : SoftKeyActivity() {
         fromText.text = cached?.fromName.orEmpty()
         subjectText.text = cached?.subject.orEmpty()
         metaText.text = getString(R.string.read_loading)
+        setMetaModeShortcut(false)
         attachmentsLine.visibility = View.GONE
         imagesLine.visibility = View.GONE
         web.showPlaceholder(getString(R.string.read_loading))
@@ -228,10 +229,17 @@ class ReadActivity : SoftKeyActivity() {
             msg.blockedParts > 0 -> getString(R.string.read_meta_blocked, date, msg.blockedParts)
             else -> date
         }
+        setMetaModeShortcut(FlavorConfig.IMAGES)
         findViewById<ProgressBar>(R.id.readProgress).progress = 0
         render(msg)
         updateAttachmentsLine(msg)
         updateSoftKeys()
+    }
+
+    /** Date/status text is not a keypad stop unless it actually offers a view-mode action. */
+    private fun setMetaModeShortcut(active: Boolean) {
+        metaText.isClickable = active
+        metaText.isFocusable = active
     }
 
     private fun render(msg: MailDb.CachedMessage) {
@@ -587,6 +595,7 @@ class ReadActivity : SoftKeyActivity() {
         val message = current() ?: return
         val token = messageScope.token
         val entries = mutableListOf<Pair<String, () -> Unit>>()
+        entries.add(getString(R.string.read_details_title) to { current()?.let(::showMessageDetails) })
         entries.add(getString(R.string.action_reply_all) to { reply(all = true) })
         entries.add(getString(R.string.action_forward) to { forward() })
         entries.add(getString(if (message.seen) R.string.action_mark_unread else R.string.action_mark_read) to { toggleSeen() })
@@ -601,6 +610,31 @@ class ReadActivity : SoftKeyActivity() {
                 if (messageScope.isCurrent(token) && current()?.uid == message.uid) entries[which].second()
             }
             .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** Show the cached address data, not guesses from a display name or the reply composer. */
+    private fun showMessageDetails(message: MailDb.CachedMessage) {
+        val notCached = getString(R.string.read_details_not_cached)
+        val notPresent = getString(R.string.read_details_not_present)
+        fun header(value: String?): String = when {
+            value == null -> notCached
+            value.isBlank() -> notPresent
+            else -> value
+        }
+        val values = listOf(
+            R.string.read_details_from to message.fromEmail.ifBlank { getString(R.string.read_details_unavailable) },
+            R.string.read_details_reply_to to header(message.replyToAddresses),
+            R.string.read_details_to to header(message.originalToAddresses),
+            R.string.read_details_cc to header(message.originalCcAddresses),
+            R.string.read_details_account to account.email
+        )
+        val details = values.joinToString("\n\n") { (label, value) -> "${getString(label)}\n$value" }
+        // AppCompat's message panel scrolls by D-pad and renders these values as plain text.
+        AlertDialog.Builder(this)
+            .setTitle(R.string.read_details_title)
+            .setMessage(details)
+            .setPositiveButton(R.string.link_close, null)
             .show()
     }
 
