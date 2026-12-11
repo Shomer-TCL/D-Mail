@@ -245,14 +245,23 @@ object Notifier {
                 .build())
 
         if (Settings.notifyShowHeader(context)) {
-            val style = NotificationCompat.InboxStyle()
-            for (uid in state.previews.asReversed()) {
+            val lines = state.previews.asReversed().mapNotNull { uid ->
                 db.notificationPreview(account.id, state.validity, uid)?.let { (from, subject) ->
-                    style.addLine("${from.take(160)} — ${subject.take(240)}")
+                    "${from.take(160)} — ${subject.take(240)}"
                 }
             }
-            style.setSummaryText(account.email)
-            builder.setStyle(style)
+            if (lines.isNotEmpty()) {
+                val style = NotificationCompat.InboxStyle()
+                lines.forEach { style.addLine(it) }
+                style.setSummaryText(account.email)
+                builder.setStyle(style)
+                // Use the same bounded lines for system services that read the
+                // notification extras rather than the expanded InboxStyle view.
+                builder.addExtras(android.os.Bundle().apply {
+                    putCharSequenceArray(android.app.Notification.EXTRA_TEXT_LINES,
+                        lines.map { it as CharSequence }.toTypedArray())
+                })
+            }
         }
         return runCatching {
             NotificationManagerCompat.from(context).notify(account.id, 0, builder.build())

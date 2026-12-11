@@ -22,7 +22,7 @@ import org.robolectric.annotation.Config
 class PendingMailNoticeTest {
     private val ctx get() = RuntimeEnvironment.getApplication()
     private val manager get() = ctx.getSystemService(NotificationManager::class.java)
-    private val account = MailAccount("notice-pending", "Test", "test@example.test", "unused",
+    private val account = MailAccount("notice-" + java.util.UUID.randomUUID(), "Test", "test@example.test", "unused",
         "imap.example.test", 993, true, "smtp.example.test", 465, true)
     private fun active() = manager.activeNotifications.firstOrNull { it.tag == account.id }?.notification
 
@@ -97,10 +97,13 @@ class PendingMailNoticeTest {
         Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, true) }
         assertTrue(accept(batch(30, 0, emptyList())))
         assertTrue(accept(batch(30, 1, listOf(1))))
+        assertEquals("Sender" to "Message 1", MailDb.get(ctx).notificationPreview(account.id, 30, 1))
+        assertNotNull(active())
         assertTrue(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.any {
             it.contains("Message 1")
         } == true)
         Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, false) }
+        assertNotNull(active())
         assertNull(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
         assertEquals(1L, notice().count)
     }
