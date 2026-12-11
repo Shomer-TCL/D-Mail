@@ -202,8 +202,8 @@ object PendingMail {
         val current = MailDb.get(ctx).removeDraft(p.id, p) ?: return false
         runCatching { deleteFiles(ctx, current) }
         runCatching { deleteServerDraft(ctx, current.accountId, current.serverFolder, current.serverUid, current.serverUidValidity) }
-        return true
         runCatching { syncDraft(ctx, current.id) }
+        return true
     }
 }
 
