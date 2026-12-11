@@ -395,29 +395,56 @@ class ImapService(
 
     data class DraftCopy(val uid: Long, val uidValidity: Long)
 
-    /** Replace only a previously confirmed copy in this same mailbox generation. */
-    fun saveDraft(msg: javax.mail.internet.MimeMessage, draftsFolder: String, oldUid: Long, oldUidValidity: Long): DraftCopy =
-        withStore { store ->
-            val folder = store.getFolder(draftsFolder) as IMAPFolder
-            folder.open(Folder.READ_WRITE)
-            try {
-                val validity = folder.uidValidity
-                if (validity <= 0) throw MailboxChanged()
-                msg.setFlag(Flags.Flag.DRAFT, true)
-                msg.setFlag(Flags.Flag.SEEN, true)
-                val append = folder.appendUIDMessages(arrayOf(msg))?.firstOrNull()
-                val uid = if (append?.uidvalidity == validity) append.uid else -1L
-                if (uid > 0 && oldUid != uid && oldUid > 0 && oldUidValidity == validity) {
-                    // A failure to clean the older copy must not retry the successful APPEND.
-                    runCatching {
-                        folder.doCommand { protocol -> deleteExact(protocol, listOf(oldUid)); null }
-                    }
-                }
-                DraftCopy(uid, validity)
-            } finally {
-                runCatching { folder.close(false) }
+    class DraftCopyUnconfirmed : java.io.IOException("Server draft copy couldn't be verified")
+
+    /** Confirm exact identity, not merely IMAP SEARCH's substring match. */
+    private fun exactDraftUid(folder: IMAPFolder, messageId: String): Long? {
+        val matches = folder.search(javax.mail.search.HeaderTerm("Message-ID", messageId))
+            .filter { m -> m.getHeader("Message-ID")?.singleOrNull()?.trim() == messageId &&
+                m.isSet(Flags.Flag.DRAFT) && !m.isSet(Flags.Flag.DELETED) }
+        if (matches.size > 1) throw DraftCopyUnconfirmed()
+        return matches.singleOrNull()?.let { folder.getUID(it).takeIf { uid -> uid > 0 }
+            ?: throw DraftCopyUnconfirmed() }
+    }
+
+    /** No automatic second APPEND after an ambiguous handoff. */
+    fun appendDraftCopy(
+        msg: javax.mail.internet.MimeMessage, messageId: String, old: DraftCopy?,
+        beforeAppend: (Long) -> Unit
+    ): DraftCopy = withFolder(readWrite = true) { folder ->
+        val validity = folder.uidValidity
+        if (old != null && old.uidValidity == validity && folder.getMessageByUID(old.uid) != null) {
+            folder.doCommand { protocol ->
+                if (!protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
+                null
             }
         }
+        msg.setHeader("Message-ID", messageId)
+        msg.setFlag(Flags.Flag.DRAFT, true)
+        msg.setFlag(Flags.Flag.SEEN, true)
+        beforeAppend(validity)
+        val append = folder.appendUIDMessages(arrayOf(msg))?.firstOrNull()
+        val uid = append?.takeIf { it.uidvalidity == validity && it.uid > 0 }?.uid
+            ?: exactDraftUid(folder, messageId) ?: throw DraftCopyUnconfirmed()
+        DraftCopy(uid, validity)
+    }
+
+    fun findDraftCopy(messageId: String): DraftCopy? = withFolder { folder ->
+        exactDraftUid(folder, messageId)?.let { DraftCopy(it, folder.uidValidity) }
+    }
+
+    fun knownDraftCopy(uid: Long): DraftCopy? = withFolder(uidTarget = true) { folder ->
+        val message = folder.getMessageByUID(uid) ?: return@withFolder null
+        if (message.isSet(Flags.Flag.DRAFT) && !message.isSet(Flags.Flag.DELETED)) DraftCopy(uid, folder.uidValidity)
+        else null
+    }
+
+    /** Already missing is success; never delete across mailbox generations. */
+    fun removeDraftCopy(uid: Long) = withFolder(readWrite = true, uidTarget = true) { folder ->
+        if (folder.getMessageByUID(uid) != null) {
+            folder.doCommand { protocol -> deleteExact(protocol, listOf(uid)); null }
+        }
+    }
 
     /** What [appendSent] did. */
     enum class SentCopy { SAVED, ALREADY_THERE, GMAIL_SKIPPED, NO_SENT_FOLDER }

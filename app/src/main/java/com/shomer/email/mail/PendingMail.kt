@@ -3,6 +3,7 @@ package com.shomer.email.mail
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.appcompat.app.AlertDialog
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
@@ -117,6 +118,7 @@ object PendingMail {
         val saved = MailDb.get(ctx).enqueueOutbox(p, composerToken)
         // Scheduling is recoverable and must not turn a committed queue into a UI failure.
         runCatching { scheduleOutboxItem(ctx, saved.id) }
+        saved.replaced?.let { runCatching { syncDraft(ctx, it.id) } }
         return saved
     }
 
@@ -147,6 +149,44 @@ object PendingMail {
         WorkManager.getInstance(ctx).enqueueUniqueWork("draft_$id", ExistingWorkPolicy.REPLACE, req)
     }
 
+    fun showDraftSyncStatus(ctx: Context, accountId: String) {
+        val journal = DraftMirrorJournal(ctx)
+        val drafts = MailDb.get(ctx).pendingList(DRAFTS, accountId)
+        if (drafts.isEmpty()) {
+            android.widget.Toast.makeText(ctx, R.string.drafts_none, android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = drafts.map { draft ->
+            val entry = runCatching { journal.get(draft.id) }.getOrNull()
+            val status = when (entry?.status) {
+                DraftMirrorJournal.SYNCED -> if (entry.version == DraftMirrorJournal.version(draft))
+                    R.string.draft_sync_synced else R.string.draft_sync_pending
+                DraftMirrorJournal.UNCONFIRMED -> R.string.draft_sync_unconfirmed
+                DraftMirrorJournal.NO_FOLDER -> R.string.draft_sync_no_folder
+                DraftMirrorJournal.NO_SAFE_DELETE -> R.string.draft_sync_unsafe_delete
+                DraftMirrorJournal.ACCOUNT -> R.string.draft_sync_sign_in
+                DraftMirrorJournal.FAILED -> R.string.draft_sync_failed
+                else -> if (entry?.staged == true) R.string.draft_sync_unconfirmed else R.string.draft_sync_pending
+            }
+            draft.subject.ifBlank { ctx.getString(R.string.draft_sync_no_subject) } to status
+        }
+        AlertDialog.Builder(ctx).setTitle(R.string.draft_sync_menu)
+            .setItems(labels.map { (s, status) -> "$s\n${ctx.getString(status)}" }.toTypedArray()) { _, i ->
+                val (subject, status) = labels[i]
+                val detail = AlertDialog.Builder(ctx).setTitle(subject).setMessage(status)
+                    .setNegativeButton(android.R.string.cancel, null)
+                if (status != R.string.draft_sync_synced) {
+                    detail.setPositiveButton(R.string.draft_sync_retry) { _, _ ->
+                        runCatching { syncDraft(ctx, drafts[i].id) }.onFailure {
+                            android.widget.Toast.makeText(ctx, R.string.draft_sync_failed,
+                                android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                detail.show()
+            }.setNegativeButton(android.R.string.cancel, null).show()
+    }
+
     /** Remove our server copy of a draft (after it was sent or thrown away). */
     fun deleteServerDraft(ctx: Context, accountId: String, folder: String, uid: Long, uidValidity: Long) {
         if (uid <= 0 || uidValidity <= 0 || folder.isBlank()) return
@@ -162,6 +202,7 @@ object PendingMail {
         val current = MailDb.get(ctx).removeDraft(p.id) ?: return
         deleteFiles(ctx, current)
         deleteServerDraft(ctx, current.accountId, current.serverFolder, current.serverUid, current.serverUidValidity)
+        runCatching { syncDraft(ctx, current.id) }
     }
 }
 
@@ -260,7 +301,7 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
             val validity = inputData.getLong("deleteUidValidity", 0)
             if (validity <= 0L) return Result.success()
             return try {
-                ImapService(account, folder, validity).deletePermanent(delUid)
+                ImapService(account, folder, validity).removeDraftCopy(delUid)
                 Result.success()
             } catch (_: ImapService.MailboxChanged) {
                 Result.success()
@@ -272,19 +313,94 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
         }
         val db = MailDb.get(ctx)
         val id = inputData.getLong("id", 0)
-        val p = db.pending(PendingMail.DRAFTS, id) ?: return Result.success()
-        val account = AccountStore.get(ctx, p.accountId) ?: return Result.success()
+        if (id <= 0L) return Result.success()
+        val journal = DraftMirrorJournal(ctx)
+        val p = db.pending(PendingMail.DRAFTS, id)
+        var entry = journal.get(id)
+        val accountId = p?.accountId ?: entry?.account ?: return Result.success()
+        val version = p?.let { DraftMirrorJournal.version(it) } ?: entry?.version.orEmpty()
+        fun status(value: String) {
+            val old = entry ?: DraftMirrorJournal.Entry(accountId, version)
+            journal.put(id, old.copy(status = value))
+        }
+        val account = AccountStore.get(ctx, accountId)
+        if (account == null) {
+            status(DraftMirrorJournal.ACCOUNT)
+            return Result.success()
+        }
         return try {
-            val imap = ImapService(account)
-            val folder = p.serverFolder.ifBlank { imap.findDraftsFolder() ?: return Result.success() }
-            val copy = imap.saveDraft(PendingMail.toMessage(account, p), folder,
-                p.serverUid, p.serverUidValidity)
-            if (copy.uid > 0L && !db.updateDraftCopy(id, folder, copy)) {
-                // The draft was sent or removed while APPEND was in flight.
-                runCatching { PendingMail.deleteServerDraft(ctx, account.id, folder, copy.uid, copy.uidValidity) }
+            if (entry?.account != null && entry?.account != account.id) {
+                status(DraftMirrorJournal.ACCOUNT)
+                return Result.success()
             }
+            if (entry?.staged != true && p == null) {
+                journal.clear(id)
+                return Result.success()
+            }
+            if (entry?.status == DraftMirrorJournal.SYNCED && entry?.version == version &&
+                entry?.staged != true) return Result.success()
+
+            val staged = entry?.takeIf { it.staged }
+            val folder = staged?.folder ?: p?.serverFolder?.takeIf { it.isNotBlank() }
+                ?: ImapService(account).findDraftsFolder()
+            if (folder == null) {
+                status(DraftMirrorJournal.NO_FOLDER)
+                return Result.success()
+            }
+            val old = p?.takeIf { it.serverUid > 0 && it.serverUidValidity > 0 && it.serverFolder == folder }
+                ?.let { ImapService.DraftCopy(it.serverUid, it.serverUidValidity) }
+            val copy = if (staged != null) {
+                val target = ImapService(account, folder, staged.validity)
+                val found = if (staged.uid > 0) target.knownDraftCopy(staged.uid)
+                    else target.findDraftCopy(staged.messageId)
+                if (p == null && found == null) {
+                    journal.clear(id)
+                    return Result.success()
+                }
+                DraftMirrorJournal.reconcile(staged, found)
+            } else {
+                checkNotNull(p)
+                val msg = PendingMail.toMessage(account, p)
+                val token = DraftMirrorJournal.token()
+                ImapService(account, folder).appendDraftCopy(msg, token, old) { validity ->
+                    check(!isStopped) { "Draft sync stopped" }
+                    val operation = DraftMirrorJournal.Entry(account.id, version, folder, token, validity)
+                    journal.put(id, operation)
+                    entry = operation
+                }
+            }
+            val confirmed = checkNotNull(entry).copy(uid = copy.uid, validity = copy.uidValidity)
+            journal.put(id, confirmed)
+            entry = confirmed
+
+            // Keep the previous exact UID in MailDb until cleanup succeeds. The journal
+            // already holds the replacement, so a retry never appends it again.
+            if (old != null && old != copy && old.uidValidity == copy.uidValidity) {
+                ImapService(account, folder, old.uidValidity).removeDraftCopy(old.uid)
+            }
+            if (p == null || !db.updateDraftCopy(id, folder, copy)) {
+                ImapService(account, folder, copy.uidValidity).removeDraftCopy(copy.uid)
+                journal.clear(id)
+            } else {
+                journal.put(id, DraftMirrorJournal.Entry(account.id, confirmed.version,
+                    status = DraftMirrorJournal.SYNCED))
+            }
+            val latest = db.pending(PendingMail.DRAFTS, id)
+            if (latest != null && DraftMirrorJournal.version(latest) != confirmed.version) Result.retry()
+            else Result.success()
+        } catch (_: ImapService.SafeDeleteUnavailable) {
+            status(DraftMirrorJournal.NO_SAFE_DELETE)
             Result.success()
-        } catch (e: Exception) {
+        } catch (_: AuthenticationFailedException) {
+            status(DraftMirrorJournal.ACCOUNT)
+            Result.success()
+        } catch (_: ImapService.MailboxChanged) {
+            if (p == null && entry?.staged == true) journal.clear(id)
+            else status(if (entry?.staged == true) DraftMirrorJournal.UNCONFIRMED else DraftMirrorJournal.FAILED)
+            Result.success()
+        } catch (_: Exception) {
+            status(if (entry?.staged == true && entry?.uid == 0L)
+                DraftMirrorJournal.UNCONFIRMED else DraftMirrorJournal.FAILED)
             if (runAttemptCount < 3) Result.retry() else Result.success()
         }
     }
