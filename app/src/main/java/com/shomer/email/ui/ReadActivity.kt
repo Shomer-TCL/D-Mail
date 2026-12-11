@@ -28,8 +28,10 @@ import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailText
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,6 +56,7 @@ class ReadActivity : SoftKeyActivity() {
     private lateinit var subjectText: TextView
     private lateinit var metaText: TextView
     private lateinit var attachmentsLine: TextView
+    private val attachmentAction = ReaderAttachmentAction()
     private lateinit var imagesLine: TextView
 
     private var uids: LongArray = LongArray(0)
@@ -308,8 +311,23 @@ class ReadActivity : SoftKeyActivity() {
         )
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) attachmentAction.windowLost()
+    }
+
+    override fun onPause() {
+        attachmentAction.pause()
+        super.onPause()
+    }
+
+    private fun attachmentBusy() {
+        Toast.makeText(this, R.string.att_action_in_progress, Toast.LENGTH_SHORT).show()
+    }
+
     private fun attachmentDialog() {
         if (!FlavorConfig.ATTACHMENTS) return
+        if (attachmentAction.busy) { attachmentBusy(); return }
         val origin = current() ?: return
         val token = messageScope.token
         val metas = AttachmentOps.metasFromJson(origin.attachmentsJson)
@@ -344,31 +362,56 @@ class ReadActivity : SoftKeyActivity() {
                 R.string.att_download_too_big, Toast.LENGTH_SHORT).show()
             return
         }
+        val action = attachmentAction.begin() ?: run { attachmentBusy(); return }
         val dest = AttachmentOps.cacheFile(
             this, origin.accountId, origin.folder, origin.uidValidity, origin.uid, meta.index, meta.name
         )
-        if (!dest.isFile) Toast.makeText(this, R.string.att_downloading, Toast.LENGTH_SHORT).show()
+        fun resumed() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
+        fun sameMessage(): Boolean = messageScope.isCurrent(token) && current()?.let {
+            it.accountId == origin.accountId && it.folder == origin.folder &&
+                it.uid == origin.uid && it.uidValidity == origin.uidValidity
+        } == true
+        fun active() = attachmentAction.mayDeliver(action, resumed() && hasWindowFocus()) && sameMessage()
+
         lifecycleScope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    AttachmentCache.ensure(dest) { temp ->
-                        ImapService(account, origin.folder, origin.uidValidity)
-                            .fetchAttachmentTo(origin.uid, meta.index, temp)
+            try {
+                // The action dialog can still be relinquishing focus. Only start the
+                // operation once this reader actually owns its window again.
+                val focused = withTimeoutOrNull(750L) {
+                    while (resumed() && messageScope.isCurrent(token) && !attachmentAction.invalidated(action)) {
+                        if (attachmentAction.claimForeground(action, hasWindowFocus())) return@withTimeoutOrNull true
+                        delay(25L)
                     }
-                }.getOrDefault(false)
-            }
-            if (!messageScope.isCurrent(token) || current()?.uidValidity != origin.uidValidity) return@launch
-            if (!ok) {
-                Toast.makeText(this@ReadActivity, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
-            } else if (save) {
-                val where = withContext(Dispatchers.IO) {
-                    AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime)
+                    false
+                } == true
+                if (!focused || !active()) return@launch
+                if (!dest.isFile) Toast.makeText(this@ReadActivity, R.string.att_downloading, Toast.LENGTH_SHORT).show()
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        AttachmentCache.ensure(dest) { temp ->
+                            ImapService(account, origin.folder, origin.uidValidity)
+                                .fetchAttachmentTo(origin.uid, meta.index, temp)
+                        }
+                    }.getOrDefault(false)
                 }
-                Toast.makeText(this@ReadActivity,
-                    if (where != null) getString(R.string.att_saved_fmt, where) else getString(R.string.att_save_failed),
-                    Toast.LENGTH_LONG).show()
-            } else if (!AttachmentOps.open(this@ReadActivity, dest, meta.mime)) {
-                Toast.makeText(this@ReadActivity, R.string.att_no_app, Toast.LENGTH_SHORT).show()
+
+                // Completion may still populate the private cache, but cannot open or
+                // publish from a message or window the user has since left.
+                if (!active()) return@launch
+                if (!ok) {
+                    Toast.makeText(this@ReadActivity, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
+                } else if (save) {
+                    val where = withContext(Dispatchers.IO) {
+                        AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime)
+                    }
+                    if (active()) Toast.makeText(this@ReadActivity,
+                        if (where != null) getString(R.string.att_saved_fmt, where) else getString(R.string.att_save_failed),
+                        Toast.LENGTH_LONG).show()
+                } else if (!AttachmentOps.open(this@ReadActivity, dest, meta.mime)) {
+                    Toast.makeText(this@ReadActivity, R.string.att_no_app, Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                attachmentAction.finish(action)
             }
         }
     }

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.shomer.email.FlavorConfig
 import com.shomer.email.mail.BodyExtractor
@@ -97,7 +98,11 @@ object AttachmentOps {
                     val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     if (context.contentResolver.update(uri, ready, null, null) != 1) return null
                     complete = true
-                    "Downloads/$clean"
+                    val publishedName = runCatching {
+                        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                            ?.use { row -> if (row.moveToFirst()) row.getString(0)?.takeIf(String::isNotBlank) else null }
+                    }.getOrNull()
+                    publishedName?.let { "Downloads/$it" } ?: "Downloads"
                 } finally {
                     if (!complete) runCatching { context.contentResolver.delete(uri, null, null) }
                 }
@@ -107,13 +112,27 @@ object AttachmentOps {
                 val temp = File.createTempFile(".save-", ".tmp", dir)
                 try {
                     file.copyTo(temp, overwrite = true)
-                    val dest = File(dir, clean)
-                    if (!temp.renameTo(dest)) return null
+                    val dest = reserveDownloadName(dir, clean) ?: return null
+                    if (!temp.renameTo(dest)) {
+                        dest.delete()
+                        return null
+                    }
                     dest.absolutePath
                 } finally {
                     temp.delete()
                 }
             }
         }.getOrNull()
+    }
+
+    internal fun reserveDownloadName(dir: File, clean: String): File? {
+        val suffixAt = clean.lastIndexOf('.').takeIf { it > 0 } ?: clean.length
+        val base = clean.substring(0, suffixAt)
+        val extension = clean.substring(suffixAt)
+        for (i in 0..999) {
+            val candidate = File(dir, if (i == 0) clean else "$base ($i)$extension")
+            if (candidate.createNewFile()) return candidate
+        }
+        return null
     }
 }

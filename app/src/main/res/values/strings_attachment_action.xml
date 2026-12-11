@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="att_action_in_progress">An attachment action is already in progress.</string>
+</resources>
