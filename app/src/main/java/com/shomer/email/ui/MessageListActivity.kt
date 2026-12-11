@@ -67,6 +67,7 @@ class MessageListActivity : SoftKeyActivity() {
     private var renderedValidity = 0L
     private var searchRevision = 0L
     private var searchServerValidity = 0L
+    private var searchStatus: String? = null
     private var loading = false
     private var pendingLoadOlder = false
 
@@ -234,11 +235,19 @@ class MessageListActivity : SoftKeyActivity() {
         val source = folder
         val visit = folderVisit
         searchQuery = q
+        searchStatus = getString(R.string.search_server)
         searchServerUids = emptySet()
+        openThread = null
+        conversationReturn = null
+        selected = null
+        selectionTarget = null
+        normalSoftKeys()
         t9.setLength(0)
+        index = ListSnapshot(renderedValidity, emptyList(), emptyList())
         updateTitle()
+        show()
         renderCache(focusFirst = true)   // show local matches before server results
-        showStatus(getString(R.string.search_server))
+        searchStatus?.let(::showStatus)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -253,14 +262,19 @@ class MessageListActivity : SoftKeyActivity() {
                 searchServerValidity = page.uidValidity
                 searchServerUids = page.envelopes.map { it.uid }.toSet()
                 renderCache(focusFirst = false) {
-                    if (searchRevision == revision && t9.isEmpty()) showStatus(
-                        getString(if (page.searchTruncated) R.string.search_limited_fmt else R.string.search_done_fmt,
-                            adapter.itemCount))
+                    if (searchRevision == revision) {
+                        searchStatus = getString(if (page.searchTruncated) R.string.search_limited_fmt
+                            else R.string.search_done_fmt, adapter.itemCount)
+                        if (t9.isEmpty()) searchStatus?.let(::showStatus)
+                    }
                 }
             }.onFailure {
                 renderCache(focusFirst = false) {
-                    if (searchRevision == revision && t9.isEmpty())
-                        showStatus(getString(R.string.search_cached_failure_fmt, getString(syncFailure(it)), adapter.itemCount))
+                    if (searchRevision == revision) {
+                        searchStatus = getString(R.string.search_cached_failure_fmt,
+                            getString(syncFailure(it)), adapter.itemCount)
+                        if (t9.isEmpty()) searchStatus?.let(::showStatus)
+                    }
                 }
             }
         }
@@ -297,9 +311,12 @@ class MessageListActivity : SoftKeyActivity() {
     private fun exitSearch() {
         ++searchRevision
         searchQuery = null
+        searchStatus = null
         searchServerUids = emptySet()
+        index = ListSnapshot(renderedValidity, emptyList(), emptyList())
         updateTitle()
         status.visibility = View.GONE
+        show()
         renderCache(focusFirst = true)
     }
 
@@ -475,7 +492,7 @@ class MessageListActivity : SoftKeyActivity() {
     private fun eraseT9Digit() {
         t9.setLength(t9.length - 1)
         show()
-        if (t9.isEmpty()) hideStatus()
+        if (t9.isEmpty()) searchStatus?.let(::showStatus) ?: hideStatus()
         focusFirstRow()
     }
 
@@ -839,10 +856,11 @@ class MessageListActivity : SoftKeyActivity() {
                 runCatching { ImapService(account).listFolders() }.getOrNull()?.takeIf { it.isNotEmpty() }
                     ?.also { prefs.edit().putString(accountId, JSONArray(it).toString()).apply() }
             }
-            if (request != folderRequest || visit != folderVisit || isFinishing ||
-                !hasWindowFocus() || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+            if (request != folderRequest || visit != folderVisit) return@launch
             folderLoading = false
             if (status.text == getString(R.string.folders_loading)) hideStatus()
+            if (isFinishing || !hasWindowFocus() ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
             if (folders != null) showFolderChoices(folders, cachedOnly = false)
             else if (cached.isNotEmpty()) {
                 Toast.makeText(this@MessageListActivity, R.string.folders_cached_notice, Toast.LENGTH_SHORT).show()
@@ -860,6 +878,8 @@ class MessageListActivity : SoftKeyActivity() {
                 if (chosen == folder) return@setSingleChoiceItems
                 ++composeRequest
                 folder = chosen
+                pendingReaderFocus = null
+                conversationReturn = null
                 ++folderVisit
                 ++searchRevision
                 pendingLoadOlder = false
@@ -870,6 +890,7 @@ class MessageListActivity : SoftKeyActivity() {
                 normalSoftKeys()
                 openThread = null
                 searchQuery = null
+                searchStatus = null
                 searchServerUids = emptySet()
                 windowLoaded = false
                 beforeUid = null

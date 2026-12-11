@@ -27,3 +27,29 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
 - Deliver more than ten mails between checks. Test notification permission
   denial and channel blocking, then re-enable. Verify server authentication
   failure, no network, and failed read or star updates have useful feedback.
+
+## Second-pass checks
+
+- In a conversation with the newest message read and an older message unread,
+  hold OK on the group. Choose one message via the opened conversation, or
+  explicitly select all. Verify that no single-message action silently operates
+  on the representative of a group.
+- Page older while another client expunges an earlier message, and refresh after
+  another client moves a cached message away. Confirm no repeated page and no
+  ghost inside the refreshed UID range; go offline and check older cached rows
+  are still present. Search a folder with over 100 hits; the cap is disclosed
+  and the regular older-mail button is not offered in Search.
+- Hold or cancel the Send softkey, then tap it normally. Only a normal release
+  opens the review. Check sender/To/Cc, initial focus on Keep editing, Back
+  preservation, and no send on a stale review.
+- Select Next by D-pad and press OK repeatedly; ensure focus stays on Next.
+  Check Previous and Back from the second/third message. Check the correct
+  message or conversation regains focus even after unread order changes.
+- On a large cached mailbox, type T9 digits rapidly while refreshing. Try a
+  Hebrew/Yiddish sender, an email containing a literal 1, and multiword English.
+  Press Folders on slow networking, then move elsewhere; no stale picker
+  should appear. Reopen saved folders offline and refresh the list deliberately.
+- Save and edit a draft using a test server with missing APPENDUID, lost APPEND
+  acknowledgement and unavailable exact deletion. Check local text stays
+  intact and Draft sync makes the server state visible; retry must not blindly
+  duplicate an unconfirmed APPEND.
