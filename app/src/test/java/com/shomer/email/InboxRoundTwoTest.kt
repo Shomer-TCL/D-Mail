@@ -1,0 +1,91 @@
+package com.shomer.email
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.os.Looper
+import android.widget.Button
+import androidx.appcompat.app.AlertDialog
+import androidx.recyclerview.widget.RecyclerView
+import com.shomer.email.db.MailDb
+import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.MailAccount
+import com.shomer.email.security.AccountStore
+import com.shomer.email.ui.MessageListActivity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30], qualifiers = "w240dp-h320dp-mdpi", application = TestDMailApp::class)
+class InboxRoundTwoTest {
+    @Test fun holdingAConversationExposesOnlyExplicitlyScopedActions() {
+        val activity = inbox("group-inbox")
+        val list = activity.findViewById<RecyclerView>(R.id.messageList)
+        awaitRows(list)
+        // Entry point is the same adapter long-click that a D-pad hold dispatches.
+        layout(list)
+        val row = checkNotNull(list.findViewHolderForAdapterPosition(0)).itemView
+        assertTrue(row.performLongClick())
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        val items = checkNotNull(dialog.listView).adapter
+        assertEquals(2, items.count)
+        assertEquals(activity.getString(R.string.conversation_open_message_actions), items.getItem(0))
+        assertEquals(activity.getString(R.string.conversation_select_all_fmt, 2), items.getItem(1))
+        assertFalse(MailDb.get(activity).message("group-inbox", "INBOX", 1L, 55L)!!.seen)
+    }
+
+    @Test fun cachedFoldersCanBeOpenedWithoutAWorkingMailServer() {
+        val activity = inbox("folders-inbox")
+        activity.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE).edit()
+            .putString("folders-inbox", "[\"Archive\",\"INBOX\"]").commit()
+        activity.findViewById<Button>(R.id.foldersButton).performClick()
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        assertEquals("Archive", dialog.listView.adapter.getItem(0))
+        assertEquals("INBOX", dialog.listView.adapter.getItem(1))
+        assertEquals(activity.getString(R.string.folders_refresh_choices),
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).text.toString())
+    }
+
+    private fun inbox(id: String): MessageListActivity {
+        val ctx = RuntimeEnvironment.getApplication()
+        shadowOf(ctx).grantPermissions(Manifest.permission.READ_CONTACTS)
+        Settings.setAutoRefreshMinutes(ctx, -1)
+        Settings.setLastRefresh(ctx, id, "INBOX")
+        Settings.setThreaded(ctx, true)
+        AccountStore.save(ctx, MailAccount(id, "Test", "$id@example.test", "x",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true))
+        val db = MailDb.get(ctx)
+        for (uid in 1L..2L) db.upsertEnvelope(id, "INBOX", ImapService.Envelope(
+            uid, "Sender", "sender@example.test", "Report", uid, uid == 2L, false, false,
+            uidValidity = 55L, mailboxObservation = 1L
+        ))
+        return Robolectric.buildActivity(MessageListActivity::class.java,
+            Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id))
+            .setup().get()
+    }
+
+    private fun awaitRows(list: RecyclerView) {
+        repeat(200) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (list.adapter?.itemCount == 1) return
+            Thread.sleep(10)
+        }
+        assertEquals(1, list.adapter?.itemCount)
+    }
+
+    private fun layout(list: RecyclerView) {
+        val mode = android.view.View.MeasureSpec.EXACTLY
+        list.measure(android.view.View.MeasureSpec.makeMeasureSpec(240, mode),
+            android.view.View.MeasureSpec.makeMeasureSpec(210, mode))
+        list.layout(0, 0, 240, 210)
+    }
+}
