@@ -330,7 +330,7 @@ class MailDb private constructor(context: Context) :
     fun savePending(table: String, p: Pending): Long {
         val cv = pendingValues(p)
         return if (p.id == 0L) writableDatabase.insert(table, null, cv)
-        else { writableDatabase.update(table, cv, "id=?", arrayOf(p.id.toString())); p.id }
+        else if (writableDatabase.update(table, cv, "id=?", arrayOf(p.id.toString())) == 1) p.id else -1
     }
 
     fun pending(table: String, id: Long): Pending? =
@@ -355,6 +355,64 @@ class MailDb private constructor(context: Context) :
 
     fun deletePending(table: String, id: Long) {
         writableDatabase.delete(table, "id=?", arrayOf(id.toString()))
+    }
+
+    private fun ensureQueuedComposers(db: SQLiteDatabase) =
+        db.execSQL("CREATE TABLE IF NOT EXISTS queued_composers (token TEXT PRIMARY KEY)")
+
+    fun hasQueuedComposer(token: String): Boolean {
+        val db = writableDatabase
+        ensureQueuedComposers(db)
+        return db.rawQuery("SELECT 1 FROM queued_composers WHERE token=?", arrayOf(token)).use { it.moveToFirst() }
+    }
+
+    data class Enqueued(val id: Long, val replaced: Pending?)
+
+    /** Nothing is sent until this transaction commits; rollback preserves the original draft. */
+    fun enqueueOutbox(p: Pending, composerToken: String?): Enqueued {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (composerToken != null) {
+                ensureQueuedComposers(db)
+                db.insertOrThrow("queued_composers", null, ContentValues().apply { put("token", composerToken) })
+            }
+            val id = db.insertOrThrow("outbox", null,
+                pendingValues(p.copy(id = 0, attempts = 0, lastError = "", serverUid = -1, serverFolder = "")))
+            val old = if (p.id > 0) {
+                val current = checkNotNull(pending("drafts", p.id))
+                check(current.accountId == p.accountId)
+                check(db.delete("drafts", "id=? AND accountId=?", arrayOf(p.id.toString(), p.accountId)) == 1)
+                current
+            } else null
+            db.setTransactionSuccessful()
+            return Enqueued(id, old)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun compareOutbox(id: Long, expected: Int, next: Int, detail: String = ""): Boolean =
+        writableDatabase.update("outbox", ContentValues().apply {
+            put("attempts", next)
+            put("lastError", detail)
+        }, "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) == 1
+
+    fun removeOutbox(id: Long, expected: Int): Boolean =
+        writableDatabase.delete("outbox", "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) == 1
+
+    fun editOutbox(id: Long): Long? {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val p = pending("outbox", id) ?: return null
+            if (p.attempts < 0 || !removeOutbox(id, p.attempts)) return null
+            val draft = db.insertOrThrow("drafts", null, pendingValues(p.copy(id = 0, attempts = 0, lastError = "")))
+            db.setTransactionSuccessful()
+            return draft
+        } finally {
+            db.endTransaction()
+        }
     }
 
     companion object {

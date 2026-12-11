@@ -1,0 +1,47 @@
+package com.shomer.email.mail
+
+import android.app.Application
+import com.shomer.email.db.MailDb
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30], application = Application::class)
+class OutboxDatabaseTest {
+    private val db get() = MailDb.get(RuntimeEnvironment.getApplication())
+    private fun sample() = MailDb.Pending(accountId = "account", to = "person@example.invalid",
+        cc = "", subject = "fixture", body = "mail")
+
+    @Test fun atomicHandoffAndUniqueComposerToken() {
+        val original = sample()
+        val draft = db.savePending("drafts", original)
+        val result = db.enqueueOutbox(original.copy(id = draft), "composer-one")
+        assertEquals(draft, result.replaced?.id)
+        assertNull(db.pending("drafts", draft))
+        assertTrue(db.hasQueuedComposer("composer-one"))
+        assertThrows(Exception::class.java) { db.enqueueOutbox(original, "composer-one") }
+        assertEquals(1, db.pendingCount("outbox"))
+    }
+
+    @Test fun staleUiCannotModifyClaimedOrUncertainMail() {
+        val id = db.enqueueOutbox(sample(), null).id
+        assertTrue(db.compareOutbox(id, 0, OutboxState.claim(0)))
+        assertFalse(db.removeOutbox(id, 0))
+        assertNull(db.editOutbox(id))
+        assertTrue(db.compareOutbox(id, OutboxState.claim(0), OutboxState.handoff(0)))
+        assertTrue(db.compareOutbox(id, OutboxState.handoff(0), OutboxState.UNCERTAIN))
+        assertFalse(db.compareOutbox(id, 0, 0))
+        assertNull(db.editOutbox(id))
+        assertEquals("mail", db.pending("outbox", id)?.body)
+    }
+
+    @Test fun vanishedDraftRollsBackTheQueueAndComposerMarker() {
+        assertThrows(Exception::class.java) { db.enqueueOutbox(sample().copy(id = 123), "failed") }
+        assertEquals(0, db.pendingCount("outbox"))
+        assertFalse(db.hasQueuedComposer("failed"))
+    }
+}

@@ -31,6 +31,28 @@ object SentCopy {
 
     fun dir(ctx: Context): File = File(ctx.filesDir, "sentcopy").apply { mkdirs() }
 
+    /** Durable handoff of the exact, accepted MIME. This never submits to SMTP. */
+    fun stageOutbox(ctx: Context, account: MailAccount, id: Long, raw: File): Boolean = try {
+        if (isGmailHost(account.imapHost)) true
+        else {
+            val directory = dir(ctx)
+            val dest = File(directory, "${account.id}__outbox-$id.eml")
+            if (dest.isFile && dest.length() > 0L) true
+            else {
+                val tmp = File.createTempFile("sent-", ".tmp", directory)
+                try {
+                    raw.inputStream().use { input ->
+                        java.io.FileOutputStream(tmp).use { out ->
+                            input.copyTo(out)
+                            out.fd.sync()
+                        }
+                    }
+                    tmp.length() > 0L && tmp.renameTo(dest)
+                } finally { tmp.delete() }
+            }
+        }
+    } catch (_: Exception) { false }
+
     /** Call right after a successful SMTP send. Never throws. */
     fun queue(ctx: Context, account: MailAccount, msg: MimeMessage) {
         try {

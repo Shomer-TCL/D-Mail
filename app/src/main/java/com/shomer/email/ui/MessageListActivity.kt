@@ -26,6 +26,7 @@ import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
 import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.security.AccountStore
@@ -139,7 +140,7 @@ class MessageListActivity : SoftKeyActivity() {
         renderCache(focusFirst = false)
         scheduleAutoRefresh()
         // Anything left in the Outbox goes as soon as there is a network.
-        if (db.pendingCount(PendingMail.OUTBOX) > 0) PendingMail.kickOutbox(this, now = false)
+        if (db.pendingCount(PendingMail.OUTBOX) > 0) runCatching { PendingMail.kickOutbox(this) }
         if (com.shomer.email.mail.SentCopy.hasWaiting(this)) com.shomer.email.mail.SentCopy.kick(this)
     }
 
@@ -534,7 +535,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun recoverableDrafts(saved: List<MailDb.Pending>): List<ComposerJournal.Edit> {
         val ids = saved.map { it.id }.toSet()
-        return ComposerJournal(this).list(account.id).filter { it.draft.id == 0L || it.draft.id in ids }
+        return ComposerJournal(this).list(account.id).filter { (it.draft.id == 0L || it.draft.id in ids) && !db.hasQueuedComposer(it.key) }
     }
 
     private fun draftsList() {
@@ -593,68 +594,97 @@ class MessageListActivity : SoftKeyActivity() {
         )
     }
 
+    private fun outboxState(p: MailDb.Pending): String = when {
+        p.attempts == OutboxState.UNCERTAIN -> getString(R.string.outbox_uncertain)
+        p.attempts == OutboxState.ACCEPTED -> getString(R.string.outbox_accepted)
+        p.attempts < 0 -> getString(R.string.outbox_sending)
+        p.attempts >= OutboxState.LIMIT -> getString(R.string.outbox_stuck_fmt, p.lastError)
+        p.attempts > 0 -> getString(R.string.outbox_retry_status_fmt, p.lastError)
+        else -> getString(R.string.outbox_waiting)
+    }
+
     private fun outboxList() {
         val out = db.pendingList(PendingMail.OUTBOX, null)
         if (out.isEmpty()) {
             Toast.makeText(this, R.string.outbox_none, Toast.LENGTH_LONG).show()
             return
         }
-        val labels = out.map { p ->
-            val state = when {
-                p.attempts >= PendingMail.MAX_ATTEMPTS -> getString(R.string.outbox_stuck_fmt, p.lastError)
-                p.attempts > 0 -> getString(R.string.outbox_retrying_fmt, p.attempts, p.lastError)
-                else -> getString(R.string.outbox_waiting)
-            }
-            pendingLabel(p) + "\n" + state
+        val sendable = out.filter { OutboxState.unsent(it.attempts) }
+        val labels = out.map {
+            val sender = AccountStore.get(this, it.accountId)?.email ?: getString(R.string.outbox_error_account)
+            pendingLabel(it) + "\n" + getString(R.string.outbox_from_fmt, sender) + "\n" + outboxState(it)
         }.toMutableList()
-        labels.add(getString(R.string.outbox_send_all))
+        if (sendable.isNotEmpty()) labels.add(getString(R.string.outbox_send_all))
         AlertDialog.Builder(this)
             .setTitle(R.string.outbox_title)
             .setItems(labels.toTypedArray()) { _, which ->
-                if (which == out.size) { sendOutboxNow(out); return@setItems }
-                val p = out[which]
-                AlertDialog.Builder(this)
-                    .setTitle(pendingLabel(p))
-                    .setItems(
-                        arrayOf(
-                            getString(R.string.outbox_send_now),
-                            getString(R.string.outbox_edit),
-                            getString(R.string.outbox_delete)
-                        )
-                    ) { _, w ->
-                        when (w) {
-                            0 -> sendOutboxNow(listOf(p))
-                            1 -> {
-                                // Editing takes it out of the Outbox and back into Drafts.
-                                db.deletePending(PendingMail.OUTBOX, p.id)
-                                val id = db.savePending(PendingMail.DRAFTS, p.copy(id = 0, attempts = 0, lastError = ""))
-                                openDraft(id)
-                            }
-                            2 -> AlertDialog.Builder(this)
-                                .setMessage(R.string.outbox_delete_confirm)
-                                .setPositiveButton(android.R.string.ok) { _, _ ->
-                                    db.deletePending(PendingMail.OUTBOX, p.id)
-                                    PendingMail.deleteFiles(this, p)
-                                }
-                                .setNegativeButton(android.R.string.cancel, null)
-                                .show()
-                        }
-                    }
-                    .show()
+                if (which == out.size) sendOutboxNow(sendable)
+                else openOutboxItem(out[which].id)
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    /** Reset the try count (so stuck mail goes again) and send as soon as there is a network. */
+    private fun openOutboxItem(id: Long) {
+        val p = db.pending(PendingMail.OUTBOX, id)
+        if (p == null) { outboxChanged(); return }
+        val dialog = AlertDialog.Builder(this).setTitle(pendingLabel(p))
+        when {
+            p.attempts == OutboxState.UNCERTAIN -> dialog
+                .setMessage(R.string.outbox_uncertain_explanation)
+                .setPositiveButton(R.string.outbox_remove_record) { _, _ -> confirmOutboxRemove(id, true) }
+            !OutboxState.unsent(p.attempts) -> dialog.setMessage(outboxState(p))
+            else -> dialog.setItems(
+                arrayOf(getString(R.string.outbox_send_now), getString(R.string.outbox_edit), getString(R.string.outbox_delete))
+            ) { _, w ->
+                when (w) {
+                    0 -> sendOutboxNow(listOf(p))
+                    1 -> {
+                        val draftId = runCatching { db.editOutbox(id) }.getOrNull()
+                        if (draftId == null) outboxChanged()
+                        else {
+                            PendingMail.mimeFile(this, id).delete()
+                            openDraft(draftId)
+                        }
+                    }
+                    2 -> confirmOutboxRemove(id, false)
+                }
+            }
+        }
+        dialog.setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    private fun confirmOutboxRemove(id: Long, uncertain: Boolean) {
+        AlertDialog.Builder(this)
+            .setMessage(if (uncertain) R.string.outbox_remove_uncertain_confirm else R.string.outbox_delete_confirm)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val p = db.pending(PendingMail.OUTBOX, id)
+                val allowed = if (uncertain) p?.attempts == OutboxState.UNCERTAIN
+                    else p != null && OutboxState.unsent(p.attempts)
+                if (p == null || !allowed || !db.removeOutbox(id, p.attempts)) outboxChanged()
+                else {
+                    PendingMail.mimeFile(this, id).delete()
+                    runCatching { PendingMail.deleteFiles(this, p) }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun outboxChanged() =
+        Toast.makeText(this, R.string.outbox_changed, Toast.LENGTH_SHORT).show()
+
     private fun sendOutboxNow(items: List<MailDb.Pending>) {
-        items.forEach { db.savePending(PendingMail.OUTBOX, it.copy(attempts = 0)) }
-        PendingMail.kickOutbox(this)
-        Toast.makeText(
-            this,
-            if (PendingMail.isOnline(this)) R.string.outbox_sending else R.string.outbox_queued_offline,
-            Toast.LENGTH_LONG
-        ).show()
+        var scheduled = false
+        items.forEach { p ->
+            if (OutboxState.unsent(p.attempts) && db.compareOutbox(p.id, p.attempts, 0)) {
+                if (runCatching { PendingMail.scheduleOutboxItem(this, p.id, now = true) }.isSuccess) scheduled = true
+            }
+        }
+        if (!scheduled) { outboxChanged(); return }
+        Toast.makeText(this,
+            if (PendingMail.isOnline(this)) R.string.outbox_queued else R.string.outbox_queued_offline,
+            Toast.LENGTH_LONG).show()
     }
 
     // ---- Folder picker ----

@@ -26,7 +26,6 @@ import com.shomer.email.db.MailDb
 import com.shomer.email.mail.PendingMail
 import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.MailAccount
-import com.shomer.email.mail.SentCopy
 import com.shomer.email.mail.SmtpService
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +33,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -106,6 +106,11 @@ class ComposeActivity : SoftKeyActivity() {
         super.onCreate(savedInstanceState)
         journal = ComposerJournal(this)
         val requested = savedInstanceState?.getString(EXTRA_RECOVERY_ID) ?: intent.getStringExtra(EXTRA_RECOVERY_ID)
+        if (requested != null && MailDb.get(this).hasQueuedComposer(requested)) {
+            journal.remove(requested)
+            finish()
+            return
+        }
         val recovered = requested?.let(journal::get)
         if (intent.hasExtra(EXTRA_RECOVERY_ID) && recovered == null) {
             Toast.makeText(this, R.string.draft_unavailable, Toast.LENGTH_SHORT).show()
@@ -208,56 +213,22 @@ class ComposeActivity : SoftKeyActivity() {
         }
 
         send.setOnClickListener {
-            if (!canSendCurrentDraft()) return@setOnClickListener
+            if (queueing || !canSendCurrentDraft()) return@setOnClickListener
             val toValue = to.text.toString().trim()
             if (toValue.isBlank()) {
                 Toast.makeText(this, R.string.compose_missing_to, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            if (!PendingMail.isOnline(this)) {
-                queueInOutbox(getString(R.string.outbox_queued_offline))
+            if (runCatching { SmtpService.validateRecipients(toValue, cc.text.toString()) }.isFailure) {
+                Toast.makeText(this, R.string.outbox_invalid_recipient, Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
-            send.isEnabled = false
-            lifecycleScope.launch {
-                val error: String? = withContext(Dispatchers.IO) {
-                    try {
-                        val sent = SmtpService(account).send(
-                            to = toValue,
-                            cc = cc.text.toString(),
-                            subject = subject.text.toString(),
-                            body = body.text.toString(),
-                            attachments = attached.map {
-                                SmtpService.Attachment(it.file, it.name, it.mime)
-                            },
-                            inReplyTo = inReplyTo,
-                            references = references
-                        )
-                        SentCopy.queue(this@ComposeActivity, account, sent)
-                        null
-                    } catch (e: Exception) {
-                        (e.message ?: e.javaClass.simpleName).take(200)
-                    }
-                }
-                if (error == null) {
-                    draft?.let { PendingMail.discardDraft(this@ComposeActivity, it) }
-                    Toast.makeText(this@ComposeActivity, R.string.compose_sent, Toast.LENGTH_SHORT).show()
-                    closeComposer()
-                } else {
-                    send.isEnabled = true
-                    AlertDialog.Builder(this@ComposeActivity)
-                        .setMessage(getString(R.string.outbox_send_failed_fmt, error))
-                        .setPositiveButton(R.string.outbox_put) { _, _ ->
-                            queueInOutbox(getString(R.string.outbox_queued))
-                        }
-                        .setNegativeButton(R.string.compose_keep_editing, null)
-                        .show()
-                }
-            }
+            queueInOutbox()
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (queueing) return true
         if (FlavorConfig.ATTACHMENTS && holdToRecord.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
     }
@@ -438,25 +409,55 @@ class ComposeActivity : SoftKeyActivity() {
         closeComposer()
     }
 
-    private fun queueInOutbox(message: String) {
-        val p = runCatching { currentPending() }.getOrElse {
-            Toast.makeText(this, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show(); return
+    private var queueing = false
+
+    private fun queueInOutbox() {
+        val message = snapshot()
+        val token = recoveryId
+        val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
+            findViewById(R.id.sendButton), findViewById(R.id.attachButton),
+            findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
+        holdToRecord.cancel()
+        queueing = true
+        controls.forEach { it.isEnabled = false }
+        val ctx = applicationContext
+        lifecycleScope.launch {
+            val queued = withContext(Dispatchers.IO + NonCancellable) {
+                val copied = mutableListOf<MailDb.PendingFile>()
+                try {
+                    var bytes = 0L
+                    for (entry in message.files) {
+                        val file = PendingMail.freezeAttachment(ctx, File(entry.path))
+                        copied.add(entry.copy(path = file.path))
+                        bytes += file.length()
+                        check(bytes <= MAX_TOTAL_BYTES)
+                    }
+                    val record = PendingMail.queue(ctx, message.copy(files = copied), token)
+                    record.replaced?.let { old -> runCatching {
+                        PendingMail.deleteFiles(ctx, old)
+                        PendingMail.deleteServerDraft(ctx, old.accountId, old.serverFolder, old.serverUid)
+                    } }
+                    true
+                } catch (_: Exception) {
+                    runCatching { PendingMail.deleteFiles(ctx, message.copy(files = copied)) }
+                    false
+                }
+            }
+            queueing = false
+            if (queued) {
+                val status = if (PendingMail.isOnline(ctx)) R.string.outbox_queued else R.string.outbox_queued_offline
+                Toast.makeText(this@ComposeActivity, status, Toast.LENGTH_LONG).show()
+                closeComposer()
+            } else {
+                controls.forEach { it.isEnabled = true }
+                Toast.makeText(this@ComposeActivity, R.string.outbox_queue_failed, Toast.LENGTH_LONG).show()
+            }
         }
-        val db = MailDb.get(this)
-        db.savePending(PendingMail.OUTBOX, p.copy(id = 0, serverUid = -1, serverFolder = "", attempts = 0, lastError = ""))
-        draft?.let { d ->
-            // The outbox row now owns the files; drop only the draft row and its server copy.
-            draft?.files?.filter { old -> p.files.none { it.path == old.path } }?.forEach { File(it.path).delete() }
-            db.deletePending(PendingMail.DRAFTS, d.id)
-            PendingMail.deleteServerDraft(this, d.accountId, d.serverFolder, d.serverUid)
-        }
-        PendingMail.kickOutbox(this)
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-        closeComposer()
     }
 
     @Deprecated("Back on the keypad")
     override fun onBackPressed() {
+        if (queueing) return
         if (!::bodyField.isInitialized) { finish(); return }
         if (importJob?.isActive == true) {
             importJob?.cancel()
