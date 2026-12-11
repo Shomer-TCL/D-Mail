@@ -25,14 +25,9 @@ import java.io.ByteArrayInputStream
  * empty response, navigation swallowed, file/content access off. Bodies are
  * converted to plain text in the app's own theme — no colors, no buttons.
  *
- * Pro and Max offer separate render modes; remote content still requires a
- * per-message action or a previously enabled image auto-load preference:
- *  - TEXT_IMG: pure text + [image] placeholders; a tapped image is fetched
- *    by the app and re-rendered inline as a data: URI (no WebView network).
- *  - HTML: sanitized original HTML; network image loading is enabled ONLY
- *    when the user presses "Load images" (networkImages = true).
- * In kosher/plus builds FlavorConfig.IMAGES is false and every request is
- * forced back to TEXT with the network fully blocked. Do not weaken this.
+ * Pro and Max may display approved images. The app fetches and bounds raster
+ * bytes; the WebView is handed only those bytes from an in-memory local origin.
+ * Original image URLs and sender-supplied data URLs never load in the viewer.
  */
 class SafeWebView @JvmOverloads constructor(
     context: Context,
@@ -41,20 +36,13 @@ class SafeWebView @JvmOverloads constructor(
 
     enum class RenderMode { TEXT, TEXT_IMG, HTML }
 
-    companion object {
-        /** Sentinel "loaded image" value meaning: render the ORIGINAL remote
-         *  URL and let the WebView fetch it natively (D-Mail Max only). */
-        const val NET_MARK = "@net"
-    }
-
     /** Tapped element href: "http…", "mailto:…", "tel:…", or "dimg:<n>". */
     var onLinkClicked: ((String) -> Unit)? = null
 
     /** Reading position 0–100 while the body scrolls. */
     var onScrollPercent: ((Int) -> Unit)? = null
 
-    @Volatile private var allowNetwork = false
-    @Volatile private var allowLocalImages = false
+    @Volatile private var approvedResources: Map<String, ReaderImages.Raster> = emptyMap()
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
@@ -95,10 +83,12 @@ class SafeWebView @JvmOverloads constructor(
                 view: WebView,
                 request: WebResourceRequest
             ): WebResourceResponse? {
-                if (ReadPrivacyPolicy.mayAllowResource(
-                        request.url.scheme, request.isForMainFrame, allowLocalImages, allowNetwork
-                    )) return null
-                // The document CSP further restricts allowed HTTP(S) requests to images.
+                if (FlavorConfig.IMAGES && !request.isForMainFrame && request.method == "GET") {
+                    approvedResources[request.url.toString()]?.let { image ->
+                        return WebResourceResponse(image.mime, null, ByteArrayInputStream(image.bytes))
+                    }
+                }
+                // Never fall through to a real HTTP request, even for the synthetic host.
                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
             }
 
@@ -111,8 +101,7 @@ class SafeWebView @JvmOverloads constructor(
     }
 
     private fun lockNetwork() {
-        allowNetwork = false
-        allowLocalImages = false
+        approvedResources = emptyMap()
         settings.blockNetworkLoads = true
         settings.blockNetworkImage = true
         settings.loadsImagesAutomatically = false
@@ -155,75 +144,76 @@ class SafeWebView @JvmOverloads constructor(
         loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
     }
 
-    /**
-     * Render a message. Returns the image sources found (TEXT_IMG mode only;
-     * empty otherwise) so the Activity can fetch them on demand.
-     *
-     * @param loadedImages TEXT_IMG: image index -> data: URI, rendered inline.
-     * @param cidImages    HTML: Content-ID -> data: URI substitution.
-     * @param networkImages HTML only: user pressed "Load images".
-     */
-    fun showEmail(
+    /** Render text or original HTML, substituting approved local images only. */
+    internal fun showEmail(
         plain: String?,
         html: String?,
         showLinks: Boolean,
         mode: RenderMode = RenderMode.TEXT,
-        loadedImages: Map<Int, String> = emptyMap(),
-        cidImages: Map<String, String> = emptyMap(),
-        networkImages: Boolean = false
-    ): List<String> {
+        loadedImages: Map<String, ReaderImages.Raster> = emptyMap()
+    ): ReaderImages.Sources {
         val effMode = if (ReadPrivacyPolicy.mayRenderImages(mode != RenderMode.TEXT)) mode else RenderMode.TEXT
         settings.textZoom = (Settings.textScale(context) * 100).toInt()
-
-        // Data URIs need image rendering on; network stays locked unless the
-        // Pro user explicitly loaded images in HTML mode.
         lockNetwork()
-        if (effMode != RenderMode.TEXT) {
-            allowLocalImages = true
-            // data: URIs are not "network images", but some OEM WebViews get
-            // this wrong — blockNetworkImage stays off whenever images are
-            // expected. The network itself remains dead via blockNetworkLoads
-            // + the interceptor unless explicitly opened below.
-            settings.loadsImagesAutomatically = true
-            settings.blockNetworkImage = false
-        }
 
-        // Native WebView image loading: HTML mode after "Load images", or
-        // D-Mail Max TEXT_IMG once the user loaded a remote image.
-        val netHtml = effMode == RenderMode.HTML && ReadPrivacyPolicy.mayLoadRemoteImagesInHtml(networkImages)
-        val netTextImg = effMode == RenderMode.TEXT_IMG &&
-                ReadPrivacyPolicy.mayLoadNativeImagesInText(loadedImages.containsValue(NET_MARK))
-        if (netHtml || netTextImg) {
-            allowNetwork = true
-            settings.blockNetworkLoads = false
-            settings.blockNetworkImage = false
+        val sources = ImageReferences()
+        val resources = linkedMapOf<String, ReaderImages.Raster>()
+        val local = mutableMapOf<String, String>()
+        // Different render URLs also prevent a prior WebView resource cache
+        // from reusing a preceding message's image after a fast keypad move.
+        val nonce = java.util.UUID.randomUUID().toString()
+        fun approved(src: String): String? {
+            val raster = loadedImages[src] ?: return null
+            return local.getOrPut(src) {
+                "${ReaderImages.ORIGIN}/$nonce/${local.size}".also { resources[it] = raster }
+            }
         }
-
-        val imageSrcs = ArrayList<String>()
-        val doc: String = when {
+        val doc = when {
             effMode == RenderMode.HTML && !html.isNullOrBlank() -> {
-                setBackgroundColor(Color.WHITE) // HTML emails assume a light canvas
-                buildHtmlDoc(html, cidImages, netHtml)
+                setBackgroundColor(Color.WHITE)
+                buildHtmlDoc(html, sources, ::approved)
             }
             else -> {
                 setBackgroundColor(textBgColor())
-                buildTextDoc(
-                    plain, html, showLinks, effMode == RenderMode.TEXT_IMG,
-                    imageSrcs, loadedImages, allowNetImg = netTextImg
-                )
+                buildTextDoc(plain, html, showLinks, if (effMode == RenderMode.TEXT_IMG) sources else null, ::approved)
             }
         }
+        if (resources.isNotEmpty()) {
+            approvedResources = resources.toMap()
+            // This only enables delivery of intercepted, synthetic HTTPS images.
+            // CSP and the unconditional interceptor deny all other resources.
+            settings.blockNetworkLoads = false
+            settings.blockNetworkImage = false
+            settings.loadsImagesAutomatically = true
+        }
         loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
-        return imageSrcs
+        return ReaderImages.Sources(sources.urls.toList(), sources.limited)
     }
 
-    // ---- Documents ----
-
-    private fun headMeta(allowNetImg: Boolean, colorScheme: String = "light dark"): String {
-        val csp = ReadPrivacyPolicy.contentSecurityPolicy(allowNetImg)
+    private fun headMeta(allowLocal: Boolean, colorScheme: String = "light dark"): String {
+        val images = if (allowLocal && FlavorConfig.IMAGES) ReaderImages.ORIGIN else "'none'"
+        val csp = "default-src 'none'; img-src $images; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"
         return "<meta http-equiv=\"Content-Security-Policy\" content=\"$csp\">" +
                 "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
                 "<meta name=\"color-scheme\" content=\"$colorScheme\">"
+    }
+
+    private class ImageReferences {
+        val urls = linkedSetOf<String>()
+        var limited = false
+            private set
+        private var count = 0
+
+        fun add(src: String): Boolean {
+            // Count occurrences as well as unique sources: repeated use of the
+            // same raster must not produce hundreds of rendered elements.
+            if (++count > ReaderImages.MAX_IMAGES || !ReaderImages.allowedReference(src)) {
+                limited = true
+                return false
+            }
+            urls.add(src)
+            return true
+        }
     }
 
     private fun baseCss(): String {
@@ -239,36 +229,31 @@ class SafeWebView @JvmOverloads constructor(
         plain: String?,
         html: String?,
         showLinks: Boolean,
-        withImages: Boolean,
-        imageSrcs: MutableList<String>,
-        loadedImages: Map<Int, String>,
-        allowNetImg: Boolean = false
+        sources: ImageReferences?,
+        approved: (String) -> String?
     ): String {
         val targets = ArrayList<Target>()
         val text = when {
             !plain.isNullOrBlank() -> plain
             !html.isNullOrBlank() ->
-                htmlToText(stripActiveContent(html), showLinks, targets, if (withImages) imageSrcs else null)
+                htmlToText(stripActiveContent(html), showLinks, targets, sources)
             else -> null
         }
         val body =
             if (text.isNullOrBlank() && targets.isEmpty()) "<i>(empty message)</i>"
-            else "<pre>${renderText(text ?: "", showLinks, Settings.tapContacts(context), targets, loadedImages)}</pre>"
-        return "<html><head>${headMeta(allowNetImg)}<style>${baseCss()}</style></head><body>$body</body></html>"
+            else "<pre>${renderText(text ?: "", showLinks, Settings.tapContacts(context), targets, approved)}</pre>"
+        return "<html><head>${headMeta(sources != null)}<style>${baseCss()}</style></head><body>$body</body></html>"
     }
 
-    /** Pro HTML mode: sanitized original markup; cid: images substituted with data URIs. */
-    private fun buildHtmlDoc(html: String, cidImages: Map<String, String>, networkImages: Boolean): String {
-        var out = stripActiveContent(html)
-        if (cidImages.isNotEmpty()) {
-            out = Regex("(?i)(src\\s*=\\s*([\"']))cid:([^\"']+)\\2").replace(out) { m ->
-                val cid = m.groupValues[3].trim()
-                val data = cidImages[cid] ?: cidImages[cid.lowercase()]
-                if (data != null) "src=\"${attr(data)}\"" else m.value
-            }
+    /** Remote and sender-supplied data URLs stay blocked by CSP. */
+    private fun buildHtmlDoc(html: String, sources: ImageReferences, approved: (String) -> String?): String {
+        val out = imgRegex.replace(stripActiveContent(html)) { m ->
+            val src = imageSource(m)
+            val url = if (sources.add(src)) approved(src) else null
+            if (url == null) "[image]" else "<img src=\"${attr(url)}\"/>"
         }
         val style = "<style>img{max-width:100%;height:auto;}body{margin:8px;}</style>"
-        return "<html><head>${headMeta(networkImages, "light")}$style</head><body>$out</body></html>"
+        return "<html><head>${headMeta(true, "light")}$style</head><body>$out</body></html>"
     }
 
     // ---- Text pipeline ----
@@ -283,7 +268,10 @@ class SafeWebView @JvmOverloads constructor(
     private val urlRegex = Regex("""(?i)\b((?:https?://|www\.)[^\s<>"']+)""")
     private val emailRegex = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
     private val phoneRegex = Regex("""(?<!\d)\+?\d[\d\s().\-]{7,}\d(?!\d)""")
-    private val imgRegex = Regex("(?is)<img\\b[^>]*?src\\s*=\\s*([\"'])(.*?)\\1[^>]*>")
+    private val imgRegex = Regex("""(?is)<img\b[^>]*>""")
+    private val imgSrc = Regex("""(?is)\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+    private fun imageSource(tag: MatchResult): String =
+        imgSrc.find(tag.value)?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }?.trim().orEmpty()
 
     private fun token(i: Int) = "\u0002$i\u0003"
 
@@ -291,15 +279,14 @@ class SafeWebView @JvmOverloads constructor(
         html: String,
         showLinks: Boolean,
         targets: MutableList<Target>,
-        imageSrcs: MutableList<String>?
+        sources: ImageReferences?
     ): String {
         var work = html
-        if (imageSrcs != null && FlavorConfig.IMAGES) {
+        if (sources != null && FlavorConfig.IMAGES) {
             work = imgRegex.replace(work) { m ->
-                val src = m.groupValues[2].trim()
-                if (src.isBlank() || src.startsWith("data:", true)) "" else {
-                    val idx = imageSrcs.size
-                    imageSrcs.add(src)
+                val src = imageSource(m)
+                if (!sources.add(src)) "" else {
+                    val idx = sources.urls.indexOf(src)
                     targets.add(Target("dimg:$idx", "[image]", imageIndex = idx, srcUrl = src))
                     " ${token(targets.size - 1)} "
                 }
@@ -332,7 +319,7 @@ class SafeWebView @JvmOverloads constructor(
         showLinks: Boolean,
         tappable: Boolean,
         targets: MutableList<Target>,
-        loadedImages: Map<Int, String>
+        approved: (String) -> String?
     ): String {
         var out = escape(text)
 
@@ -361,10 +348,9 @@ class SafeWebView @JvmOverloads constructor(
         }
 
         return Regex("\u0002(\\d+)\u0003").replace(out) { m ->
-            val t = targets[m.groupValues[1].toInt()]
-            val data = if (t.imageIndex >= 0) loadedImages[t.imageIndex] else null
+            val t = m.groupValues[1].toIntOrNull()?.let(targets::getOrNull) ?: return@replace ""
+            val data = if (t.imageIndex >= 0) approved(t.srcUrl) else null
             when {
-                data == NET_MARK -> "<img src=\"${attr(t.srcUrl)}\"/>"
                 data != null -> "<img src=\"${attr(data)}\"/>"
                 else -> "<a href=\"${attr(t.href)}\">${escape(t.label)}</a>"
             }

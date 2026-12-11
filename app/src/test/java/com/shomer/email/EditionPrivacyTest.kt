@@ -117,7 +117,7 @@ class EditionPrivacyTest {
 
         override fun getInputStream(): InputStream {
             reads++
-            return ByteArrayInputStream(ByteArray(0))
+            return ByteArrayInputStream((body as? String)?.toByteArray(Charsets.UTF_8) ?: ByteArray(0))
         }
     }
 

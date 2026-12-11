@@ -19,6 +19,7 @@ internal object MessageComposeActions {
     fun loadSource(db: MailDb, account: MailAccount, source: MailDb.CachedMessage, replying: Boolean): MailDb.CachedMessage? {
         if (source.accountId != account.id || source.uidValidity <= 0) return null
         val cached = db.message(account.id, source.folder, source.uid, source.uidValidity) ?: return null
+        if (cached.bodyTooLarge) return null
         if (!needsFetch(cached, replying)) return cached
         val full = ImapService(account, source.folder, source.uidValidity)
             .fetchMessage(source.uid, markSeen = false) ?: return null

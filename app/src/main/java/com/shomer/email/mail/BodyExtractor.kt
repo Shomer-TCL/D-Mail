@@ -4,14 +4,17 @@ import com.shomer.email.FlavorConfig
 import javax.mail.Multipart
 import javax.mail.Part
 import javax.mail.internet.MimeUtility
+import javax.mail.internet.ContentType
+import java.io.IOException
+import java.nio.charset.Charset
 
 /**
  * KOSHER ENFORCEMENT — NETWORK LAYER (kosher flavor). Compiled in per flavor.
  *
  * Walks a message's MIME tree and reads ONLY text/plain and text/html parts.
  * With Jakarta Mail over IMAP, calling getContent() on a Multipart fetches the
- * BODYSTRUCTURE (metadata only), and calling getContent() on a specific text
- * part issues a FETCH for that section only. Non-text parts are counted and
+ * BODYSTRUCTURE (metadata only), and opening a specific text
+ * stream issues a FETCH for that section only. Non-text parts are counted and
  * their names/sizes recorded from BODYSTRUCTURE — metadata only; their BYTES
  * are never requested unless a fetch function below is called, and those
  * functions hard-require the flavor capability:
@@ -21,6 +24,50 @@ import javax.mail.internet.MimeUtility
  * non-text part's content. Do not weaken this class.
  */
 object BodyExtractor {
+    // Keep both alternatives together well below SQLite's CursorWindow and avoid
+    // reading an entire decoded part into JavaMail's text content handler.
+    const val MAX_BODY_BYTES = 256 * 1024
+    private const val MAX_PARTS = 128
+    private const val MAX_DEPTH = 12
+    class LimitExceeded : IOException("Message exceeds the reader limit")
+
+    private class Walk {
+        var visited = 0
+        var blocked = 0
+        var remaining = MAX_BODY_BYTES
+        var utf8Remaining = MAX_BODY_BYTES
+
+        fun readText(part: Part): String {
+            val charset = ContentType(part.contentType).getParameter("charset")
+            val encoding = if (charset.isNullOrBlank()) Charsets.US_ASCII
+                else Charset.forName(MimeUtility.javaCharset(charset))
+            val bytes = part.inputStream.use { input ->
+                val result = java.io.ByteArrayOutputStream(minOf(remaining, 8192))
+                val chunk = ByteArray(8192)
+                while (true) {
+                    // Read at most one sentinel byte past the decoded limit.
+                    val read = input.read(chunk, 0, minOf(chunk.size, remaining + 1))
+                    if (read < 0) break
+                    if (read == 0) {
+                        val b = input.read()
+                        if (b < 0) break
+                        if (remaining == 0) throw LimitExceeded()
+                        result.write(b)
+                        remaining--
+                    } else {
+                        if (read > remaining) throw LimitExceeded()
+                        result.write(chunk, 0, read)
+                        remaining -= read
+                    }
+                }
+                result.toByteArray()
+            }
+            return bytes.toString(encoding).also { decoded ->
+                utf8Remaining -= decoded.toByteArray(Charsets.UTF_8).size
+                if (utf8Remaining < 0) throw LimitExceeded()
+            }
+        }
+    }
 
     data class AttachmentMeta(
         val index: Int,        // stable position in traversal order
@@ -40,7 +87,7 @@ object BodyExtractor {
 
     fun extract(part: Part): Extracted {
         val out = Extracted()
-        traverse(part, out, seekIndex = -1, seekCid = null, counter = intArrayOf(0))
+        traverse(part, out, seekIndex = -1, seekCid = null, walk = Walk(), depth = 0)
         return out
     }
 
@@ -48,7 +95,7 @@ object BodyExtractor {
     fun findBlockedPart(root: Part, index: Int): Part? {
         require(FlavorConfig.ATTACHMENTS) { "attachments are not available in this flavor" }
         return runCatching {
-            traverse(root, out = null, seekIndex = index, seekCid = null, counter = intArrayOf(0))
+            traverse(root, out = null, seekIndex = index, seekCid = null, walk = Walk(), depth = 0)
         }.getOrNull()
     }
 
@@ -57,7 +104,7 @@ object BodyExtractor {
         require(FlavorConfig.IMAGES) { "images are not available in this flavor" }
         val want = cid.trim().removePrefix("<").removeSuffix(">")
         return runCatching {
-            traverse(root, out = null, seekIndex = -1, seekCid = want, counter = intArrayOf(0))
+            traverse(root, out = null, seekIndex = -1, seekCid = want, walk = Walk(), depth = 0)
         }.getOrNull()
     }
 
@@ -66,7 +113,8 @@ object BodyExtractor {
      * and/or return the blocked part matching [seekIndex] or [seekCid].
      * Blocked-part numbering is identical in every mode by construction.
      */
-    private fun traverse(part: Part, out: Extracted?, seekIndex: Int, seekCid: String?, counter: IntArray): Part? {
+    private fun traverse(part: Part, out: Extracted?, seekIndex: Int, seekCid: String?, walk: Walk, depth: Int): Part? {
+        if (depth > MAX_DEPTH || ++walk.visited > MAX_PARTS) throw LimitExceeded()
         val disposition = part.disposition
         val filename = part.fileName
         // Some senders omit Content-Disposition and set only a filename.
@@ -79,26 +127,26 @@ object BodyExtractor {
                 // Structure only — this does not pull part bodies over IMAP.
                 val mp = part.content as? Multipart ?: error("Message structure unavailable")
                 for (i in 0 until mp.count) {
-                    val hit = traverse(mp.getBodyPart(i), out, seekIndex, seekCid, counter)
+                    val hit = traverse(mp.getBodyPart(i), out, seekIndex, seekCid, walk, depth + 1)
                     if (hit != null) return hit
                 }
             }
             part.isMimeType("text/plain") && !isAttachment -> {
-                if (out != null && out.plain == null) out.plain = part.content as? String ?: error("Text body unavailable")
+                if (out != null && out.plain == null) out.plain = walk.readText(part)
             }
             part.isMimeType("text/html") && !isAttachment -> {
-                if (out != null && out.html == null) out.html = part.content as? String ?: error("HTML body unavailable")
+                if (out != null && out.html == null) out.html = walk.readText(part)
             }
             else -> {
-                val idx = counter[0]++
+                val idx = walk.blocked++
                 if (out != null) {
                     out.blockedParts++
                     out.attachments.add(
                         AttachmentMeta(
                             index = idx,
-                            name = runCatching { filename?.let { MimeUtility.decodeText(it) } }
+                            name = runCatching { filename?.take(1024)?.let { MimeUtility.decodeText(it).take(256) } }
                                 .getOrNull() ?: "part-$idx",
-                            mime = runCatching { part.contentType.substringBefore(';').trim().lowercase() }
+                            mime = runCatching { part.contentType.substringBefore(';').trim().lowercase().take(96) }
                                 .getOrDefault("application/octet-stream"),
                             sizeBytes = runCatching { part.size }.getOrDefault(-1)
                         )

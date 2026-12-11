@@ -45,7 +45,8 @@ class MailDb internal constructor(context: Context) :
         val uidValidity: Long = 0,
         val replyToAddresses: String? = null,
         val originalToAddresses: String? = null,
-        val originalCcAddresses: String? = null
+        val originalCcAddresses: String? = null,
+        val bodyTooLarge: Boolean = false
     ) {
         val hasReplyHeaders: Boolean get() =
             replyToAddresses != null && originalToAddresses != null && originalCcAddresses != null
@@ -355,12 +356,28 @@ class MailDb internal constructor(context: Context) :
         uids.mapNotNull { message(accountId, folder, it) }
 
     fun message(accountId: String, folder: String, uid: Long, uidValidity: Long? = null): CachedMessage? {
+        // Older installations may already have written multi-megabyte values.
+        // Check them in SQLite before copying into Android's CursorWindow.
+        val max = com.shomer.email.mail.BodyExtractor.MAX_BODY_BYTES
+        val tooLarge = "(length(CAST(COALESCE(bodyPlain,'') AS BLOB)) + " +
+            "length(CAST(COALESCE(bodyHtml,'') AS BLOB)) > $max OR " +
+            "length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $max)"
+        val cols = listColumns + arrayOf("replyToAddresses", "originalToAddresses",
+            "originalCcAddresses", "bodyFetched", "blockedParts",
+            "CASE WHEN $tooLarge THEN NULL ELSE bodyPlain END AS bodyPlain",
+            "CASE WHEN $tooLarge THEN NULL ELSE bodyHtml END AS bodyHtml",
+            "CASE WHEN $tooLarge THEN NULL ELSE attachmentsJson END AS attachmentsJson",
+            "$tooLarge AS bodyTooLarge")
         readableDatabase.query(
-            "messages", null,
+            "messages", cols,
             "accountId=? AND folder=? AND uid=?",
             arrayOf(accountId, folder, uid.toString()),
             null, null, null
-        ).use { c -> return if (c.moveToFirst()) read(c).takeIf { uidValidity == null || it.uidValidity == uidValidity } else null }
+        ).use { c ->
+            return if (c.moveToFirst()) read(c).copy(bodyTooLarge =
+                c.getInt(c.getColumnIndexOrThrow("bodyTooLarge")) != 0)
+                    .takeIf { uidValidity == null || it.uidValidity == uidValidity } else null
+        }
     }
 
     fun setSeen(accountId: String, folder: String, uid: Long, seen: Boolean, uidValidity: Long) {

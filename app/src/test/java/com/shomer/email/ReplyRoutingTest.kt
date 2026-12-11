@@ -56,7 +56,7 @@ class ReplyRoutingTest {
         assertEquals("Visible", extracted.plain)
         assertEquals(1, extracted.blockedParts)
         val interrupted = object : MimeBodyPart() {
-            override fun getContent(): Any = throw IOException("connection interrupted")
+            override fun getInputStream(): java.io.InputStream = throw IOException("connection interrupted")
         }.apply { setText("not loaded") }
         assertThrows(IOException::class.java) { BodyExtractor.extract(interrupted) }
     }

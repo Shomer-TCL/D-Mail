@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.util.Base64
 import android.view.View
 import android.widget.Button
 import android.widget.ProgressBar
@@ -28,6 +27,9 @@ import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailText
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,10 +67,12 @@ class ReadActivity : SoftKeyActivity() {
     // ---- Pro view state (unused when FlavorConfig.IMAGES is false) ----
     private var viewMode: SafeWebView.RenderMode = SafeWebView.RenderMode.TEXT
     private var lastNonHtmlMode: SafeWebView.RenderMode = SafeWebView.RenderMode.TEXT_IMG
-    private var imageSrcs: List<String> = emptyList()
-    private val loadedImages = HashMap<Int, String>()   // TEXT_IMG: idx -> data URI
-    private val cidImages = HashMap<String, String>()   // HTML: cid -> data URI
-    private var htmlImagesOn = false
+    private var imageSources = ReaderImages.Sources()
+    private val loadedImages = linkedMapOf<String, ReaderImages.Raster>()
+    private val blockedImages = hashSetOf<String>()
+    private var imageJob: Job? = null
+    private var imageLoadRevision = 0L
+    private var readerInForeground = false
     private val messageScope = ReadMessageScope()
     private var autoTextImagesAttempted = false
     private var autoHtmlImagesAttempted = false
@@ -154,10 +158,10 @@ class ReadActivity : SoftKeyActivity() {
         bodyFailure = null
         autoTextImagesAttempted = false
         autoHtmlImagesAttempted = false
-        imageSrcs = emptyList()
+        cancelImages()
+        imageSources = ReaderImages.Sources()
         loadedImages.clear()
-        cidImages.clear()
-        htmlImagesOn = false
+        blockedImages.clear()
 
         val uid = uids[index]
         if (uid > 0L && mailboxUidValidity > 0L) {
@@ -171,6 +175,20 @@ class ReadActivity : SoftKeyActivity() {
         }
         val cached = db.message(account.id, folder, uid, mailboxUidValidity)
 
+        if (cached?.bodyTooLarge == true) {
+            val hint = getString(R.string.read_body_too_large)
+            bodyFailure = ReaderBodyFailure.TOO_LARGE
+            fromText.text = cached.fromName
+            subjectText.text = cached.subject
+            metaText.text = hint
+            setMetaModeShortcut(false)
+            attachmentsLine.visibility = View.GONE
+            imagesLine.visibility = View.GONE
+            findViewById<ProgressBar>(R.id.readProgress).progress = 0
+            web.showPlaceholder(hint)
+            updateSoftKeys()
+            return
+        }
         if (cached != null && cached.bodyFetched) {
             applyMessageDefaults(cached)
             show(cached)
@@ -260,12 +278,10 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun render(msg: MailDb.CachedMessage) {
-        imageSrcs = web.showEmail(
+        imageSources = web.showEmail(
             msg.bodyPlain, msg.bodyHtml, Settings.showLinks(this),
             mode = viewMode,
-            loadedImages = loadedImages,
-            cidImages = cidImages,
-            networkImages = htmlImagesOn
+            loadedImages = loadedImages
         )
         updateImagesLine()
         autoLoadIfWanted(msg)
@@ -278,18 +294,16 @@ class ReadActivity : SoftKeyActivity() {
             globalOptIn = Settings.imagesAuto(this) == "always",
             senderOptIn = from.isNotBlank() && Settings.imagesSenders(this).contains(from)
         )
-        if (!auto) return
+        if (!auto || !readerInForeground || imageJob != null || imageSources.urls.none(::canLoadImage)) return
         when (viewMode) {
-            SafeWebView.RenderMode.TEXT_IMG ->
-                if (!autoTextImagesAttempted && imageSrcs.indices.any { it !in loadedImages }) {
-                    autoTextImagesAttempted = true
-                    loadAllImages(silent = true)
-                }
-            SafeWebView.RenderMode.HTML ->
-                if (!autoHtmlImagesAttempted && !htmlImagesOn) {
-                    autoHtmlImagesAttempted = true
-                    enableHtmlImages(silent = true)
-                }
+            SafeWebView.RenderMode.TEXT_IMG -> if (!autoTextImagesAttempted) {
+                autoTextImagesAttempted = true
+                loadAllImages(silent = true)
+            }
+            SafeWebView.RenderMode.HTML -> if (!autoHtmlImagesAttempted) {
+                autoHtmlImagesAttempted = true
+                loadAllImages(silent = true)
+            }
             else -> {}
         }
     }
@@ -316,7 +330,16 @@ class ReadActivity : SoftKeyActivity() {
         if (!hasFocus) attachmentAction.windowLost()
     }
 
+    override fun onResume() {
+        super.onResume()
+        readerInForeground = true
+        if (::account.isInitialized && ::db.isInitialized && !isFinishing)
+            current()?.takeIf { it.bodyFetched && !it.bodyTooLarge }?.let(::autoLoadIfWanted)
+    }
+
     override fun onPause() {
+        readerInForeground = false
+        cancelImages()
         attachmentAction.pause()
         super.onPause()
     }
@@ -436,30 +459,29 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun chooseViewMode(mode: SafeWebView.RenderMode) {
         if (!FlavorConfig.IMAGES) return
-        val message = current()?.takeIf { it.bodyFetched } ?: return
+        val message = current()?.takeIf { it.bodyFetched && !it.bodyTooLarge } ?: return
+        if (viewMode != mode) cancelImages()
         viewMode = mode
         if (mode != SafeWebView.RenderMode.HTML) lastNonHtmlMode = mode
         show(message) // Keep the top mode label and rendered body in sync; never move focus.
     }
 
+    private fun canLoadImage(src: String) = src !in loadedImages && src !in blockedImages
+
     private fun updateImagesLine() {
-        if (!FlavorConfig.IMAGES) { imagesLine.visibility = View.GONE; return }
-        when (viewMode) {
-            SafeWebView.RenderMode.TEXT_IMG -> {
-                if (imageSrcs.isEmpty()) { imagesLine.visibility = View.GONE; return }
-                imagesLine.visibility = View.VISIBLE
-                val remaining = imageSrcs.indices.count { it !in loadedImages }
-                imagesLine.text =
-                    if (remaining == 0) getString(R.string.images_all_loaded, imageSrcs.size)
-                    else resources.getQuantityString(R.plurals.images_load_all_fmt, remaining, remaining)
-            }
-            SafeWebView.RenderMode.HTML -> {
-                imagesLine.visibility = View.VISIBLE
-                imagesLine.text =
-                    if (htmlImagesOn) getString(R.string.images_loaded_html)
-                    else getString(R.string.images_load_html)
-            }
-            else -> imagesLine.visibility = View.GONE
+        if (!FlavorConfig.IMAGES || viewMode == SafeWebView.RenderMode.TEXT ||
+            (imageSources.urls.isEmpty() && !imageSources.limited)) {
+            imagesLine.visibility = View.GONE
+            return
+        }
+        imagesLine.visibility = View.VISIBLE
+        val remaining = imageSources.urls.count(::canLoadImage)
+        imagesLine.text = when {
+            imageJob != null -> getString(R.string.images_loading)
+            remaining > 0 -> resources.getQuantityString(R.plurals.images_load_all_fmt, remaining, remaining)
+            imageSources.limited || imageSources.urls.any { it in blockedImages } ->
+                getString(R.string.read_images_bounded)
+            else -> getString(R.string.images_all_loaded, imageSources.urls.size)
         }
     }
 
@@ -468,19 +490,17 @@ class ReadActivity : SoftKeyActivity() {
         val msg = current() ?: return
         val who = sender(msg)
         val items = ArrayList<Pair<String, () -> Unit>>()
-        val unloaded = when (viewMode) {
-            SafeWebView.RenderMode.TEXT_IMG -> imageSrcs.indices.any { it !in loadedImages }
-            SafeWebView.RenderMode.HTML -> !htmlImagesOn
-            else -> false
-        }
-        if (unloaded) items.add(getString(R.string.img_load_now) to {
-            if (viewMode == SafeWebView.RenderMode.HTML) enableHtmlImages() else loadAllImages()
-        })
+        val token = messageScope.token
+        val mode = viewMode
+        fun active() = messageScope.isCurrent(token) && mode == viewMode
+        val unloaded = viewMode != SafeWebView.RenderMode.TEXT && imageSources.urls.any(::canLoadImage)
+        if (unloaded) items.add(getString(R.string.img_load_now) to { if (active()) loadAllImages() })
         if (who.isNotBlank()) {
             items.add(getString(R.string.img_always_sender, who) to {
-                Settings.addImagesSender(this, who)
-                if (viewMode == SafeWebView.RenderMode.HTML) enableHtmlImages(silent = true)
-                else loadAllImages(silent = true)
+                if (active()) {
+                    Settings.addImagesSender(this, who)
+                    loadAllImages(silent = true)
+                }
             })
         }
         // "Always load from everyone" lives in Settings (Auto-load images),
@@ -496,90 +516,84 @@ class ReadActivity : SoftKeyActivity() {
         if (items.isEmpty()) return
         AlertDialog.Builder(this)
             .setTitle(R.string.img_dialog_title)
-            .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
+            .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+                if (active()) items[which].second()
+            }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun fetchOneImage(src: String, uid: Long, validity: Long): String? {
-        val isRemote = !src.startsWith("cid:", true)
-        // D-Mail Max: the WebView loads approved remote images itself.
-        if (isRemote && FlavorConfig.WEBVIEW_IMAGES) return SafeWebView.NET_MARK
-        val result = if (!isRemote) {
-            ImapService(account, folder, validity).fetchEmbeddedByCid(uid, src.substringAfter(":"))
-        } else {
-            HttpFetcher.getImage(src)
-        } ?: return null
-        return "data:${result.second};base64," +
-                Base64.encodeToString(result.first, Base64.NO_WRAP)
+    private fun cancelImages() {
+        imageLoadRevision++
+        // Keep the reference until the cancelled coroutine exits its blocking
+        // I/O so a rapid mode/message change does not start overlapping jobs.
+        imageJob?.cancel()
     }
 
     private fun loadImage(idx: Int) {
-        if (index !in uids.indices || idx !in imageSrcs.indices || loadedImages.containsKey(idx)) return
-        val uid = uids[index]
-        val validity = current()?.uidValidity ?: return
-        val src = imageSrcs[idx]
-        val requestToken = messageScope.token
-        Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val dataUri = withContext(Dispatchers.IO) { runCatching { fetchOneImage(src, uid, validity) }.getOrNull() }
-            if (!messageScope.isCurrent(requestToken)) return@launch
-            if (dataUri == null) {
-                Toast.makeText(this@ReadActivity, R.string.images_failed, Toast.LENGTH_SHORT).show()
-            } else {
-                loadedImages[idx] = dataUri
-                current()?.let { render(it) }
-            }
-        }
+        val src = imageSources.urls.getOrNull(idx) ?: return
+        if (canLoadImage(src)) loadImages(listOf(src), silent = false)
     }
 
-    private fun loadAllImages(silent: Boolean = false) {
-        if (index !in uids.indices) return
-        val uid = uids[index]
-        val validity = current()?.uidValidity ?: return
-        val requestToken = messageScope.token
-        val todo = imageSrcs.withIndex().filter { it.index !in loadedImages }
-        if (todo.isEmpty()) return
-        if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val results = withContext(Dispatchers.IO) {
-                todo.associate { (i, src) -> i to runCatching { fetchOneImage(src, uid, validity) }.getOrNull() }
-            }
-            if (!messageScope.isCurrent(requestToken)) return@launch
-            results.forEach { (i, dataUri) -> if (dataUri != null) loadedImages[i] = dataUri }
-            current()?.let { render(it) }
-            if (results.values.any { it == null }) {
-                Toast.makeText(this@ReadActivity, R.string.images_some_failed, Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
+    private fun loadAllImages(silent: Boolean = false) =
+        loadImages(imageSources.urls.filter(::canLoadImage), silent)
 
-    /** HTML mode "Load images": fetch cid parts, then allow network images. */
-    private fun enableHtmlImages(silent: Boolean = false) {
-        if (index !in uids.indices || htmlImagesOn) return
+    private fun loadImages(todo: List<String>, silent: Boolean) {
+        if (!FlavorConfig.IMAGES || !readerInForeground || todo.isEmpty() || index !in uids.indices ||
+            viewMode == SafeWebView.RenderMode.TEXT) return
+        if (imageJob != null) {
+            if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
+            return
+        }
         val uid = uids[index]
-        val validity = current()?.uidValidity ?: return
-        val requestToken = messageScope.token
-        val html = current()?.bodyHtml ?: ""
-        val cids = Regex("(?i)src\\s*=\\s*([\"'])cid:([^\"']+)\\1").findAll(html)
-            .map { it.groupValues[2].trim() }.distinct().toList()
+        val validity = current()?.uidValidity?.takeIf { it > 0L } ?: return
+        val token = messageScope.token
+        val revision = ++imageLoadRevision
+        val budget = ReaderImages.Budget(loadedImages.values)
         if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val results = withContext(Dispatchers.IO) {
-                val imap = ImapService(account, folder, validity)
-                cids.mapNotNull { cid ->
-                    runCatching {
-                        imap.fetchEmbeddedByCid(uid, cid)?.let { (bytes, mime) ->
-                            cid to ("data:$mime;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP))
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            var delivered = false
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val accepted = linkedMapOf<String, ReaderImages.Raster>()
+                    val refused = hashSetOf<String>()
+                    for (src in todo) {
+                        ensureActive()
+                        val raster = if (budget.full) null else {
+                            val fetched = runCatching {
+                                if (src.startsWith("cid:", true)) ImapService(account, folder, validity)
+                                    .fetchEmbeddedByCid(uid, src.substringAfter(':'), budget.bytesLeft)
+                                else HttpFetcher.getImage(src, budget.bytesLeft)
+                            }.getOrNull()
+                            ensureActive()
+                            fetched?.let { ReaderImages.sanitize(it.first, budget.bytesLeft, budget.pixelsLeft) }
                         }
-                    }.getOrNull()
+                        if (raster != null && budget.accept(raster)) accepted[src] = raster else refused.add(src)
+                    }
+                    accepted to refused
                 }
+                if (revision != imageLoadRevision || !messageScope.isCurrent(token)) return@launch
+                val message = current()?.takeIf { it.uid == uid && it.uidValidity == validity } ?: return@launch
+                loadedImages.putAll(result.first)
+                blockedImages.addAll(result.second)
+                delivered = true
+                render(message)
+                if (!silent && (result.second.isNotEmpty() || imageSources.limited)) {
+                    Toast.makeText(this@ReadActivity, R.string.read_images_bounded, Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                imageJob = null
+                updateImagesLine()
+                // If this job was cancelled because the user paged or changed
+                // view, offer the new message's opt-in after the old I/O stops.
+                if (!delivered && revision != imageLoadRevision && readerInForeground &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing)
+                    current()?.let(::autoLoadIfWanted)
             }
-            if (!messageScope.isCurrent(requestToken)) return@launch
-            cidImages.putAll(results)
-            htmlImagesOn = true
-            current()?.let { render(it) }
         }
+        imageJob = job
+        updateImagesLine()
+        job.start()
     }
 
     // ---- Taps ----
@@ -671,7 +685,7 @@ class ReadActivity : SoftKeyActivity() {
             entries.add(getString(if (targetSeen) R.string.action_mark_read else R.string.action_mark_unread) to {
                 markSeen(message.uid, targetSeen, explicit = true)
             })
-            if (FlavorConfig.IMAGES && message.bodyFetched) {
+            if (FlavorConfig.IMAGES && message.bodyFetched && !message.bodyTooLarge) {
                 entries.add(getString(R.string.read_view_mode) to { pickViewMode() })
             }
             if (FlavorConfig.ATTACHMENTS && attachments().isNotEmpty()) {
@@ -715,7 +729,7 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun pickViewMode() {
-        if (!FlavorConfig.IMAGES || current()?.bodyFetched != true) return
+        if (!FlavorConfig.IMAGES || current()?.let { it.bodyFetched && !it.bodyTooLarge } != true) return
         val token = messageScope.token
         val modes = listOf(SafeWebView.RenderMode.TEXT, SafeWebView.RenderMode.TEXT_IMG, SafeWebView.RenderMode.HTML)
         val labels = arrayOf(getString(R.string.view_text), getString(R.string.view_textimg), getString(R.string.view_html))
