@@ -17,6 +17,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.shomer.email.FlavorConfig
 import com.shomer.email.R
@@ -31,6 +32,7 @@ import com.shomer.email.mail.ComposerDraftSave
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.SmtpService
 import com.shomer.email.security.AccountStore
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
@@ -93,6 +95,13 @@ class ComposeActivity : SoftKeyActivity() {
     private val autosave = Handler(Looper.getMainLooper())
     private val saveRecovery = Runnable { writeRecovery() }
     private var importJob: Job? = null
+    private class ContactRequest(val field: EditText, val text: String)
+    private var contactRequest: ContactRequest? = null
+    private var contactLookupJob: Job? = null
+    private var contactDialog: AlertDialog? = null
+    internal var loadContactEmails: suspend () -> List<ContactEmails.Entry> = {
+        withContext(Dispatchers.IO) { ContactEmails.all(this@ComposeActivity) }
+    }
     private var sendConfirmation: AlertDialog? = null
     private var draftSaveDialog: AlertDialog? = null
     private var savingDraft = false
@@ -232,6 +241,9 @@ class ComposeActivity : SoftKeyActivity() {
         if (recovered == null && savedInstanceState == null && FlavorConfig.ATTACHMENTS) handleShareIntent(body)
         savedInstanceState?.let(::restoreSelection)
 
+        window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
+            if (old !== new) cancelContactLookup()
+        }
         findViewById<Button>(R.id.contactsToButton).setOnClickListener {
             pickContact(to, getString(R.string.contacts_add_to))
         }
@@ -306,6 +318,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) cancelContactLookup()
         if (editorBusy) return true
         if (FlavorConfig.ATTACHMENTS && holdToRecord.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
@@ -313,10 +326,15 @@ class ComposeActivity : SoftKeyActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        // The picker itself takes window focus, so only cancel lookups here.
+        if (!hasFocus) cancelContactLookup()
         if (!hasFocus && FlavorConfig.ATTACHMENTS) holdToRecord.cancel()
     }
 
     override fun onPause() {
+        cancelContactLookup()
+        contactDialog?.dismiss()
+        contactDialog = null
         sendConfirmation?.dismiss()
         sendConfirmation = null
         holdToRecord.cancel()
@@ -607,32 +625,77 @@ class ComposeActivity : SoftKeyActivity() {
             .show()
     }
 
-    /** Phone contacts -> T9 picker -> append "Name <addr>" to the field. */
+    private fun cancelContactLookup() {
+        contactRequest = null
+        contactLookupJob?.cancel()
+        contactLookupJob = null
+    }
+
+    private fun canUseContactPicker() = !closed && !isFinishing && !isDestroyed &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        !editorBusy && sendConfirmation == null && draftSaveDialog == null && importJob?.isActive != true
+
+    /** The exact field and unedited recipient list are bound to this request. */
     private fun pickContact(field: EditText, title: String) {
-        if (closed || editorBusy) return
+        if (!canUseContactPicker() || contactDialog != null || !hasWindowFocus()) return
+        cancelContactLookup()
         if (!ContactEmails.hasPermission(this)) {
             requestPermissions(arrayOf(android.Manifest.permission.READ_CONTACTS), 73)
             Toast.makeText(this, R.string.contacts_need_permission, Toast.LENGTH_LONG).show()
             return
         }
-        lifecycleScope.launch {
-            val all = withContext(Dispatchers.IO) { ContactEmails.all(this@ComposeActivity) }
-            if (closed || editorBusy) return@launch
-            if (all.isEmpty()) {
-                Toast.makeText(this@ComposeActivity, R.string.contacts_none, Toast.LENGTH_LONG).show()
-                return@launch
-            }
-            ContactPickerDialog.show(this@ComposeActivity, title, all) { e ->
-                if (closed || editorBusy) return@show
-                val addr = if (e.name.isBlank() || e.name == e.email) e.email
-                else "\"" + e.name.replace("\"", "") + "\" <" + e.email + ">"
-                val cur = field.text.toString().trim().trimEnd(',')
-                val next = if (cur.isEmpty()) "$addr, " else "$cur, $addr, "
-                field.setText(next)
-                field.setSelection(next.length)
-                field.requestFocus()
+        val request = ContactRequest(field, field.text.toString())
+        contactRequest = request
+        contactLookupJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val entries = loadContactEmails()
+                if (contactRequest !== request || !canUseContactPicker() || !hasWindowFocus() ||
+                    !field.isEnabled || field.text.toString() != request.text ||
+                    !ContactEmails.hasPermission(this@ComposeActivity)) return@launch
+                // Disarm the lookup BEFORE showing a separate window. Its normal
+                // focus transition must not cancel the dialog we just opened.
+                contactRequest = null
+                contactLookupJob = null
+                if (entries.isEmpty()) {
+                    Toast.makeText(this@ComposeActivity, R.string.contacts_none, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                lateinit var dialog: AlertDialog
+                dialog = ContactPickerDialog.create(this@ComposeActivity, title, entries) { entry ->
+                    if (contactDialog !== dialog || !dialog.isShowing ||
+                        dialog.window?.decorView?.hasWindowFocus() != true ||
+                        !canUseContactPicker() || !field.isEnabled ||
+                        !ContactEmails.hasPermission(this@ComposeActivity) ||
+                        field.text.toString() != request.text) return@create
+                    val address = runCatching {
+                        InternetAddress(entry.email, true).apply {
+                            validate()
+                            if (entry.name.isNotBlank() && entry.name != entry.email) {
+                                setPersonal(entry.name.replace(Regex("[\r\n]"), " "), "UTF-8")
+                            }
+                        }.toUnicodeString()
+                    }.getOrElse {
+                        Toast.makeText(this@ComposeActivity, R.string.outbox_invalid_recipient,
+                            Toast.LENGTH_SHORT).show()
+                        return@create
+                    }
+                    val recipients = request.text.trim().trimEnd(',')
+                    val next = if (recipients.isEmpty()) "$address, " else "$recipients, $address, "
+                    field.setText(next)
+                    field.setSelection(next.length)
+                    field.requestFocus()
+                }
+                contactDialog = dialog
+                dialog.setOnDismissListener { if (contactDialog === dialog) contactDialog = null }
+                dialog.show()
+            } finally {
+                if (contactRequest === request) {
+                    contactRequest = null
+                    contactLookupJob = null
+                }
             }
         }
+        contactLookupJob?.start()
     }
 
     private fun handleShareIntent(bodyField: EditText) {

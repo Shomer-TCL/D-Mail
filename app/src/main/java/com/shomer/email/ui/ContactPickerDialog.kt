@@ -16,7 +16,7 @@ import com.shomer.email.util.T9
  * Up/Down to move, OK to pick, Back erases a digit (or closes).
  */
 object ContactPickerDialog {
-    fun show(ctx: Context, title: String, all: List<ContactEmails.Entry>, onPick: (ContactEmails.Entry) -> Unit) {
+    fun create(ctx: Context, title: String, all: List<ContactEmails.Entry>, onPick: (ContactEmails.Entry) -> Unit): AlertDialog {
         val digits = StringBuilder()
         var shown = all
         val indexed = all.map { it to T9.index(it.name, it.email) }
@@ -62,6 +62,6 @@ object ContactPickerDialog {
             }
         }
         dialog.setOnShowListener { refresh() }
-        dialog.show()
+        return dialog
     }
 }
