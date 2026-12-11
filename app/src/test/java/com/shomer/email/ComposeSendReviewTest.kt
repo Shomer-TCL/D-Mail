@@ -58,6 +58,7 @@ class ComposeSendReviewTest {
         assertTrue(dialog.isShowing)
         val text = dialog.findViewById<TextView>(android.R.id.message)!!.text.toString()
         assertEquals("From: sender@example.test\n\nTo:\nto@example.test\nsecond@example.test\n\nCc:\ncopy@example.test", text)
+        shadowOf(Looper.getMainLooper()).idle()
         assertTrue(dialog.getButton(DialogInterface.BUTTON_NEGATIVE).hasFocus())
         assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
 

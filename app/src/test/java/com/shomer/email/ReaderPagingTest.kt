@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
-import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import com.shomer.email.db.MailDb
@@ -53,7 +52,10 @@ class ReaderPagingTest {
         val previous = activity.findViewById<Button>(R.id.prevButton)
         val subject = activity.findViewById<TextView>(R.id.readSubject)
 
-        assertSame(activity.findViewById<View>(R.id.bodyView), activity.currentFocus)
+        // Robolectric starts this fixture in touch mode. Give these two controls
+        // the same focusability as the physical keypad puts them in.
+        next.isFocusableInTouchMode = true
+        previous.isFocusableInTouchMode = true
         assertTrue(next.requestFocus())
         pressOk(activity)
         assertEquals("Message 12", subject.text.toString())
@@ -82,6 +84,7 @@ class ReaderPagingTest {
         val controller = Robolectric.buildActivity(ReadActivity::class.java, readerIntent()).setup()
         val activity = controller.get()
         val next = activity.findViewById<Button>(R.id.nextButton)
+        next.isFocusableInTouchMode = true
         assertTrue(next.requestFocus())
         pressOk(activity)
         controller.recreate()

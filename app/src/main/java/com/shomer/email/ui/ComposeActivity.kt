@@ -265,7 +265,10 @@ class ComposeActivity : SoftKeyActivity() {
         holdToRecord.cancel()
         dialog.show()
         // First OK after opening is safe. Directional movement is needed to Queue.
-        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).requestFocus()
+        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
