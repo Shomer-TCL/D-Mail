@@ -27,6 +27,7 @@ import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.PendingMail
+import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.security.AccountStore
 import com.shomer.email.util.T9
 import com.shomer.email.util.Threads
@@ -531,23 +532,48 @@ class MessageListActivity : SoftKeyActivity() {
         return "$subj\n$to"
     }
 
+    private fun recoverableDrafts(saved: List<MailDb.Pending>): List<ComposerJournal.Edit> {
+        val ids = saved.map { it.id }.toSet()
+        return ComposerJournal(this).list(account.id).filter { it.draft.id == 0L || it.draft.id in ids }
+    }
+
     private fun draftsList() {
         val drafts = db.pendingList(PendingMail.DRAFTS, account.id)
-        if (drafts.isEmpty()) {
+        val recent = recoverableDrafts(drafts)
+        if (drafts.isEmpty() && recent.isEmpty()) {
             Toast.makeText(this, R.string.drafts_none, Toast.LENGTH_LONG).show()
             return
         }
         AlertDialog.Builder(this)
             .setTitle(R.string.drafts_title)
-            .setItems(drafts.map { pendingLabel(it) }.toTypedArray()) { _, which ->
-                val d = drafts[which]
+            .setItems((recent.map { getString(R.string.draft_recovered_fmt, pendingLabel(it.draft)) } +
+                drafts.map(::pendingLabel)).toTypedArray()) { _, which ->
+                val recovery = recent.getOrNull(which)
+                if (recovery != null) {
+                    AlertDialog.Builder(this)
+                        .setTitle(pendingLabel(recovery.draft))
+                        .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_discard))) { _, action ->
+                            if (action == 0) startActivity(Intent(this, ComposeActivity::class.java)
+                                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
+                                .putExtra(ComposeActivity.EXTRA_RECOVERY_ID, recovery.key))
+                            else AlertDialog.Builder(this).setMessage(R.string.draft_delete_confirm)
+                                .setPositiveButton(android.R.string.ok) { _, _ -> ComposerJournal(this).remove(recovery.key) }
+                                .setNegativeButton(android.R.string.cancel, null).show()
+                        }
+                        .setNegativeButton(android.R.string.cancel, null).show()
+                    return@setItems
+                }
+                val d = drafts[which - recent.size]
                 AlertDialog.Builder(this)
                     .setTitle(pendingLabel(d))
                     .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_delete))) { _, w ->
                         if (w == 0) openDraft(d.id)
                         else AlertDialog.Builder(this)
                             .setMessage(R.string.draft_delete_confirm)
-                            .setPositiveButton(android.R.string.ok) { _, _ -> PendingMail.discardDraft(this, d) }
+                            .setPositiveButton(android.R.string.ok) { _, _ ->
+                                PendingMail.discardDraft(this, d)
+                                recent.filter { it.draft.id == d.id }.forEach { ComposerJournal(this).remove(it.key) }
+                            }
                             .setNegativeButton(android.R.string.cancel, null)
                             .show()
                     }
@@ -667,7 +693,8 @@ class MessageListActivity : SoftKeyActivity() {
         val entries = ArrayList<Pair<String, () -> Unit>>()
         entries.add(getString(R.string.menu_search) to { searchDialog() })
         if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
-        val nDrafts = db.pendingList(PendingMail.DRAFTS, account.id).size
+        val localDrafts = db.pendingList(PendingMail.DRAFTS, account.id)
+        val nDrafts = localDrafts.size + recoverableDrafts(localDrafts).size
         val nOut = db.pendingCount(PendingMail.OUTBOX)
         entries.add(getString(R.string.menu_drafts_fmt, nDrafts) to { draftsList() })
         entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })

@@ -366,4 +366,12 @@
     <string name="forward_no_text">This message has no text to forward.</string>
     <string name="forward_text_only_explanation">D-Mail can forward the text, but the attachments won’t be included.</string>
     <string name="forward_without_attachments">Forward without attachments</string>
+    <string name="draft_unavailable">That draft is no longer available.</string>
+    <string name="draft_recovered_fmt">Recovered edit: %1$s</string>
+    <string name="draft_recovery_failed">Couldn’t save this draft on the phone.</string>
+    <string name="compose_account_unavailable">This draft’s email account is no longer available.</string>
+    <string name="compose_importing">Adding attachments…</string>
+    <string name="compose_import_cancelled">Stopped adding attachments.</string>
+    <string name="compose_missing_attachment">Remove or replace missing attachments before sending.</string>
+    <string name="compose_attachment_missing_fmt">%1$s (missing)</string>
 </resources>

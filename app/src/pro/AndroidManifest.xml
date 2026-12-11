@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Newsletter images are often plain http; allow cleartext for the
          user-invoked image fetches. Mail itself is SSL/STARTTLS regardless. -->
@@ -11,9 +10,8 @@
 
         <!-- Share target: "share" a file from a file manager -> compose with it attached. -->
         <activity
-            android:name=".ui.ComposeActivity"
-            android:exported="true"
-            tools:replace="android:exported">
+            android:name=".ui.ComposeShareActivity"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
