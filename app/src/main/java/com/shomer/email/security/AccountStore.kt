@@ -44,6 +44,7 @@ object AccountStore {
         id?.let { key -> list(context).firstOrNull { it.id == key } }
 
     /** Insert or replace by id, preserving list order (order = display order). */
+    @Synchronized
     fun save(context: Context, account: MailAccount) {
         val current = list(context).toMutableList()
         val idx = current.indexOfFirst { it.id == account.id }
@@ -52,6 +53,7 @@ object AccountStore {
     }
 
     /** Move an account up (delta=-1) or down (delta=+1) in the display order. */
+    @Synchronized
     fun move(context: Context, id: String, delta: Int) {
         val current = list(context).toMutableList()
         val i = current.indexOfFirst { it.id == id }
@@ -61,15 +63,18 @@ object AccountStore {
         write(context, current)
     }
 
-    fun remove(context: Context, id: String) {
-        write(context, list(context).filter { it.id != id })
+    @Synchronized
+    internal fun remove(context: Context, id: String) {
+        val accounts = list(context).filter { it.id != id }
+        check(prefs(context).edit().putString("accounts", encoded(accounts)).commit())
     }
 
     private fun write(context: Context, accounts: List<MailAccount>) {
-        val arr = JSONArray()
-        for (a in accounts) arr.put(toJson(a))
-        prefs(context).edit().putString("accounts", arr.toString()).apply()
+        prefs(context).edit().putString("accounts", encoded(accounts)).apply()
     }
+
+    private fun encoded(accounts: List<MailAccount>): String =
+        JSONArray().apply { accounts.forEach { put(toJson(it)) } }.toString()
 
     private fun toJson(a: MailAccount) = JSONObject().apply {
         put("id", a.id)

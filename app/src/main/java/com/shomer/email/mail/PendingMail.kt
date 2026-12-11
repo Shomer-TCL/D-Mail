@@ -115,7 +115,7 @@ object PendingMail {
     }
 
     fun queue(ctx: Context, p: MailDb.Pending, composerToken: String?): MailDb.Enqueued {
-        val saved = MailDb.get(ctx).enqueueOutbox(p, composerToken)
+        val saved = AccountRemoval.enqueue(ctx, p, composerToken)
         // Scheduling is recoverable and must not turn a committed queue into a UI failure.
         runCatching { scheduleOutboxItem(ctx, saved.id) }
         saved.replaced?.let { runCatching { syncDraft(ctx, it.id) } }

@@ -17,6 +17,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
 import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
+import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
@@ -178,18 +179,41 @@ class AccountsActivity : SoftKeyActivity() {
                         Intent(this, SetupActivity::class.java)
                             .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, account.id)
                     )
-                    3 -> AlertDialog.Builder(this)
-                        .setMessage(getString(R.string.confirm_remove_account, account.email))
-                        .setPositiveButton(android.R.string.ok) { _, _ ->
-                            AccountStore.remove(this, account.id)
-                            MailDb.get(this).clearAccount(account.id)
-                            reload()
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
+                    3 -> requestRemoval(account)
                 }
             }
             .show()
+    }
+
+    private var removalInProgress = false
+
+    private fun requestRemoval(account: MailAccount) {
+        if (removalInProgress) return
+        AlertDialog.Builder(this)
+            .setMessage(getString(R.string.confirm_remove_account, account.email))
+            .setPositiveButton(R.string.remove_account_confirm) { _, _ -> removeIfNoUnsent(account.id) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun removeIfNoUnsent(id: String) {
+        if (removalInProgress) return
+        removalInProgress = true
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { AccountRemoval.tryRemove(applicationContext, id) }
+            removalInProgress = false
+            when (result) {
+                AccountRemoval.Result.Removed -> reload()
+                AccountRemoval.Result.Failed -> AlertDialog.Builder(this@AccountsActivity)
+                    .setMessage(R.string.remove_account_failed)
+                    .setPositiveButton(android.R.string.ok, null).show()
+                is AccountRemoval.Result.Blocked -> AlertDialog.Builder(this@AccountsActivity)
+                    .setTitle(R.string.remove_account_blocked)
+                    .setMessage(getString(R.string.remove_account_unsent_counts, result.drafts,
+                        result.outbox, result.recovered, result.openComposers))
+                    .setPositiveButton(android.R.string.ok, null).show()
+            }
+        }
     }
 
     private inner class Adapter : RecyclerView.Adapter<Adapter.Holder>() {

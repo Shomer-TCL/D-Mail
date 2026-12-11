@@ -25,6 +25,7 @@ import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.contacts.ContactEmails
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.PendingMail
+import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.SmtpService
@@ -134,6 +135,11 @@ class ComposeActivity : SoftKeyActivity() {
         val loaded = if (expected != null) AccountStore.get(this, expected) else AccountStore.list(this).firstOrNull()
         if (loaded == null || (explicit != null && explicit != loaded.id) ||
             (recovered != null && recovered.draft.accountId != loaded.id)) {
+            Toast.makeText(this, R.string.compose_account_unavailable, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        if (!runCatching { AccountRemoval.openComposer(this, loaded.id, this) }.getOrDefault(false)) {
             Toast.makeText(this, R.string.compose_account_unavailable, Toast.LENGTH_LONG).show()
             finish()
             return
@@ -287,6 +293,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun onDestroy() {
+        AccountRemoval.closeComposer(this)
         autosave.removeCallbacks(saveRecovery)
         super.onDestroy()
     }

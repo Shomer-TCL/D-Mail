@@ -395,12 +395,25 @@ class MailDb internal constructor(context: Context) :
         ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
     }
 
-    fun clearAccount(accountId: String) {
-        writableDatabase.delete("messages", "accountId=?", arrayOf(accountId))
-        writableDatabase.delete("mailboxes", "accountId=?", arrayOf(accountId))
-        writableDatabase.delete("drafts", "accountId=?", arrayOf(accountId))
-        writableDatabase.delete("outbox", "accountId=?", arrayOf(accountId))
+    /** Unsent work is never removed by cache cleanup. */
+    @Synchronized
+    fun clearMailboxCache(accountId: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val onlyAccount = arrayOf(accountId)
+            db.delete("messages", "accountId=?", onlyAccount)
+            db.delete("mailboxes", "accountId=?", onlyAccount)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
+
+    fun unsentCounts(accountId: String): Pair<Int, Int> =
+        readableDatabase.rawQuery(
+            "SELECT (SELECT COUNT(*) FROM drafts WHERE accountId=?), " +
+                "(SELECT COUNT(*) FROM outbox WHERE accountId=?)",
+            arrayOf(accountId, accountId)
+        ).use { c -> check(c.moveToFirst()); c.getInt(0) to c.getInt(1) }
 
     private fun read(c: Cursor, includeBody: Boolean = true): CachedMessage = CachedMessage(
         accountId = c.getString(c.getColumnIndexOrThrow("accountId")),
