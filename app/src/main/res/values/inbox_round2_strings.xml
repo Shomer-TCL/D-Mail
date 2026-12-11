@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="folders_cached_title">Saved folders</string>
+    <string name="folders_cached_notice">Could not refresh. Showing saved folders.</string>
+    <string name="folders_refresh_choices">Refresh folders</string>
+    <string name="search_limited_fmt">%1$d shown. Server results limited to the newest 100. Try a narrower search.</string>
+    <string name="conversation_open_message_actions">Open conversation to choose a message</string>
+    <string name="conversation_select_all_fmt">Select all %1$d messages in this conversation</string>
+</resources>
