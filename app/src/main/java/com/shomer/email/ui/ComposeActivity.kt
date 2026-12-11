@@ -650,7 +650,7 @@ class ComposeActivity : SoftKeyActivity() {
             try {
                 val entries = loadContactEmails()
                 if (contactRequest !== request || !canUseContactPicker() || !hasWindowFocus() ||
-                    !field.isEnabled || field.text.toString() != request.text ||
+                    !request.field.isEnabled || request.field.text.toString() != request.text ||
                     !ContactEmails.hasPermission(this@ComposeActivity)) return@launch
                 // Disarm the lookup BEFORE showing a separate window. Its normal
                 // focus transition must not cancel the dialog we just opened.
@@ -664,11 +664,12 @@ class ComposeActivity : SoftKeyActivity() {
                 dialog = ContactPickerDialog.create(this@ComposeActivity, title, entries) { entry ->
                     if (contactDialog !== dialog || !dialog.isShowing ||
                         dialog.window?.decorView?.hasWindowFocus() != true ||
-                        !canUseContactPicker() || !field.isEnabled ||
+                        !canUseContactPicker() || !request.field.isEnabled ||
                         !ContactEmails.hasPermission(this@ComposeActivity) ||
-                        field.text.toString() != request.text) return@create
+                        request.field.text.toString() != request.text) return@create
                     val address = runCatching {
                         InternetAddress(entry.email, true).apply {
+                            require(!isGroup && address.none { it == '\r' || it == '\n' })
                             validate()
                             if (entry.name.isNotBlank() && entry.name != entry.email) {
                                 setPersonal(entry.name.replace(Regex("[\r\n]"), " "), "UTF-8")
@@ -681,9 +682,9 @@ class ComposeActivity : SoftKeyActivity() {
                     }
                     val recipients = request.text.trim().trimEnd(',')
                     val next = if (recipients.isEmpty()) "$address, " else "$recipients, $address, "
-                    field.setText(next)
-                    field.setSelection(next.length)
-                    field.requestFocus()
+                    request.field.setText(next)
+                    request.field.setSelection(next.length)
+                    request.field.requestFocus()
                 }
                 contactDialog = dialog
                 dialog.setOnDismissListener { if (contactDialog === dialog) contactDialog = null }
