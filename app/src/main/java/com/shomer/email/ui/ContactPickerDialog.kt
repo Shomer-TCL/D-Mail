@@ -19,6 +19,7 @@ object ContactPickerDialog {
     fun show(ctx: Context, title: String, all: List<ContactEmails.Entry>, onPick: (ContactEmails.Entry) -> Unit) {
         val digits = StringBuilder()
         var shown = all
+        val indexed = all.map { it to T9.index(it.name, it.email) }
         val pad = (12 * ctx.resources.displayMetrics.density).toInt()
         val filterLine = TextView(ctx).apply { setPadding(pad, pad / 2, pad, pad / 2) }
         val list = ListView(ctx)
@@ -30,8 +31,9 @@ object ContactPickerDialog {
             addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         fun refresh() {
-            shown = if (digits.isEmpty()) all
-            else all.filter { T9.matchesAny(digits.toString(), it.name, it.email) }
+            val query = digits.toString()
+            shown = if (query.isEmpty()) all
+            else indexed.mapNotNull { (entry, index) -> entry.takeIf { index.matches(query) } }
             adapter.clear()
             adapter.addAll(shown.map { it.label })
             filterLine.text = if (digits.isEmpty()) ctx.getString(R.string.contacts_type_hint)
