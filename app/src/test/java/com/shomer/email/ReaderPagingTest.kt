@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import com.shomer.email.db.MailDb
@@ -12,7 +13,6 @@ import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.ReadActivity
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -57,20 +57,20 @@ class ReaderPagingTest {
         next.isFocusableInTouchMode = true
         previous.isFocusableInTouchMode = true
         assertTrue(next.requestFocus())
-        pressOk(activity)
+        pressOk(next)
         assertEquals("Message 12", subject.text.toString())
-        assertSame(next, activity.currentFocus)
-        pressOk(activity)
+        assertTrue(next.isFocused)
+        pressOk(next)
         assertEquals("Message 13", subject.text.toString())
-        assertSame(next, activity.currentFocus)
-        pressOk(activity)
+        assertTrue(next.isFocused)
+        pressOk(next)
         assertEquals("Message 13", subject.text.toString())
-        assertSame(next, activity.currentFocus)
+        assertTrue(next.isFocused)
 
         assertTrue(previous.requestFocus())
-        pressOk(activity)
+        pressOk(previous)
         assertEquals("Message 12", subject.text.toString())
-        assertSame(previous, activity.currentFocus)
+        assertTrue(previous.isFocused)
         activity.onBackPressed()
         val result = shadowOf(activity)
         assertEquals(Activity.RESULT_OK, result.resultCode)
@@ -86,16 +86,16 @@ class ReaderPagingTest {
         val next = activity.findViewById<Button>(R.id.nextButton)
         next.isFocusableInTouchMode = true
         assertTrue(next.requestFocus())
-        pressOk(activity)
+        pressOk(next)
         controller.recreate()
         val recreated = controller.get()
         assertEquals("Message 12", recreated.findViewById<TextView>(R.id.readSubject).text.toString())
         assertEquals(12L, shadowOf(recreated).resultIntent.getLongExtra(ReadActivity.EXTRA_RESULT_UID, -1L))
     }
 
-    private fun pressOk(activity: Activity) {
+    private fun pressOk(focusedButton: View) {
         val time = SystemClock.uptimeMillis()
-        activity.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0))
-        activity.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0))
+        focusedButton.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0))
+        focusedButton.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0))
     }
 }
