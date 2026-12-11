@@ -43,6 +43,18 @@ class InboxRoundTwoTest {
         assertFalse(MailDb.get(activity).message("group-inbox", "INBOX", 1L, 55L)!!.seen)
     }
 
+    @Test fun inboxKeepsTwoUnrelatedReportsSeparateInConversationView() {
+        val activity = inbox("separate-reports", linkMessages = false)
+        val list = activity.findViewById<RecyclerView>(R.id.messageList)
+        awaitRows(list, expected = 2)
+        layout(list)
+        val row = checkNotNull(list.findViewHolderForAdapterPosition(0)).itemView
+        assertTrue(row.performLongClick())
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        val items = checkNotNull(dialog.listView).adapter
+        assertEquals(activity.getString(R.string.action_mark_unread), items.getItem(0))
+    }
+
     @Test fun cachedFoldersCanBeOpenedWithoutAWorkingMailServer() {
         val activity = inbox("folders-inbox")
         activity.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE).edit()
@@ -55,7 +67,7 @@ class InboxRoundTwoTest {
             dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).text.toString())
     }
 
-    private fun inbox(id: String): MessageListActivity {
+    private fun inbox(id: String, linkMessages: Boolean = true): MessageListActivity {
         val ctx = RuntimeEnvironment.getApplication()
         shadowOf(ctx).grantPermissions(Manifest.permission.READ_CONTACTS)
         Settings.setAutoRefreshMinutes(ctx, -1)
@@ -67,6 +79,8 @@ class InboxRoundTwoTest {
         val db = MailDb.get(ctx)
         for (uid in 1L..2L) db.upsertEnvelope(id, "INBOX", ImapService.Envelope(
             uid, "Sender", "sender@example.test", "Report", uid, uid == 2L, false, false,
+            messageId = "<report-$uid@example.test>",
+            inReplyTo = if (uid == 2L && linkMessages) "<report-1@example.test>" else "",
             uidValidity = 55L, mailboxObservation = 1L
         ))
         return Robolectric.buildActivity(MessageListActivity::class.java,
@@ -74,13 +88,13 @@ class InboxRoundTwoTest {
             .setup().get()
     }
 
-    private fun awaitRows(list: RecyclerView) {
+    private fun awaitRows(list: RecyclerView, expected: Int = 1) {
         repeat(200) {
             shadowOf(Looper.getMainLooper()).idle()
-            if (list.adapter?.itemCount == 1) return
+            if (list.adapter?.itemCount == expected) return
             Thread.sleep(10)
         }
-        assertEquals(1, list.adapter?.itemCount)
+        assertEquals(expected, list.adapter?.itemCount)
     }
 
     private fun layout(list: RecyclerView) {
