@@ -68,6 +68,9 @@
 
     <!-- Read -->
     <string name="read_loading">Loading…</string>
+    <string name="read_retry_body">Retry loading message</string>
+    <string name="read_body_server">The mail server couldn’t load this message. Try again.</string>
+    <string name="read_body_missing">The message is no longer in this folder. Go back and refresh.</string>
     <string name="read_offline">Offline — this message\'s text isn\'t saved yet. Refresh while online to save it.</string>
     <string name="read_meta_blocked">%1$s — %2$d attachment/remote part(s) not downloaded</string>
     <string name="read_no_more">No more messages.</string>

@@ -68,6 +68,7 @@ class ReadActivity : SoftKeyActivity() {
     private val messageScope = ReadMessageScope()
     private var autoTextImagesAttempted = false
     private var autoHtmlImagesAttempted = false
+    private var bodyFailure: ReaderBodyFailure? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -146,6 +147,7 @@ class ReadActivity : SoftKeyActivity() {
         // Late results from the old message cannot change the current reader state.
         val requestToken = messageScope.next()
         if (index !in uids.indices) { finish(); return }
+        bodyFailure = null
         autoTextImagesAttempted = false
         autoHtmlImagesAttempted = false
         imageSrcs = emptyList()
@@ -178,7 +180,9 @@ class ReadActivity : SoftKeyActivity() {
         setMetaModeShortcut(false)
         attachmentsLine.visibility = View.GONE
         imagesLine.visibility = View.GONE
+        findViewById<ProgressBar>(R.id.readProgress).progress = 0
         web.showPlaceholder(getString(R.string.read_loading))
+        updateSoftKeys()
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -194,10 +198,18 @@ class ReadActivity : SoftKeyActivity() {
             }
             if (!messageScope.isCurrent(requestToken)) return@launch
             val msg = db.message(account.id, folder, uid, mailboxUidValidity)
-            if (msg != null) applyMessageDefaults(msg)
-            if (result.isFailure || msg == null || !msg.bodyFetched) {
-                val hint = getString(if (result.exceptionOrNull() is ImapService.MailboxChanged)
-                    R.string.mailbox_changed_refresh else R.string.read_offline)
+            val error = result.exceptionOrNull()
+            val failure = when {
+                error != null -> ReaderBodyFailure.from(error)
+                result.getOrNull() == null -> ReaderBodyFailure.MISSING
+                db.mailboxUidValidity(account.id, folder) != mailboxUidValidity -> ReaderBodyFailure.MAILBOX_CHANGED
+                msg == null || !msg.bodyFetched -> ReaderBodyFailure.SERVER
+                else -> null
+            }
+            if (failure != null || msg == null) {
+                val state = failure ?: ReaderBodyFailure.SERVER
+                bodyFailure = state
+                val hint = getString(state.message)
                 metaText.text = hint
                 msg?.let {
                     fromText.text = it.fromName
@@ -207,6 +219,7 @@ class ReadActivity : SoftKeyActivity() {
                 updateSoftKeys()
                 return@launch
             }
+            applyMessageDefaults(msg)
             show(msg)
             if (!msg.seen) markSeen(uid)
         }
@@ -367,29 +380,22 @@ class ReadActivity : SoftKeyActivity() {
         SafeWebView.RenderMode.HTML -> getString(R.string.view_html)
     }
 
-    private fun cycleViewMode() {
-        if (!FlavorConfig.IMAGES) return
-        viewMode = when (viewMode) {
-            SafeWebView.RenderMode.TEXT -> SafeWebView.RenderMode.TEXT_IMG
-            SafeWebView.RenderMode.TEXT_IMG -> SafeWebView.RenderMode.HTML
-            SafeWebView.RenderMode.HTML -> SafeWebView.RenderMode.TEXT
-        }
-        if (viewMode != SafeWebView.RenderMode.HTML) lastNonHtmlMode = viewMode
-        Toast.makeText(this, viewModeName(), Toast.LENGTH_SHORT).show()
-        current()?.let { show(it) }
-    }
+    private fun cycleViewMode() = chooseViewMode(when (viewMode) {
+        SafeWebView.RenderMode.TEXT -> SafeWebView.RenderMode.TEXT_IMG
+        SafeWebView.RenderMode.TEXT_IMG -> SafeWebView.RenderMode.HTML
+        SafeWebView.RenderMode.HTML -> SafeWebView.RenderMode.TEXT
+    })
 
-    /** Right soft key: jump between HTML and the last text view. */
-    private fun toggleHtml() {
+    private fun toggleHtml() = chooseViewMode(
+        if (viewMode == SafeWebView.RenderMode.HTML) lastNonHtmlMode else SafeWebView.RenderMode.HTML
+    )
+
+    private fun chooseViewMode(mode: SafeWebView.RenderMode) {
         if (!FlavorConfig.IMAGES) return
-        viewMode = if (viewMode == SafeWebView.RenderMode.HTML) {
-            lastNonHtmlMode
-        } else {
-            lastNonHtmlMode = viewMode
-            SafeWebView.RenderMode.HTML
-        }
-        Toast.makeText(this, viewModeName(), Toast.LENGTH_SHORT).show()
-        current()?.let { show(it) }
+        val message = current()?.takeIf { it.bodyFetched } ?: return
+        viewMode = mode
+        if (mode != SafeWebView.RenderMode.HTML) lastNonHtmlMode = mode
+        show(message) // Keep the top mode label and rendered body in sync; never move focus.
     }
 
     private fun updateImagesLine() {
@@ -592,22 +598,36 @@ class ReadActivity : SoftKeyActivity() {
     )
 
     private fun readerActions() {
-        val message = current() ?: return
+        val uid = uids.getOrNull(index) ?: return
+        val message = current()
         val token = messageScope.token
         val entries = mutableListOf<Pair<String, () -> Unit>>()
-        entries.add(getString(R.string.read_details_title) to { current()?.let(::showMessageDetails) })
-        entries.add(getString(R.string.action_reply_all) to { reply(all = true) })
-        entries.add(getString(R.string.action_forward) to { forward() })
-        entries.add(getString(if (message.seen) R.string.action_mark_unread else R.string.action_mark_read) to { toggleSeen() })
-        if (FlavorConfig.IMAGES) entries.add(getString(R.string.read_view_mode) to { pickViewMode() })
-        if (FlavorConfig.ATTACHMENTS && attachments().isNotEmpty()) {
-            entries.add(getString(R.string.read_attachments_title) to { attachmentDialog() })
+        if (bodyFailure?.retryable == true) {
+            entries.add(getString(R.string.read_retry_body) to {
+                if (bodyFailure?.retryable == true) load()
+            })
         }
-        entries.add(getString(R.string.action_trash) to { deleteCurrent() })
+        if (message != null) {
+            entries.add(getString(R.string.read_details_title) to { current()?.let(::showMessageDetails) })
+            entries.add(getString(R.string.action_reply_all) to { reply(all = true) })
+            entries.add(getString(R.string.action_forward) to { forward() })
+            val targetSeen = !seenChanges.displayedSeen(message.uid, message.seen)
+            entries.add(getString(if (targetSeen) R.string.action_mark_read else R.string.action_mark_unread) to {
+                markSeen(message.uid, targetSeen, explicit = true)
+            })
+            if (FlavorConfig.IMAGES && message.bodyFetched) {
+                entries.add(getString(R.string.read_view_mode) to { pickViewMode() })
+            }
+            if (FlavorConfig.ATTACHMENTS && attachments().isNotEmpty()) {
+                entries.add(getString(R.string.read_attachments_title) to { attachmentDialog() })
+            }
+            entries.add(getString(R.string.action_trash) to { deleteCurrent() })
+        }
+        if (entries.isEmpty()) return
         AlertDialog.Builder(this)
             .setTitle(R.string.select_actions)
             .setItems(entries.map { it.first }.toTypedArray()) { _, which ->
-                if (messageScope.isCurrent(token) && current()?.uid == message.uid) entries[which].second()
+                if (messageScope.isCurrent(token) && uids.getOrNull(index) == uid) entries[which].second()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -639,7 +659,7 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun pickViewMode() {
-        if (!FlavorConfig.IMAGES) return
+        if (!FlavorConfig.IMAGES || current()?.bodyFetched != true) return
         val token = messageScope.token
         val modes = listOf(SafeWebView.RenderMode.TEXT, SafeWebView.RenderMode.TEXT_IMG, SafeWebView.RenderMode.HTML)
         val labels = arrayOf(getString(R.string.view_text), getString(R.string.view_textimg), getString(R.string.view_html))
@@ -647,46 +667,44 @@ class ReadActivity : SoftKeyActivity() {
             .setTitle(R.string.read_view_mode)
             .setSingleChoiceItems(labels, modes.indexOf(viewMode)) { dialog, choice ->
                 dialog.dismiss()
-                if (messageScope.isCurrent(token)) {
-                    viewMode = modes[choice]
-                    if (viewMode != SafeWebView.RenderMode.HTML) lastNonHtmlMode = viewMode
-                    current()?.let {
-                        render(it)
-                        updateImagesLine()
-                    }
-                }
+                if (messageScope.isCurrent(token)) chooseViewMode(modes[choice])
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private val syncingSeen = mutableSetOf<Long>()
-
-    private fun toggleSeen() {
-        val item = current() ?: return
-        markSeen(item.uid, !item.seen, explicit = true)
-    }
+    private val seenChanges = ReaderSeenQueue()
 
     private fun markSeen(uid: Long, seen: Boolean = true, explicit: Boolean = false) {
         if (mailboxUidValidity <= 0) {
             if (explicit) reportMailFailure(ImapService.MailboxChanged())
             return
         }
-        if (!syncingSeen.add(uid)) return
-        val token = messageScope.token
+        val first = seenChanges.offer(uid, ReaderSeenQueue.Change(seen, explicit)) ?: return
         lifecycleScope.launch {
-            val result = try {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        ImapService(account, folder, mailboxUidValidity).setSeen(uid, seen).also {
-                            if (it) db.setSeen(account.id, folder, uid, seen, mailboxUidValidity)
+            var change = first
+            try {
+                while (true) {
+                    val target = change.seen
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching {
+                            ImapService(account, folder, mailboxUidValidity).setSeen(uid, target).also {
+                                if (it) db.setSeen(account.id, folder, uid, target, mailboxUidValidity)
+                            }
                         }
                     }
+                    val next = seenChanges.complete(uid)
+                    if (next == null) {
+                        if (change.explicit && !result.getOrDefault(false)) {
+                            reportMailFailure(result.exceptionOrNull())
+                        }
+                        break
+                    }
+                    change = next
                 }
-            } finally { syncingSeen.remove(uid) }
-            if (!messageScope.isCurrent(token)) return@launch
-            if (!result.getOrDefault(false) && explicit) reportMailFailure(result.exceptionOrNull())
-            updateSoftKeys()
+            } finally {
+                seenChanges.discard(uid)
+            }
         }
     }
 

@@ -14,6 +14,7 @@ import com.shomer.email.ui.ReadActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -49,7 +50,24 @@ class ReaderDetailsTest {
         assertTrue(details.contains("Cc\nNot included"))
     }
 
+    @Test fun viewModeSelectedFromActionsUpdatesTheModeLabel() {
+        assumeTrue(FlavorConfig.IMAGES)
+        val activity = reader("mode", "from@example.test", "", "mode@example.test", "")
+        val menu = openActions(activity)
+        choose(menu, activity.getString(R.string.read_view_mode))
+        val modes = ShadowDialog.getLatestDialog() as AlertDialog
+        choose(modes, activity.getString(R.string.view_html))
+        val meta = activity.findViewById<TextView>(R.id.readMeta)
+        assertTrue(meta.text.toString().contains(activity.getString(R.string.view_html)))
+    }
+
     private fun openDetails(activity: ReadActivity): String {
+        choose(openActions(activity), activity.getString(R.string.read_details_title))
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        return checkNotNull(dialog.findViewById<TextView>(android.R.id.message)).text.toString()
+    }
+
+    private fun openActions(activity: ReadActivity): AlertDialog {
         val actions = activity.findViewById<Button>(R.id.deleteButton)
         // Robolectric starts in touch mode; make the control focusable as it is on a keypad.
         actions.isFocusableInTouchMode = true
@@ -57,14 +75,14 @@ class ReaderDetailsTest {
         val time = SystemClock.uptimeMillis()
         actions.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0))
         actions.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0))
-        val menu = ShadowDialog.getLatestDialog() as AlertDialog
+        return ShadowDialog.getLatestDialog() as AlertDialog
+    }
+
+    private fun choose(menu: AlertDialog, label: String) {
         val items = checkNotNull(menu.listView)
-        val label = activity.getString(R.string.read_details_title)
         val position = (0 until items.adapter.count).first { items.adapter.getItem(it) == label }
         // Same ListView selection callback as OK on the selected menu item.
         assertTrue(items.performItemClick(null, position, items.adapter.getItemId(position)))
-        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        return checkNotNull(dialog.findViewById<TextView>(android.R.id.message)).text.toString()
     }
 
     private fun reader(id: String, from: String, replyTo: String?, to: String?, cc: String?): ReadActivity {
