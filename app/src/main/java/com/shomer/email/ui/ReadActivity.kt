@@ -20,6 +20,7 @@ import com.shomer.email.Settings
 import com.shomer.email.attach.AttachmentCache
 import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.db.MailDb
+import com.shomer.email.mail.MailtoLink
 import com.shomer.email.mail.BodyExtractor
 import com.shomer.email.mail.HttpFetcher
 import com.shomer.email.mail.ImapService
@@ -546,20 +547,32 @@ class ReadActivity : SoftKeyActivity() {
                 url.substringAfter(":").toIntOrNull()?.let { loadImage(it) }
             }
             url.startsWith("mailto:", true) -> {
-                val addr = url.substringAfter(":").substringBefore("?")
-                val b = AlertDialog.Builder(this)
-                    .setTitle(R.string.email_dialog_title)
-                    .setMessage(addr)
-                    .setPositiveButton(R.string.link_copy) { _, _ -> copyToClipboard(addr) }
-                    .setNegativeButton(R.string.link_close, null)
-                b.setNeutralButton(R.string.dialog_compose) { _, _ ->
-                    startActivity(
-                        Intent(this, ComposeActivity::class.java)
-                            .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
-                            .putExtra(ComposeActivity.EXTRA_TO, addr)
-                    )
+                val link = MailtoLink.parse(url)
+                if (link == null) {
+                    Toast.makeText(this, R.string.mailto_invalid, Toast.LENGTH_LONG).show()
+                    return
                 }
-                b.show()
+                val preview = buildList {
+                    add(getString(R.string.mailto_to, link.to))
+                    if (link.cc.isNotEmpty()) add(getString(R.string.mailto_cc, link.cc))
+                    link.subject?.let { add(getString(R.string.mailto_subject, it)) }
+                    link.body?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                }.joinToString("\n\n")
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.email_dialog_title)
+                    .setMessage(preview)
+                    .setPositiveButton(R.string.link_copy) { _, _ -> copyToClipboard(link.to) }
+                    .setNegativeButton(R.string.link_close, null)
+                    .setNeutralButton(R.string.dialog_compose) { _, _ ->
+                        startActivity(
+                            Intent(this, ComposeActivity::class.java)
+                                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
+                                .putExtra(ComposeActivity.EXTRA_TO, link.to)
+                                .putExtra(ComposeActivity.EXTRA_CC, link.cc)
+                                .putExtra(ComposeActivity.EXTRA_SUBJECT, link.subject)
+                                .putExtra(ComposeActivity.EXTRA_BODY, link.body)
+                        )
+                    }.show()
             }
             url.startsWith("tel:", true) -> {
                 val num = url.substringAfter(":")

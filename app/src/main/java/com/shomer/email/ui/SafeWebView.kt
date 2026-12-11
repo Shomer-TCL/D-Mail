@@ -13,6 +13,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.shomer.email.FlavorConfig
 import com.shomer.email.Settings
+import com.shomer.email.mail.MailtoLink
 import com.shomer.email.mail.MailText
 import java.io.ByteArrayInputStream
 
@@ -346,7 +347,7 @@ class SafeWebView @JvmOverloads constructor(
 
         if (tappable) {
             out = emailRegex.replace(out) { m ->
-                targets.add(Target("mailto:${m.value}", m.value))
+                targets.add(Target(MailtoLink.fromBareAddress(m.value), m.value))
                 token(targets.size - 1)
             }
             out = phoneRegex.replace(out) { m ->
