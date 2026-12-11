@@ -3,6 +3,8 @@ package com.shomer.email.mail
 import android.app.Application
 import com.shomer.email.db.MailDb
 import org.junit.Assert.*
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -12,7 +14,18 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], application = Application::class)
 class OutboxDatabaseTest {
-    private val db get() = MailDb.get(RuntimeEnvironment.getApplication())
+    private lateinit var db: MailDb
+
+    @Before fun openFreshDatabase() {
+        val context = RuntimeEnvironment.getApplication()
+        context.deleteDatabase("dmail.db")
+        db = MailDb(context)
+    }
+
+    @After fun closeDatabase() {
+        db.close()
+        RuntimeEnvironment.getApplication().deleteDatabase("dmail.db")
+    }
     private fun sample() = MailDb.Pending(accountId = "account", to = "person@example.invalid",
         cc = "", subject = "fixture", body = "mail")
 
