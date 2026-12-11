@@ -93,6 +93,47 @@ class ComposeSendReviewTest {
         controller.pause().stop().destroy()
     }
 
+    @Test fun competingSavedEditorCannotQueueAndCanSaveItsEditsSeparately() {
+        val name = "stale-send"
+        AccountStore.save(ctx, MailAccount(name, "", "sender@example.test", "unused",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true))
+        val db = MailDb.get(ctx)
+        val draftId = db.savePending(PendingMail.DRAFTS, MailDb.Pending(accountId = name,
+            to = "to@example.test", cc = "", subject = "Original", body = "Opened draft"))
+        val controller = Robolectric.buildActivity(ComposeActivity::class.java,
+            Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, name)
+                .putExtra(ComposeActivity.EXTRA_DRAFT_ID, draftId)).setup()
+        val activity = controller.get()
+        activity.findViewById<EditText>(R.id.composeBody).setText("My separate edit")
+        activity.findViewById<Button>(R.id.sendButton).performClick()
+        val review = ShadowDialog.getLatestDialog() as AlertDialog
+        val original = checkNotNull(db.pending(PendingMail.DRAFTS, draftId))
+        db.savePending(PendingMail.DRAFTS, original.copy(body = "Newer saved edit"))
+        review.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        waitFor { ShadowDialog.getLatestDialog() !== review }
+        val conflict = ShadowDialog.getLatestDialog() as AlertDialog
+        assertEquals(activity.getString(R.string.stale_send_detail),
+            conflict.findViewById<TextView>(android.R.id.message)?.text.toString())
+        assertTrue(db.pendingList(PendingMail.OUTBOX, name).isEmpty())
+        assertEquals("Newer saved edit", db.pending(PendingMail.DRAFTS, draftId)?.body)
+        assertEquals("My separate edit", activity.findViewById<EditText>(R.id.composeBody).text.toString())
+        conflict.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        waitFor { activity.isFinishing && db.pendingList(PendingMail.DRAFTS, name).size == 2 }
+        assertTrue(db.pendingList(PendingMail.OUTBOX, name).isEmpty())
+        assertEquals(setOf("My separate edit", "Newer saved edit"),
+            db.pendingList(PendingMail.DRAFTS, name).map { it.body }.toSet())
+        controller.pause().stop().destroy()
+    }
+
+    private fun waitFor(predicate: () -> Boolean) {
+        repeat(400) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (predicate()) return
+            Thread.sleep(5)
+        }
+        assertTrue(predicate())
+    }
+
     @Test fun onScreenSendAlsoReviewsAndCannotQueueAnEditedAddress() {
         val controller = open()
         val activity = controller.get()

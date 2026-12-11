@@ -14,7 +14,7 @@ import org.json.JSONObject
 /** Private restart recovery; never mutates the already-saved IMAP draft. */
 internal class ComposerJournal(context: Context) {
     private val root = File(context.filesDir, "composer-journal")
-    data class Edit(val key: String, val baseline: String, val draft: MailDb.Pending)
+    data class Edit(val key: String, val baseline: String, val draft: MailDb.Pending, val sourceRevision: Long? = null)
     private fun dir(key: String): File {
         require(KEY.matches(key))
         return File(root, key)
@@ -29,6 +29,7 @@ internal class ComposerJournal(context: Context) {
         val raw = JSONObject().put("id", p.id).put("account", p.accountId).put("baseline", edit.baseline)
             .put("to", p.to).put("cc", p.cc).put("subject", p.subject).put("body", p.body)
             .put("inReplyTo", p.inReplyTo).put("refs", p.refs).put("files", files)
+        edit.sourceRevision?.let { raw.put("sourceRevision", it) }
         val stream = target.startWrite()
         try {
             stream.write(raw.toString().toByteArray(Charsets.UTF_8))
@@ -49,7 +50,7 @@ internal class ComposerJournal(context: Context) {
             files = (0 until a.length()).map {
                 val row = a.getJSONObject(it)
                 MailDb.PendingFile(row.getString("path"), row.getString("name"), row.getString("mime"))
-            }))
+            }), f.optLong("sourceRevision", -1L).takeIf { it > 0L })
     }.getOrNull()
 
     fun list(accountId: String): List<Edit> = root.listFiles().orEmpty()

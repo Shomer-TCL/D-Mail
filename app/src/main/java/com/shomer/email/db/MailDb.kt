@@ -518,13 +518,19 @@ class MailDb internal constructor(context: Context) :
     /** Insert (id == 0) or update; returns the row id. table = "drafts" | "outbox". */
     fun savePending(table: String, p: Pending): Long {
         val cv = pendingValues(p)
-        return if (p.id == 0L) writableDatabase.insert(table, null, cv)
-        else {
-            if (table == "drafts") {
-                listOf("serverUid", "serverFolder", "serverUidValidity").forEach(cv::remove)
-            }
-            if (writableDatabase.update(table, cv, "id=?", arrayOf(p.id.toString())) == 1) p.id else -1L
-        }
+        val db = writableDatabase
+        if (p.id == 0L) return db.insert(table, null, cv)
+        if (table != "drafts") return if (db.update(table, cv, "id=?", arrayOf(p.id.toString())) == 1) p.id else -1L
+        db.beginTransaction()
+        try {
+            val row = pending("drafts", p.id) ?: return -1L
+            check(row.accountId == p.accountId)
+            listOf("serverUid", "serverFolder", "serverUidValidity").forEach(cv::remove)
+            cv.put("updatedMillis", maxOf(p.updatedMillis, row.updatedMillis + 1L))
+            val updated = db.update("drafts", cv, "id=? AND accountId=?", arrayOf(p.id.toString(), p.accountId))
+            db.setTransactionSuccessful()
+            return if (updated == 1) p.id else -1L
+        } finally { db.endTransaction() }
     }
 
     private fun editorVersion(row: Pending) = row.copy(serverUid = -1, serverFolder = "", serverUidValidity = 0)
@@ -609,23 +615,33 @@ class MailDb internal constructor(context: Context) :
 
     data class Enqueued(val id: Long, val replaced: Pending?)
 
+    class StaleDraft : IllegalStateException("The saved draft changed")
+
+    /** The IMAP mirror may update server metadata without changing the local editor revision. */
+    fun validateDraftForSend(p: Pending, expected: Pending?): Pending? {
+        if (p.id == 0L) return null
+        val current = pending("drafts", p.id) ?: throw StaleDraft()
+        if (expected == null || current.accountId != p.accountId || editorVersion(current) != editorVersion(expected)) {
+            throw StaleDraft()
+        }
+        return current
+    }
+
     /** Nothing is sent until this transaction commits; rollback preserves the original draft. */
-    fun enqueueOutbox(p: Pending, composerToken: String?): Enqueued {
+    fun enqueueOutbox(p: Pending, composerToken: String?, expectedDraft: Pending? = null): Enqueued {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            val old = validateDraftForSend(p, expectedDraft)
             if (composerToken != null) {
                 ensureQueuedComposers(db)
                 db.insertOrThrow("queued_composers", null, ContentValues().apply { put("token", composerToken) })
             }
             val id = db.insertOrThrow("outbox", null,
                 pendingValues(p.copy(id = 0, attempts = 0, lastError = "", serverUid = -1, serverFolder = "")))
-            val old = if (p.id > 0) {
-                val current = checkNotNull(pending("drafts", p.id))
-                check(current.accountId == p.accountId)
+            if (old != null) {
                 check(db.delete("drafts", "id=? AND accountId=?", arrayOf(p.id.toString(), p.accountId)) == 1)
-                current
-            } else null
+            }
             db.setTransactionSuccessful()
             return Enqueued(id, old)
         } finally {

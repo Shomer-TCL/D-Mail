@@ -72,6 +72,9 @@ class ComposeActivity : SoftKeyActivity() {
     /** The draft being edited, if any. */
     private var draft: MailDb.Pending? = null
     private var originalDraftMatches = true
+    private var sourceDraftId = 0L
+    private var sourceRevision: Long? = null
+    private var staleSend = false
     private var inReplyTo = ""
     private var references = ""
     /** Hold OK in the message body = voice note (attachment flavors only). */
@@ -156,10 +159,16 @@ class ComposeActivity : SoftKeyActivity() {
         }
         account = loaded
         draft = saved
+        sourceDraftId = draftId
+        sourceRevision = if (recovered != null) recovered.sourceRevision else saved?.updatedMillis
+        if (recovered != null && sourceDraftId > 0L) {
+            originalDraftMatches = false
+        }
         if (recovered != null && saved != null) {
             val expectedFields = listOf(saved.to, saved.cc, saved.subject, saved.body)
             val expectedFiles = if (FlavorConfig.ATTACHMENTS) saved.files.map { it.path } else emptyList()
-            originalDraftMatches = recovered.baseline == editorFingerprint(expectedFields + expectedFiles)
+            originalDraftMatches = recovered.sourceRevision == saved.updatedMillis &&
+                recovered.baseline == editorFingerprint(expectedFields + expectedFiles)
         }
 
         setContentView(R.layout.activity_compose)
@@ -357,11 +366,11 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun writeRecovery() {
-        if (closed || savingDraft || !::bodyField.isInitialized) return
+        if (closed || editorBusy || !::bodyField.isInitialized) return
         val state = formState()
         if (state == lastJournalState) return
         try {
-            journal.put(ComposerJournal.Edit(recoveryId, startState, snapshot()))
+            journal.put(ComposerJournal.Edit(recoveryId, startState, snapshot(), sourceRevision))
             lastJournalState = state
             journalFailureShown = false
         } catch (_: Exception) {
@@ -438,7 +447,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun snapshot(): MailDb.Pending = MailDb.Pending(
-        id = draft?.id ?: 0, accountId = account.id,
+        id = sourceDraftId, accountId = account.id,
         to = toField.text.toString().trim(), cc = ccField.text.toString().trim(),
         subject = subjectField.text.toString(), body = bodyField.text.toString(),
         inReplyTo = inReplyTo, refs = references,
@@ -451,7 +460,7 @@ class ComposeActivity : SoftKeyActivity() {
         if (closed || editorBusy || importJob?.isActive == true) return
         holdToRecord.cancel()
         autosave.removeCallbacks(saveRecovery)
-        val edit = ComposerJournal.Edit(recoveryId, startState, snapshot())
+        val edit = ComposerJournal.Edit(recoveryId, startState, snapshot(), sourceRevision)
         observeDraftSave(ComposerDraftSave.start(applicationContext, edit, attached.map { it.size },
             draft.takeIf { originalDraftMatches }))
     }
@@ -499,18 +508,22 @@ class ComposeActivity : SoftKeyActivity() {
     private fun queueInOutbox() {
         val message = snapshot()
         val token = recoveryId
+        val expected = draft.takeIf { originalDraftMatches }
+        val recovery = ComposerJournal.Edit(token, startState, message, sourceRevision)
         val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
             findViewById(R.id.sendButton), findViewById(R.id.attachButton),
             findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
         holdToRecord.cancel()
-        writeRecovery()
+        val enabled = controls.map { it.isEnabled }
         queueing = true
         controls.forEach { it.isEnabled = false }
         val ctx = applicationContext
         lifecycleScope.launch {
-            val queued = withContext(Dispatchers.IO + NonCancellable) {
+            val result = withContext(Dispatchers.IO + NonCancellable) {
                 val copied = mutableListOf<MailDb.PendingFile>()
                 try {
+                    ComposerJournal(ctx).put(recovery)
+                    MailDb.get(ctx).validateDraftForSend(message, expected)
                     var bytes = 0L
                     for (entry in message.files) {
                         val file = PendingMail.freezeAttachment(ctx, File(entry.path))
@@ -518,25 +531,44 @@ class ComposeActivity : SoftKeyActivity() {
                         bytes += file.length()
                         check(bytes <= MAX_TOTAL_BYTES)
                     }
-                    val record = PendingMail.queue(ctx, message.copy(files = copied), token)
+                    val record = PendingMail.queue(ctx, message.copy(files = copied), token, expected)
                     record.replaced?.let { old -> runCatching {
                         PendingMail.deleteFiles(ctx, old)
                         PendingMail.deleteServerDraft(ctx, old.accountId, old.serverFolder, old.serverUid, old.serverUidValidity)
                     } }
-                    true
-                } catch (_: Exception) {
+                    null
+                } catch (e: Exception) {
                     runCatching { PendingMail.deleteFiles(ctx, message.copy(files = copied)) }
-                    false
+                    e
                 }
             }
             queueing = false
-            if (queued) {
+            if (result == null) {
                 val status = if (PendingMail.isOnline(ctx)) R.string.outbox_queued else R.string.outbox_queued_offline
                 Toast.makeText(this@ComposeActivity, status, Toast.LENGTH_LONG).show()
                 closeComposer()
             } else {
-                controls.forEach { it.isEnabled = true }
-                Toast.makeText(this@ComposeActivity, R.string.outbox_queue_failed, Toast.LENGTH_LONG).show()
+                controls.zip(enabled).forEach { (view, wasEnabled) -> view.isEnabled = wasEnabled }
+                if (result is MailDb.StaleDraft) {
+                    staleSend = true
+                    originalDraftMatches = false
+                    if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || isFinishing) {
+                        Toast.makeText(this@ComposeActivity, R.string.stale_send_detail, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    val conflict = AlertDialog.Builder(this@ComposeActivity)
+                        .setTitle(R.string.stale_send_title)
+                        .setMessage(R.string.stale_send_detail)
+                        .setPositiveButton(R.string.draft_save) { _, _ -> saveDraft() }
+                        .setNegativeButton(R.string.compose_keep_editing, null)
+                        .show()
+                    conflict.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                        isFocusableInTouchMode = true
+                        requestFocus()
+                    }
+                } else {
+                    Toast.makeText(this@ComposeActivity, R.string.outbox_queue_failed, Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -552,7 +584,8 @@ class ComposeActivity : SoftKeyActivity() {
         }
         val empty = toField.text.isBlank() && ccField.text.isBlank() && subjectField.text.isBlank() &&
             bodyField.text.isBlank() && attached.isEmpty()
-        if (formState() == startState || (empty && draft == null)) {
+        if (!staleSend && (sourceDraftId == 0L || originalDraftMatches) &&
+            (formState() == startState || (empty && draft == null))) {
             closeComposer()
             return
         }

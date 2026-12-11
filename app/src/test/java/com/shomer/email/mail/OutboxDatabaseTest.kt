@@ -32,7 +32,9 @@ class OutboxDatabaseTest {
     @Test fun atomicHandoffAndUniqueComposerToken() {
         val original = sample()
         val draft = db.savePending("drafts", original)
-        val result = db.enqueueOutbox(original.copy(id = draft), "composer-one")
+        val expected = checkNotNull(db.pending("drafts", draft))
+        db.updateDraftCopy(draft, "Drafts", ImapService.DraftCopy(3, 17))
+        val result = db.enqueueOutbox(original.copy(id = draft), "composer-one", expected)
         assertEquals(draft, result.replaced?.id)
         assertNull(db.pending("drafts", draft))
         assertTrue(db.hasQueuedComposer("composer-one"))
@@ -50,6 +52,22 @@ class OutboxDatabaseTest {
         assertFalse(db.compareOutbox(id, 0, 0))
         assertNull(db.editOutbox(id))
         assertEquals("mail", db.pending("outbox", id)?.body)
+    }
+
+    @Test fun anotherEditorCannotQueueOrDeleteEvenAnIdenticalDraftThatWasResaved() {
+        val id = db.savePending("drafts", sample())
+        val before = checkNotNull(db.pending("drafts", id))
+        db.validateDraftForSend(before, before)
+        db.savePending("drafts", before.copy(body = "another editor"))
+        db.savePending("drafts", before)
+        val latest = checkNotNull(db.pending("drafts", id))
+        assertTrue(latest.updatedMillis > before.updatedMillis)
+        assertThrows(MailDb.StaleDraft::class.java) {
+            db.enqueueOutbox(before.copy(body = "old editor"), "stale-token", before)
+        }
+        assertEquals(latest, db.pending("drafts", id))
+        assertEquals(0, db.pendingCount("outbox"))
+        assertFalse(db.hasFinishedComposer("stale-token"))
     }
 
     @Test fun vanishedDraftRollsBackTheQueueAndComposerMarker() {

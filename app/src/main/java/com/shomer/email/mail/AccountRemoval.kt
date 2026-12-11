@@ -29,9 +29,10 @@ internal object AccountRemoval {
     fun closeComposer(owner: Any) { composers.remove(owner) }
 
     @Synchronized
-    fun enqueue(context: Context, pending: MailDb.Pending, composerToken: String?): MailDb.Enqueued {
+    fun enqueue(context: Context, pending: MailDb.Pending, composerToken: String?,
+        expectedDraft: MailDb.Pending? = null): MailDb.Enqueued {
         check(AccountStore.get(context, pending.accountId) != null) { "Draft account unavailable" }
-        return MailDb.get(context).enqueueOutbox(pending, composerToken)
+        return MailDb.get(context).enqueueOutbox(pending, composerToken, expectedDraft)
     }
 
     @Synchronized
