@@ -37,6 +37,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import javax.mail.internet.InternetAddress
 
 class ComposeActivity : SoftKeyActivity() {
 
@@ -85,6 +86,8 @@ class ComposeActivity : SoftKeyActivity() {
     private val autosave = Handler(Looper.getMainLooper())
     private val saveRecovery = Runnable { writeRecovery() }
     private var importJob: Job? = null
+    private var sendConfirmation: AlertDialog? = null
+    override val leftSoftKeyOnRelease = true
     private val fields get() = listOf(toField, ccField, subjectField, bodyField)
 
     /** System document picker — no storage permissions, dpad-friendly. */
@@ -212,19 +215,55 @@ class ComposeActivity : SoftKeyActivity() {
             setSoftKeys(getString(R.string.compose_send), { send.performClick() })
         }
 
-        send.setOnClickListener {
-            if (queueing || !canSendCurrentDraft()) return@setOnClickListener
-            val toValue = to.text.toString().trim()
-            if (toValue.isBlank()) {
-                Toast.makeText(this, R.string.compose_missing_to, Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (runCatching { SmtpService.validateRecipients(toValue, cc.text.toString()) }.isFailure) {
-                Toast.makeText(this, R.string.outbox_invalid_recipient, Toast.LENGTH_LONG).show()
-                return@setOnClickListener
-            }
-            queueInOutbox()
+        send.setOnClickListener { confirmSend() }
+    }
+
+    private fun confirmSend() {
+        if (sendConfirmation != null || queueing || !canSendCurrentDraft()) return
+        val message = snapshot()
+        if (message.to.isBlank()) {
+            Toast.makeText(this, R.string.compose_missing_to, Toast.LENGTH_SHORT).show()
+            return
         }
+        val recipients = runCatching {
+            SmtpService.validateRecipients(message.to, message.cc)
+            fun addresses(raw: String) = if (raw.isBlank()) "" else
+                InternetAddress.parse(raw.trim().trimEnd(',')).joinToString("\n") { it.address }
+            addresses(message.to) to addresses(message.cc)
+        }.getOrElse {
+            Toast.makeText(this, R.string.outbox_invalid_recipient, Toast.LENGTH_LONG).show()
+            return
+        }
+        // Snapshot the fields before opening the dialog. A late edit or attachment
+        // callback must not send a different draft than the one just confirmed.
+        val reviewed = formState()
+        val summary = buildString {
+            append(getString(R.string.send_review_from, account.email))
+            append("\n\n")
+            append(getString(R.string.send_review_to, recipients.first))
+            if (recipients.second.isNotBlank()) {
+                append("\n\n")
+                append(getString(R.string.send_review_cc, recipients.second))
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.send_review_title)
+            .setMessage(summary)
+            .setNegativeButton(R.string.compose_keep_editing, null)
+            .setPositiveButton(R.string.send_review_queue) { _, _ ->
+                if (queueing || !canSendCurrentDraft()) return@setPositiveButton
+                if (formState() != reviewed) {
+                    Toast.makeText(this, R.string.send_review_changed, Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                queueInOutbox()
+            }
+            .create()
+        dialog.setOnDismissListener { if (sendConfirmation === dialog) sendConfirmation = null }
+        sendConfirmation = dialog
+        dialog.show()
+        // First OK after opening is safe. Directional movement is needed to Queue.
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -234,6 +273,8 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun onPause() {
+        sendConfirmation?.dismiss()
+        sendConfirmation = null
         holdToRecord.cancel()
         autosave.removeCallbacks(saveRecovery)
         writeRecovery()

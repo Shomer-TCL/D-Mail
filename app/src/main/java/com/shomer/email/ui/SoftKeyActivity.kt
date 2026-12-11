@@ -19,6 +19,10 @@ open class SoftKeyActivity : ScaledActivity() {
     private var leftAction: (() -> Unit)? = null
     private var rightAction: (() -> Unit)? = null
     private var bar: View? = null
+    /** Compose Send is intentionally the only action that needs a fresh, complete press. */
+    protected open val leftSoftKeyOnRelease = false
+    private data class SoftPress(val code: Int, val downTime: Long, val deviceId: Int)
+    private var leftPress: SoftPress? = null
 
     /**
      * True for a screen where OK clicks on release and a held OK runs the focused row's long-click once (its actions).
@@ -30,7 +34,10 @@ open class SoftKeyActivity : ScaledActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) okHold.reset()
+        if (!hasFocus) {
+            okHold.reset()
+            leftPress = null
+        }
     }
 
     override fun setContentView(layoutResID: Int) {
@@ -53,6 +60,7 @@ open class SoftKeyActivity : ScaledActivity() {
         leftLabel: String?, left: (() -> Unit)?,
         rightLabel: String? = null, right: (() -> Unit)? = null
     ) {
+        leftPress = null
         leftAction = left
         rightAction = right
         bar?.findViewById<TextView>(R.id.softLeftLabel)?.text = leftLabel ?: ""
@@ -66,6 +74,11 @@ open class SoftKeyActivity : ScaledActivity() {
         b.visibility =
             if (enabled && (leftAction != null || rightAction != null)) View.VISIBLE
             else View.GONE
+    }
+
+    override fun onPause() {
+        leftPress = null
+        super.onPause()
     }
 
     override fun onResume() {
@@ -83,6 +96,23 @@ open class SoftKeyActivity : ScaledActivity() {
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val keys = SoftKeys.resolve(this)
+        if (leftSoftKeyOnRelease) {
+            if (keys != null && event.keyCode == keys.first && leftAction != null) {
+                val press = SoftPress(event.keyCode, event.downTime, event.deviceId)
+                when (event.action) {
+                    KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
+                        leftPress = press.takeUnless { event.isCanceled }
+                    } else leftPress = null // A hold is not a send gesture.
+                    KeyEvent.ACTION_UP -> {
+                        val armed = leftPress == press
+                        leftPress = null
+                        if (armed && !event.isCanceled) leftAction?.invoke()
+                    }
+                }
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_DOWN) leftPress = null
+        }
         if (keys != null) {
             val action: (() -> Unit)? = when (event.keyCode) {
                 keys.first -> leftAction
