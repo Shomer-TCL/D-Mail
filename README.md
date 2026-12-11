@@ -39,6 +39,13 @@ CI builds and releases; see [BUILDING.md](BUILDING.md).
   Drafts and Outbox, a copy of each sent mail saved in the IMAP Sent folder, and (in the
   attachment editions only) hold OK in the message body to record a voice note
 
+**Sending and recovery.** Send puts the message in the Outbox. If D-Mail
+can’t confirm that the mail server accepted a submission, it won’t send it
+again automatically. Check Sent first. More → Sent copies retries filing
+without resending the message. The Drafts menu offers unfinished recovered
+edits without replacing the saved draft until you save them.
+See [Flip 2 acceptance](docs/FLIP2-ACCEPTANCE.md).
+
 ## Building
 
 Needs JDK 17, the Android SDK (compileSdk 34) and Gradle 8.9 (the repo has no Gradle

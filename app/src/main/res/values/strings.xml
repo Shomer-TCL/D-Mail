@@ -414,4 +414,11 @@
     <string name="setup_server_failure">The server couldn’t finish the check. Verify its settings and try again.</string>
     <string name="setup_store_failure">Couldn’t save this account on the phone.</string>
     <string name="notify_system_settings">Enable notifications in Android settings</string>
+    <string name="mail_sync_sign_in">Sign-in rejected. Check your account settings.</string>
+    <string name="mail_sync_security">Couldn’t securely connect to the mail server.</string>
+    <string name="mail_sync_network">Couldn’t reach the mail server. Check your connection.</string>
+    <string name="mail_sync_folder">This folder is no longer available.</string>
+    <string name="mail_sync_server">Couldn’t sync mail. Try refreshing.</string>
+    <string name="list_cached_failure_fmt">%1$s Showing saved mail.</string>
+    <string name="search_cached_failure_fmt">%1$s Found %2$d in saved mail.</string>
 </resources>

@@ -360,7 +360,8 @@ class ComposeActivity : SoftKeyActivity() {
         subject = subjectField.text.toString(), body = bodyField.text.toString(),
         inReplyTo = inReplyTo, refs = references,
         files = attached.map { MailDb.PendingFile(it.file.path, it.name, it.mime) },
-        serverUid = draft?.serverUid ?: -1, serverFolder = draft?.serverFolder ?: ""
+        serverUid = draft?.serverUid ?: -1, serverFolder = draft?.serverFolder ?: "",
+        serverUidValidity = draft?.serverUidValidity ?: 0
     )
 
     /** Keep private persistent copies; a failed save never changes the original draft. */

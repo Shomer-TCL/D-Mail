@@ -29,6 +29,7 @@ import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
 import com.shomer.email.mail.ComposerJournal
+import com.shomer.email.mail.ConnectionFailure
 import com.shomer.email.security.AccountStore
 import com.shomer.email.util.T9
 import com.shomer.email.util.Threads
@@ -246,7 +247,7 @@ class MessageListActivity : SoftKeyActivity() {
                 renderCache(focusFirst = false)
                 showStatus(getString(R.string.search_done_fmt, adapter.itemCount))
             }.onFailure {
-                showStatus(getString(R.string.search_offline_fmt, adapter.itemCount))
+                showStatus(getString(R.string.search_cached_failure_fmt, getString(syncFailure(it)), adapter.itemCount))
             }
         }
     }
@@ -463,8 +464,8 @@ class MessageListActivity : SoftKeyActivity() {
             }.onFailure {
                 pendingLoadOlder = false
                 if (searchQuery == null && t9.isEmpty()) {
-                    if (adapter.itemCount > 0) showStatus(getString(R.string.list_offline_cached))
-                    else showStatus(getString(R.string.list_error, getString(R.string.action_failed)))
+                    val reason = getString(syncFailure(it))
+                    showStatus(if (adapter.itemCount > 0) getString(R.string.list_cached_failure_fmt, reason) else reason)
                 }
             }
         }
@@ -1052,6 +1053,16 @@ class MessageListActivity : SoftKeyActivity() {
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
+
+    private fun syncFailure(error: Throwable): Int =
+        if (error is ImapService.MailboxChanged) R.string.mailbox_changed_refresh
+        else when (ConnectionFailure.from(error)) {
+            ConnectionFailure.SIGN_IN -> R.string.mail_sync_sign_in
+            ConnectionFailure.SECURITY -> R.string.mail_sync_security
+            ConnectionFailure.NETWORK -> R.string.mail_sync_network
+            ConnectionFailure.INBOX -> R.string.mail_sync_folder
+            ConnectionFailure.SERVER -> R.string.mail_sync_server
+        }
 
     private fun showStatus(text: String) {
         status.visibility = View.VISIBLE
