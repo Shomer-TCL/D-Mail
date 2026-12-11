@@ -91,3 +91,24 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   the exact account and folder and make clear it includes unseen-on-screen
   rows. Cancel from the keypad and verify no flags changed. Start Move on
   slow networking, then leave the inbox; no late destination picker should open.
+
+## Reader, draft save, setup, and background status
+
+- Open a synthetic message with oversized text, many MIME parts, and many
+  large inline images. Keep the handset usable and show that some content was
+  omitted. Try repeated Load images, switch messages or view modes during
+  loading, and verify no older image result appears in the new view. Kosher and
+  Plus must retain their existing image restrictions.
+- Save a draft with large local test attachments on slow storage. Verify that
+  Saving is visible, Back cannot silently discard the only recovery copy, and
+  leaving or recreating the activity does not create duplicate drafts. Force a
+  storage failure and reopen the recovery without losing text or attachments.
+- Start an account connection test, then flip closed or back out. No abandoned
+  result should save an account. With a delayed test double, changing inputs
+  after the snapshot invalidates the result. Reopen an account with custom
+  ports on known provider hosts and verify those settings are preserved.
+- Open Settings → Background check status with one working test account and
+  one that needs a new password. Verify each last successful check remains
+  distinct from failures, Android notification blocks, app opt-out, and a
+  successful check that found no new mail. No subject, sender, or server
+  error text should appear in the status history.
