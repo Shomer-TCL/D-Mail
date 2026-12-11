@@ -201,12 +201,19 @@ class ImapService(
             }
             if (upper < lower) return@withObservedFolder Page(emptyList(), total, null, validity, stamp)
             val range = lower..upper
-            val messages = folder.getMessagesByUID(lower, upper)
-            // A failed/partial fetch must not be interpreted as deletion.
-            check(messages.size <= size && messages.all { it != null }) { "Mailbox changed during paging" }
+            // JavaMail's range API silently omits UIDs it could not map to
+            // Message objects. Keep the actual tagged-OK protocol membership
+            // separate, then require one validated envelope per returned UID.
+            val live = folder.doCommand { it.fetchSequenceNumbers(lower, upper) } as LongArray
+            val liveSet = live.toSet()
+            check(live.size <= size && liveSet.size == live.size && liveSet.all { it in range }) {
+                "Mailbox changed during paging"
+            }
+            val messages = if (live.isEmpty()) emptyArray() else folder.getMessagesByUID(live)
+            check(messages.size == live.size && messages.all { it != null }) { "Mailbox changed during paging" }
             if (messages.isNotEmpty()) folder.fetch(messages, envelopeProfile())
             val envelopes = messages.map { toEnvelope(folder, it, stamp) }.sortedByDescending { it.uid }
-            check(envelopes.all { it.uid in range } && envelopes.map { it.uid }.distinct().size == envelopes.size)
+            check(envelopes.map { it.uid }.toSet() == liveSet) { "Mailbox changed during paging" }
             Page(envelopes, total, lower.takeIf { start > 1 }, validity, stamp, verifiedRange = range)
         }
 
