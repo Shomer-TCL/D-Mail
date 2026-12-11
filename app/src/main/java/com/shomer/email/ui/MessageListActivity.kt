@@ -927,6 +927,7 @@ class MessageListActivity : SoftKeyActivity() {
         val accountId = account.id
         lifecycleScope.launch {
             val counts = withContext(Dispatchers.IO) { com.shomer.email.mail.SentCopy.status(ctx, accountId) }
+            if (isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
             val detail = listOfNotNull(
                 getString(R.string.sent_copy_pending_fmt, counts.pending).takeIf { counts.pending > 0 },
                 getString(R.string.sent_copy_failed_fmt, counts.failed).takeIf { counts.failed > 0 },
@@ -943,6 +944,11 @@ class MessageListActivity : SoftKeyActivity() {
                     Toast.makeText(this@MessageListActivity,
                         if (scheduled) R.string.sent_copy_retry_queued else R.string.action_failed,
                         Toast.LENGTH_SHORT).show()
+                }
+            }
+            if (counts.failed + counts.pending > 0) {
+                dialog.setNeutralButton(R.string.sent_manage_copies) { _, _ ->
+                    SentCopyRecovery.show(this@MessageListActivity, accountId)
                 }
             }
             dialog.show()
