@@ -73,6 +73,10 @@ object Notifier {
         return true
     }
 
+    fun cancelAccount(context: Context, accountId: String) {
+        NotificationManagerCompat.from(context).cancel(accountId, 0)
+    }
+
     /** Post one notification per account summarizing its new messages. */
     @SuppressLint("MissingPermission") // canPost also checks runtime and channel settings.
     fun notifyNewMail(context: Context, account: MailAccount, messages: List<ImapService.Envelope>): Boolean {

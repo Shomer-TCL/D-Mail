@@ -118,10 +118,14 @@ class MessageListActivity : SoftKeyActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val loaded = AccountStore.get(this, intent.getStringExtra(EXTRA_ACCOUNT_ID))
-            ?: AccountStore.list(this).firstOrNull()
+        val explicitAccount = intent.getStringExtra(EXTRA_ACCOUNT_ID)
+        val loaded = if (intent.hasExtra(EXTRA_ACCOUNT_ID)) AccountStore.get(this, explicitAccount)
+            else AccountStore.list(this).firstOrNull()
         if (loaded == null) {
-            startActivity(Intent(this, SetupActivity::class.java))
+            if (intent.hasExtra(EXTRA_ACCOUNT_ID)) {
+                Toast.makeText(this, R.string.inbox_account_removed, Toast.LENGTH_LONG).show()
+                explicitAccount?.let { com.shomer.email.notify.Notifier.cancelAccount(this, it) }
+            } else startActivity(Intent(this, SetupActivity::class.java))
             finish()
             return
         }
@@ -172,6 +176,12 @@ class MessageListActivity : SoftKeyActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!::account.isInitialized || isFinishing) return
+        if (AccountStore.get(this, account.id) == null) {
+            Toast.makeText(this, R.string.inbox_account_removed, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         renderCache(focusFirst = false)
         scheduleAutoRefresh()
         // Anything left in the Outbox goes as soon as there is a network.
