@@ -53,3 +53,41 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   acknowledgement and unavailable exact deletion. Check local text stays
   intact and Draft sync makes the server state visible; retry must not blindly
   duplicate an unconfirmed APPEND.
+
+## Third and fourth passes
+
+- Search a synthetic IMAP server that returns NO or BAD for SEARCH. Cached
+  matches must remain clearly labeled. Verify no client-side BODY or attachment
+  fetch starts; successful server search only retrieves matching envelopes.
+- Seed two separate mail threads with identical subjects but unrelated
+  Message-IDs. Hold OK on either: actions must never include the other thread.
+  Keep a real In-Reply-To/References thread grouped, even with subject edits.
+- Remove an account first with a local draft, recovered edit or pending send,
+  then while Sent filing is still pending. Check that the app reports what's
+  blocking removal instead of deleting the unsent mail. Check another account
+  remains untouched. Tap an old notification for the removed account; no other
+  account's inbox should open.
+- Reorder accounts while unread counts are delayed. Return to the chooser and
+  confirm focus and the eventual count both belong to the same account.
+- On a recording-enabled edition, tap OK briefly with microphone permission
+  off: no prompt. Hold OK, cancel or close the flip, then reopen: no voice note
+  is attached. Hold beyond 30 seconds and verify recording stops. Test a normal
+  matching hold and release; verify one playable attachment.
+- Open Actions → Message details without a touchscreen. Check the actual
+  sender and routing headers, full recipient fields, and account. In Kosher
+  and Plus, arrow past the reader date without landing on an inactive action.
+- Leave the Actions menu open as automatic mark-as-read finishes, then choose
+  the visible mark action. It should do what it said, without reversing it.
+  With offline, bad sign-in and server-deleted mail, check distinct body
+  messages and an actionable Retry when applicable. In Pro/Max, switch View
+  mode in Actions and check both the rendered body and header label.
+- On slow attachment downloads, repeat Open/Save, then leave the reader.
+  No stale chooser should open, no simultaneous duplicate save should start,
+  and successful Save should identify the published filename.
+- Open a mailto link with encoded address and body, and check the draft (not
+  the Outbox) receives what you reviewed. Reject unsupported or malformed
+  recipient headers instead of opening a deceptively different draft.
+- In a filtered inbox, choose Mark all read. The confirmation should name
+  the exact account and folder and make clear it includes unseen-on-screen
+  rows. Cancel from the keypad and verify no flags changed. Start Move on
+  slow networking, then leave the inbox; no late destination picker should open.
