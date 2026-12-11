@@ -40,7 +40,7 @@ object BodyExtractor {
 
     fun extract(part: Part): Extracted {
         val out = Extracted()
-        runCatching { traverse(part, out, seekIndex = -1, seekCid = null, counter = intArrayOf(0)) }
+        traverse(part, out, seekIndex = -1, seekCid = null, counter = intArrayOf(0))
         return out
     }
 
@@ -67,8 +67,8 @@ object BodyExtractor {
      * Blocked-part numbering is identical in every mode by construction.
      */
     private fun traverse(part: Part, out: Extracted?, seekIndex: Int, seekCid: String?, counter: IntArray): Part? {
-        val disposition = runCatching { part.disposition }.getOrElse { return null }
-        val filename = runCatching { part.fileName }.getOrElse { return null }
+        val disposition = part.disposition
+        val filename = part.fileName
         // Some senders omit Content-Disposition and set only a filename.
         // Explicit/named multipart attachments are opaque too: don't traverse
         // their children and accidentally fetch an attached text body.
@@ -77,19 +77,17 @@ object BodyExtractor {
         when {
             part.isMimeType("multipart/*") && !isAttachment -> {
                 // Structure only — this does not pull part bodies over IMAP.
-                val mp = part.content as? Multipart ?: return null
+                val mp = part.content as? Multipart ?: error("Message structure unavailable")
                 for (i in 0 until mp.count) {
-                    val hit = runCatching {
-                        traverse(mp.getBodyPart(i), out, seekIndex, seekCid, counter)
-                    }.getOrNull()
+                    val hit = traverse(mp.getBodyPart(i), out, seekIndex, seekCid, counter)
                     if (hit != null) return hit
                 }
             }
             part.isMimeType("text/plain") && !isAttachment -> {
-                if (out != null && out.plain == null) out.plain = part.content as? String
+                if (out != null && out.plain == null) out.plain = part.content as? String ?: error("Text body unavailable")
             }
             part.isMimeType("text/html") && !isAttachment -> {
-                if (out != null && out.html == null) out.html = part.content as? String
+                if (out != null && out.html == null) out.html = part.content as? String ?: error("HTML body unavailable")
             }
             else -> {
                 val idx = counter[0]++

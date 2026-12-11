@@ -34,6 +34,7 @@ class ComposeActivity : SoftKeyActivity() {
     companion object {
         const val EXTRA_ACCOUNT_ID = "accountId"
         const val EXTRA_TO = "to"
+        const val EXTRA_CC = "cc"
         const val EXTRA_SUBJECT = "subject"
         const val EXTRA_BODY = "body"
         const val EXTRA_IN_REPLY_TO = "inReplyTo"
@@ -111,11 +112,11 @@ class ComposeActivity : SoftKeyActivity() {
         val d = if (draftId > 0) MailDb.get(this).pending(PendingMail.DRAFTS, draftId) else null
         draft = d
         to.setText(d?.to ?: intent.getStringExtra(EXTRA_TO) ?: "")
+        cc.setText(d?.cc ?: intent.getStringExtra(EXTRA_CC) ?: "")
         subject.setText(d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT) ?: "")
         val given = intent.getStringExtra(EXTRA_BODY) ?: ""
         val sig = Settings.signature(this, account.id)
         if (d != null) {
-            cc.setText(d.cc)
             body.setText(d.body)
             inReplyTo = d.inReplyTo
             references = d.refs

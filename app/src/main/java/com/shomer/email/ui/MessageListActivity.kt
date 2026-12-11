@@ -16,6 +16,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.doOnNextLayout
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -25,7 +26,6 @@ import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
-import com.shomer.email.mail.MailText
 import com.shomer.email.mail.PendingMail
 import com.shomer.email.security.AccountStore
 import com.shomer.email.util.T9
@@ -647,6 +647,7 @@ class MessageListActivity : SoftKeyActivity() {
             AlertDialog.Builder(this@MessageListActivity)
                 .setTitle(R.string.folders_title)
                 .setItems(folders.toTypedArray()) { _, which ->
+                    ++composeRequest
                     folder = folders[which]
                     openThread = null
                     searchQuery = null
@@ -699,6 +700,7 @@ class MessageListActivity : SoftKeyActivity() {
             if (msg.seen) getString(R.string.action_mark_unread) else getString(R.string.action_mark_read),
             if (msg.flagged) getString(R.string.action_unstar) else getString(R.string.action_star),
             getString(R.string.action_reply),
+            getString(R.string.action_reply_all),
             getString(R.string.action_forward),
             getString(R.string.action_move),
             getString(R.string.action_trash),
@@ -711,12 +713,13 @@ class MessageListActivity : SoftKeyActivity() {
                 when (which) {
                     0 -> toggleSeen(msg.uid, !msg.seen)
                     1 -> toggleFlag(msg.uid, !msg.flagged)
-                    2 -> replyTo(msg.uid)
-                    3 -> forward(msg.uid)
-                    4 -> moveDialog(msg.uid)
-                    5 -> moveToTrash(msg.uid)
-                    6 -> confirmDeletePermanent(msg.uid)
-                    7 -> startSelect(msg)
+                    2 -> replyTo(msg)
+                    3 -> replyTo(msg, all = true)
+                    4 -> forward(msg)
+                    5 -> moveDialog(msg.uid)
+                    6 -> moveToTrash(msg.uid)
+                    7 -> confirmDeletePermanent(msg.uid)
+                    8 -> startSelect(msg)
                 }
             }
             .show()
@@ -886,66 +889,30 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
-    /** Body from cache or network, then hand off to the composer builder. */
-    private fun withBody(uid: Long, block: (MailDb.CachedMessage) -> Unit) {
-        val cached = db.message(account.id, folder, uid)
-        if (cached != null && cached.bodyFetched) {
-            block(cached)
-            return
-        }
-        showStatus(getString(R.string.list_loading))
+    private var composeRequest = 0L
+
+    private fun withBody(source: MailDb.CachedMessage, replying: Boolean, block: (MailDb.CachedMessage) -> Unit) {
+        if (source.folder != folder) return
+        val request = ++composeRequest
+        val loadingBody = MessageComposeActions.needsFetch(source, replying)
+        if (loadingBody) showStatus(getString(R.string.list_loading))
         lifecycleScope.launch {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    ImapService(account, folder).fetchMessage(uid, markSeen = false)?.let { full ->
-                        db.saveBody(
-                            account.id, folder, uid,
-                            full.body.plain, full.body.html, full.body.blockedParts,
-                            com.shomer.email.attach.AttachmentOps
-                                .metasToJson(full.body.attachments)
-                        )
-                    }
-                }
+            val message = withContext(Dispatchers.IO) {
+                runCatching { MessageComposeActions.loadSource(db, account, source, replying) }.getOrNull()
             }
-            hideStatus()
-            db.message(account.id, folder, uid)?.let(block)
+            if (request != composeRequest || source.folder != folder ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+            if (loadingBody) hideStatus()
+            if (message == null) MessageComposeActions.unavailable(this@MessageListActivity) else block(message)
         }
     }
 
-    private fun bodyText(msg: MailDb.CachedMessage): String =
-        msg.bodyPlain ?: msg.bodyHtml?.let { MailText.htmlToPlain(it) } ?: ""
-
-    private fun replyTo(uid: Long) {
-        withBody(uid) { msg ->
-            val quoted = bodyText(msg).lines().joinToString("\n") { "> $it" }
-            startActivity(
-                Intent(this, ComposeActivity::class.java)
-                    .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
-                    .putExtra(ComposeActivity.EXTRA_TO, msg.fromEmail)
-                    .putExtra(
-                        ComposeActivity.EXTRA_SUBJECT,
-                        if (msg.subject.startsWith("Re:", true)) msg.subject else "Re: ${msg.subject}"
-                    )
-                    .putExtra(ComposeActivity.EXTRA_BODY, "\n\n$quoted")
-                    .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, msg.messageId)
-                    .putExtra(ComposeActivity.EXTRA_REFERENCES, (msg.refs + " " + msg.messageId).trim())
-            )
-        }
+    private fun replyTo(source: MailDb.CachedMessage, all: Boolean = false) {
+        withBody(source, replying = true) { MessageComposeActions.reply(this, account, it, all) }
     }
 
-    private fun forward(uid: Long) {
-        withBody(uid) { msg ->
-            val header = getString(R.string.forward_header, msg.fromName, msg.fromEmail, msg.subject)
-            startActivity(
-                Intent(this, ComposeActivity::class.java)
-                    .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
-                    .putExtra(
-                        ComposeActivity.EXTRA_SUBJECT,
-                        if (msg.subject.startsWith("Fwd:", true)) msg.subject else "Fwd: ${msg.subject}"
-                    )
-                    .putExtra(ComposeActivity.EXTRA_BODY, "\n\n$header\n\n${bodyText(msg)}")
-            )
-        }
+    private fun forward(source: MailDb.CachedMessage) {
+        withBody(source, replying = false) { MessageComposeActions.forward(this, account, it) }
     }
 
     private fun moveDialog(uid: Long) {

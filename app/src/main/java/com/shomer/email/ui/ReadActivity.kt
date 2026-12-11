@@ -12,6 +12,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.shomer.email.FlavorConfig
 import com.shomer.email.R
@@ -635,39 +636,27 @@ class ReadActivity : SoftKeyActivity() {
         }
     }
 
-    private fun bodyText(msg: MailDb.CachedMessage): String =
-        msg.bodyPlain ?: msg.bodyHtml?.let { MailText.htmlToPlain(it) } ?: ""
+    private var composeRequest = 0L
 
-    private fun reply() {
-        val msg = current() ?: return
-        val quoted = bodyText(msg).lines().joinToString("\n") { "> $it" }
-        startActivity(
-            Intent(this, ComposeActivity::class.java)
-                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
-                .putExtra(ComposeActivity.EXTRA_TO, msg.fromEmail)
-                .putExtra(
-                    ComposeActivity.EXTRA_SUBJECT,
-                    if (msg.subject.startsWith("Re:", true)) msg.subject else "Re: ${msg.subject}"
-                )
-                .putExtra(ComposeActivity.EXTRA_BODY, "\n\n$quoted")
-                    .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, msg.messageId)
-                    .putExtra(ComposeActivity.EXTRA_REFERENCES, (msg.refs + " " + msg.messageId).trim())
-        )
+    private fun loadForCompose(replying: Boolean, action: (MailDb.CachedMessage) -> Unit) {
+        val source = current() ?: return MessageComposeActions.unavailable(this)
+        val token = messageScope.token
+        val request = ++composeRequest
+        lifecycleScope.launch {
+            val message = withContext(Dispatchers.IO) {
+                runCatching { MessageComposeActions.loadSource(db, account, source, replying) }.getOrNull()
+            }
+            if (request != composeRequest || !messageScope.isCurrent(token) ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+            if (message == null) MessageComposeActions.unavailable(this@ReadActivity) else action(message)
+        }
     }
 
-    private fun forward() {
-        val msg = current() ?: return
-        val header = getString(R.string.forward_header, msg.fromName, msg.fromEmail, msg.subject)
-        startActivity(
-            Intent(this, ComposeActivity::class.java)
-                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
-                .putExtra(
-                    ComposeActivity.EXTRA_SUBJECT,
-                    if (msg.subject.startsWith("Fwd:", true)) msg.subject else "Fwd: ${msg.subject}"
-                )
-                .putExtra(ComposeActivity.EXTRA_BODY, "\n\n$header\n\n${bodyText(msg)}")
-        )
-    }
+    private fun reply(all: Boolean = false) =
+        loadForCompose(replying = true) { MessageComposeActions.reply(this, account, it, all) }
+
+    private fun forward() =
+        loadForCompose(replying = false) { MessageComposeActions.forward(this, account, it) }
 
     /** Delete = move to Trash when the server has one, else confirm permanent delete. */
     private fun deleteCurrent() {
