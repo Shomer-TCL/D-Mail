@@ -492,8 +492,9 @@ class ImapService(
      * themselves; a second copy would show twice in the thread). Gmail is
      * known by the host name, or by the server announcing X-GM-EXT-1 (which
      * also catches Workspace accounts on their own domain). Before appending,
-     * the Sent folder is searched for the mail's Message-ID, so a retry can
-     * never leave two copies.
+     * the Sent folder is searched for the mail's Message-ID. Retire the
+     * staged local copy only after APPEND succeeds or the exact header of a
+     * live Sent message is confirmed. An ambiguous lookup stays recoverable.
      */
     fun appendSent(raw: ByteArray): SentCopy = appendSent(raw.inputStream())
 
@@ -506,10 +507,29 @@ class ImapService(
         val folder = store.getFolder(name) as IMAPFolder
         folder.open(Folder.READ_WRITE)
         try {
-            val mid = msg.messageID
-            if (!mid.isNullOrBlank() &&
-                folder.search(javax.mail.search.HeaderTerm("Message-ID", mid)).isNotEmpty()
-            ) return@withStore SentCopy.ALREADY_THERE
+            val mid = SentMessageIdentity.expected(msg.getHeader("Message-ID"))
+                ?: throw java.io.IOException("Could not identify the staged Sent copy")
+            // UID SEARCH is server-only. HEADER searches by substring, so
+            // resolve exact UIDs and retrieve headers before deciding.
+            val search = folder.doCommand {
+                ServerSearch.run(it, javax.mail.search.HeaderTerm("Message-ID", mid), UidPaging.MAX_SEARCH_HITS)
+            } as ServerSearch.Result
+            val hits = if (search.newest.isEmpty()) emptyArray() else
+                folder.getMessagesByUID(search.newest).filterNotNull().toTypedArray()
+            if (hits.isNotEmpty()) folder.fetch(hits, FetchProfile().apply {
+                add(UIDFolder.FetchProfileItem.UID)
+                add(FetchProfile.Item.FLAGS)
+                add("Message-ID")
+            })
+            val candidates = hits.map {
+                SentMessageIdentity.Candidate(folder.getUID(it), it.getHeader("Message-ID").orEmpty().toList(),
+                    it.isSet(Flags.Flag.DELETED))
+            }
+            when (SentMessageIdentity.check(mid, search.newest, search.truncated, candidates)) {
+                SentMessageIdentity.Result.PRESENT -> return@withStore SentCopy.ALREADY_THERE
+                SentMessageIdentity.Result.ABSENT -> Unit
+                SentMessageIdentity.Result.UNVERIFIED -> throw java.io.IOException("Could not verify a Sent copy")
+            }
             msg.setFlag(Flags.Flag.SEEN, true)
             folder.appendMessages(arrayOf(msg))
             SentCopy.SAVED
