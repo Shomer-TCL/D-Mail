@@ -27,6 +27,7 @@ import com.shomer.email.db.MailDb
 import com.shomer.email.mail.PendingMail
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ComposerJournal
+import com.shomer.email.mail.ComposerDraftSave
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.SmtpService
 import com.shomer.email.security.AccountStore
@@ -56,7 +57,7 @@ class ComposeActivity : SoftKeyActivity() {
         /** Reopen a saved draft (MailDb "drafts" row id). */
         const val EXTRA_DRAFT_ID = "draftId"
         internal const val EXTRA_RECOVERY_ID = "composerRecoveryId"
-        private const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
+        private const val MAX_TOTAL_BYTES = ComposerDraftSave.MAX_BYTES
     }
 
     private data class Attached(val name: String, val mime: String, val file: File, val size: Long)
@@ -70,6 +71,7 @@ class ComposeActivity : SoftKeyActivity() {
     private lateinit var bodyField: EditText
     /** The draft being edited, if any. */
     private var draft: MailDb.Pending? = null
+    private var originalDraftMatches = true
     private var inReplyTo = ""
     private var references = ""
     /** Hold OK in the message body = voice note (attachment flavors only). */
@@ -89,6 +91,9 @@ class ComposeActivity : SoftKeyActivity() {
     private val saveRecovery = Runnable { writeRecovery() }
     private var importJob: Job? = null
     private var sendConfirmation: AlertDialog? = null
+    private var draftSaveDialog: AlertDialog? = null
+    private var savingDraft = false
+    private val editorBusy get() = savingDraft || queueing
     override val leftSoftKeyOnRelease = true
     private val fields get() = listOf(toField, ccField, subjectField, bodyField)
 
@@ -111,12 +116,17 @@ class ComposeActivity : SoftKeyActivity() {
         super.onCreate(savedInstanceState)
         journal = ComposerJournal(this)
         val requested = savedInstanceState?.getString(EXTRA_RECOVERY_ID) ?: intent.getStringExtra(EXTRA_RECOVERY_ID)
-        if (requested != null && MailDb.get(this).hasQueuedComposer(requested)) {
+        val existingSave = requested?.let(ComposerDraftSave::active)
+        if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
             journal.remove(requested)
             finish()
             return
         }
-        val recovered = requested?.let(journal::get)
+        val recovered = existingSave?.edit ?: requested?.let(journal::get)
+        if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
+            finish()
+            return
+        }
         if (intent.hasExtra(EXTRA_RECOVERY_ID) && recovered == null) {
             Toast.makeText(this, R.string.draft_unavailable, Toast.LENGTH_SHORT).show()
             finish()
@@ -125,7 +135,7 @@ class ComposeActivity : SoftKeyActivity() {
         recoveryId = recovered?.key ?: ComposerJournal.newKey()
         val draftId = recovered?.draft?.id ?: intent.getLongExtra(EXTRA_DRAFT_ID, 0L)
         val saved = draftId.takeIf { it > 0L }?.let { MailDb.get(this).pending(PendingMail.DRAFTS, it) }
-        if (draftId > 0L && saved == null) {
+        if (draftId > 0L && saved == null && recovered == null) {
             Toast.makeText(this, R.string.draft_unavailable, Toast.LENGTH_SHORT).show()
             finish()
             return
@@ -146,6 +156,11 @@ class ComposeActivity : SoftKeyActivity() {
         }
         account = loaded
         draft = saved
+        if (recovered != null && saved != null) {
+            val expectedFields = listOf(saved.to, saved.cc, saved.subject, saved.body)
+            val expectedFiles = if (FlavorConfig.ATTACHMENTS) saved.files.map { it.path } else emptyList()
+            originalDraftMatches = recovered.baseline == editorFingerprint(expectedFields + expectedFiles)
+        }
 
         setContentView(R.layout.activity_compose)
         findViewById<TextView>(R.id.composeTitle).text =
@@ -226,6 +241,7 @@ class ComposeActivity : SoftKeyActivity() {
         }
 
         send.setOnClickListener { confirmSend() }
+        existingSave?.let(::observeDraftSave)
     }
 
     private fun confirmSend() {
@@ -281,7 +297,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (queueing) return true
+        if (editorBusy) return true
         if (FlavorConfig.ATTACHMENTS && holdToRecord.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
     }
@@ -301,6 +317,8 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun onDestroy() {
+        draftSaveDialog?.dismiss()
+        draftSaveDialog = null
         AccountRemoval.closeComposer(this)
         autosave.removeCallbacks(saveRecovery)
         super.onDestroy()
@@ -333,13 +351,13 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun scheduleRecovery() {
-        if (closed) return
+        if (closed || savingDraft) return
         autosave.removeCallbacks(saveRecovery)
         autosave.postDelayed(saveRecovery, 350)
     }
 
     private fun writeRecovery() {
-        if (closed || !::bodyField.isInitialized) return
+        if (closed || savingDraft || !::bodyField.isInitialized) return
         val state = formState()
         if (state == lastJournalState) return
         try {
@@ -355,7 +373,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun canSendCurrentDraft(): Boolean {
-        if (closed) return false
+        if (closed || editorBusy) return false
         if (importJob?.isActive == true) {
             Toast.makeText(this, R.string.compose_importing, Toast.LENGTH_SHORT).show()
             return false
@@ -377,7 +395,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun attachRecording(file: File, mime: String, name: String) {
-        if (closed || importJob?.isActive == true) { file.delete(); return }
+        if (closed || editorBusy || importJob?.isActive == true) { file.delete(); return }
         val size = file.length()
         if (attached.sumOf { it.size } + size > MAX_TOTAL_BYTES) {
             file.delete()
@@ -405,9 +423,12 @@ class ComposeActivity : SoftKeyActivity() {
 
     // ---- Drafts and Outbox ----
 
-    private fun formState(): String {
+    private fun formState(): String =
+        editorFingerprint(fields.map { it.text.toString() } + attached.map { it.file.path })
+
+    private fun editorFingerprint(values: List<String>): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
-        (fields.map { it.text.toString() } + attached.map { it.file.path }).forEach {
+        values.forEach {
             val bytes = it.toByteArray(Charsets.UTF_8)
             digest.update(bytes.size.toString().toByteArray(Charsets.US_ASCII))
             digest.update(0.toByte())
@@ -426,50 +447,51 @@ class ComposeActivity : SoftKeyActivity() {
         serverUidValidity = draft?.serverUidValidity ?: 0
     )
 
-    /** Keep private persistent copies; a failed save never changes the original draft. */
-    private fun currentPending(): MailDb.Pending {
-        val p = snapshot()
-        val copied = mutableListOf<File>()
-        return try {
-            p.copy(files = p.files.map { file ->
-                val src = File(file.path)
-                if (!src.isFile) file else {
-                    val kept = PendingMail.keep(this, src)
-                    if (kept != src) copied.add(kept)
-                    file.copy(path = kept.path)
-                }
-            })
-        } catch (e: Exception) {
-            copied.forEach { it.delete() }
-            throw e
-        }
+    private fun saveDraft() {
+        if (closed || editorBusy || importJob?.isActive == true) return
+        holdToRecord.cancel()
+        autosave.removeCallbacks(saveRecovery)
+        val edit = ComposerJournal.Edit(recoveryId, startState, snapshot())
+        observeDraftSave(ComposerDraftSave.start(applicationContext, edit, attached.map { it.size },
+            draft.takeIf { originalDraftMatches }))
     }
 
-    private fun saveDraft() {
-        if (importJob?.isActive == true) return
-        val db = MailDb.get(this)
-        val old = draft?.let { db.pending(PendingMail.DRAFTS, it.id) }
-        if (draft != null && old == null) {
-            Toast.makeText(this, R.string.draft_unavailable, Toast.LENGTH_SHORT).show()
-            return
+    private fun observeDraftSave(operation: ComposerDraftSave.Operation) {
+        val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
+            findViewById(R.id.sendButton), findViewById(R.id.attachButton),
+            findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
+        val enabled = controls.map { it.isEnabled }
+        savingDraft = true
+        controls.forEach { it.isEnabled = false }
+        // Visible even when Back was pressed while the bottom of a long message was in view.
+        draftSaveDialog = AlertDialog.Builder(this)
+            .setMessage(R.string.draft_saving_local)
+            .setCancelable(false)
+            .show()
+        lifecycleScope.launch {
+            val result = operation.result.await()
+            draftSaveDialog?.dismiss()
+            draftSaveDialog = null
+            savingDraft = false
+            when (result) {
+                is ComposerDraftSave.Outcome.Saved -> {
+                    Toast.makeText(this@ComposeActivity,
+                        if (result.separately) R.string.draft_saved_separately else R.string.draft_saved,
+                        Toast.LENGTH_LONG).show()
+                    // The worker has already retired the journal off the UI thread.
+                    closed = true
+                    finish()
+                }
+                else -> {
+                    controls.zip(enabled).forEach { (view, wasEnabled) -> view.isEnabled = wasEnabled }
+                    Toast.makeText(this@ComposeActivity, when (result) {
+                        ComposerDraftSave.Outcome.MissingAttachment -> R.string.compose_missing_attachment
+                        ComposerDraftSave.Outcome.TooLarge -> R.string.compose_too_big
+                        else -> R.string.draft_recovery_failed
+                    }, Toast.LENGTH_LONG).show()
+                }
+            }
         }
-        val p = runCatching { currentPending() }.getOrElse {
-            Toast.makeText(this, R.string.draft_recovery_failed, Toast.LENGTH_LONG).show()
-            return
-        }
-        val id = runCatching { db.savePending(PendingMail.DRAFTS, p) }.getOrDefault(-1)
-        val retained = (if (id > 0) p.files else old?.files.orEmpty()).map { it.path }.toSet()
-        val cleanup = if (id > 0) old else p
-        if (cleanup != null) runCatching {
-            PendingMail.deleteFiles(this, cleanup.copy(files = cleanup.files.filterNot { it.path in retained }))
-        }
-        if (id <= 0) {
-            Toast.makeText(this, R.string.draft_recovery_failed, Toast.LENGTH_LONG).show()
-            return
-        }
-        if (p.files.all { File(it.path).isFile }) runCatching { PendingMail.syncDraft(this, id) }
-        Toast.makeText(this, R.string.draft_saved, Toast.LENGTH_SHORT).show()
-        closeComposer()
     }
 
     private var queueing = false
@@ -521,7 +543,7 @@ class ComposeActivity : SoftKeyActivity() {
 
     @Deprecated("Back on the keypad")
     override fun onBackPressed() {
-        if (queueing) return
+        if (editorBusy) return
         if (!::bodyField.isInitialized) { finish(); return }
         if (importJob?.isActive == true) {
             importJob?.cancel()
@@ -543,6 +565,7 @@ class ComposeActivity : SoftKeyActivity() {
                     getString(R.string.compose_keep_editing)
                 )
             ) { _, which ->
+                if (editorBusy) return@setItems
                 when (which) {
                     0 -> saveDraft()
                     1 -> closeComposer()
@@ -553,6 +576,7 @@ class ComposeActivity : SoftKeyActivity() {
 
     /** Phone contacts -> T9 picker -> append "Name <addr>" to the field. */
     private fun pickContact(field: EditText, title: String) {
+        if (closed || editorBusy) return
         if (!ContactEmails.hasPermission(this)) {
             requestPermissions(arrayOf(android.Manifest.permission.READ_CONTACTS), 73)
             Toast.makeText(this, R.string.contacts_need_permission, Toast.LENGTH_LONG).show()
@@ -560,11 +584,13 @@ class ComposeActivity : SoftKeyActivity() {
         }
         lifecycleScope.launch {
             val all = withContext(Dispatchers.IO) { ContactEmails.all(this@ComposeActivity) }
+            if (closed || editorBusy) return@launch
             if (all.isEmpty()) {
                 Toast.makeText(this@ComposeActivity, R.string.contacts_none, Toast.LENGTH_LONG).show()
                 return@launch
             }
             ContactPickerDialog.show(this@ComposeActivity, title, all) { e ->
+                if (closed || editorBusy) return@show
                 val addr = if (e.name.isBlank() || e.name == e.email) e.email
                 else "\"" + e.name.replace("\"", "") + "\" <" + e.email + ">"
                 val cur = field.text.toString().trim().trimEnd(',')
@@ -586,7 +612,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun importUris(uris: List<Uri>) {
-        if (!FlavorConfig.ATTACHMENTS || closed || uris.isEmpty() || importJob?.isActive == true) return
+        if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || uris.isEmpty() || importJob?.isActive == true) return
         val safe = uris.distinct().filter { it.scheme == "content" }.take(32)
         importJob = lifecycleScope.launch {
             for (uri in safe) {
@@ -628,7 +654,7 @@ class ComposeActivity : SoftKeyActivity() {
 
     /** Pick where to pick from: the system picker, or any installed file app. */
     private fun attachSourceDialog() {
-        if (!FlavorConfig.ATTACHMENTS || closed || importJob?.isActive == true) return
+        if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true) return
         AlertDialog.Builder(this)
             .setTitle(R.string.attach_source_title)
             .setItems(
@@ -673,11 +699,12 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun removeDialog() {
-        if (attached.isEmpty() || importJob?.isActive == true) return
+        if (closed || editorBusy || attached.isEmpty() || importJob?.isActive == true) return
         val names = attached.map { "${it.name} (${AttachmentOps.sizeLabel(it.size.toInt())})" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.compose_remove_title)
             .setItems(names) { _, which ->
+                if (closed || editorBusy || which !in attached.indices) return@setItems
                 attached.removeAt(which)
                 // A saved draft may still own these bytes, so never unlink from the editor.
                 refreshAttachedLabel()

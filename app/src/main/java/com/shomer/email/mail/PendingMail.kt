@@ -198,10 +198,11 @@ object PendingMail {
     }
 
     /** Throw a draft away: row, files and server copy. */
-    fun discardDraft(ctx: Context, p: MailDb.Pending) {
-        val current = MailDb.get(ctx).removeDraft(p.id) ?: return
-        deleteFiles(ctx, current)
-        deleteServerDraft(ctx, current.accountId, current.serverFolder, current.serverUid, current.serverUidValidity)
+    fun discardDraft(ctx: Context, p: MailDb.Pending): Boolean {
+        val current = MailDb.get(ctx).removeDraft(p.id, p) ?: return false
+        runCatching { deleteFiles(ctx, current) }
+        runCatching { deleteServerDraft(ctx, current.accountId, current.serverFolder, current.serverUid, current.serverUidValidity) }
+        return true
         runCatching { syncDraft(ctx, current.id) }
     }
 }

@@ -35,12 +35,20 @@ internal object AccountRemoval {
     }
 
     @Synchronized
+    fun saveDraft(context: Context, pending: MailDb.Pending, expected: MailDb.Pending?, token: String): MailDb.DraftCommit {
+        check(AccountStore.get(context, pending.accountId) != null) { "Draft account unavailable" }
+        return MailDb.get(context).commitComposerDraft(pending, expected, token)
+    }
+
+    @Synchronized
     fun tryRemove(context: Context, id: String): Result = try {
         val db = MailDb.get(context)
         val (drafts, outbox) = db.unsentCounts(id)
-        // A queued journal record is only a stale recovery copy, not an alternate draft.
-        val recovered = ComposerJournal(context).list(id).count { !db.hasQueuedComposer(it.key) }
-        val blockers = Result.Blocked(drafts, outbox, recovered, composers.values.count { it == id },
+        // A transactionally finished journal record is only a stale recovery copy.
+        val recovered = ComposerJournal(context).list(id).count { !db.hasFinishedComposer(it.key) }
+        val openComposers = composers.values.count { it == id }
+        val blockers = Result.Blocked(drafts, outbox, recovered,
+            if (openComposers == 0 && ComposerDraftSave.hasActiveSave(id)) 1 else openComposers,
             SentCopy.count(context, id))
         if (blockers.hasWork) blockers
         else {

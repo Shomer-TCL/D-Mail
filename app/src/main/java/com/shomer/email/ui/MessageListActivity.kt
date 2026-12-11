@@ -682,14 +682,12 @@ class MessageListActivity : SoftKeyActivity() {
         return "$subj\n$to"
     }
 
-    private fun recoverableDrafts(saved: List<MailDb.Pending>): List<ComposerJournal.Edit> {
-        val ids = saved.map { it.id }.toSet()
-        return ComposerJournal(this).list(account.id).filter { (it.draft.id == 0L || it.draft.id in ids) && !db.hasQueuedComposer(it.key) }
-    }
+    private fun recoverableDrafts(): List<ComposerJournal.Edit> =
+        ComposerJournal(this).list(account.id).filter { !db.hasFinishedComposer(it.key) }
 
     private fun draftsList() {
         val drafts = db.pendingList(PendingMail.DRAFTS, account.id)
-        val recent = recoverableDrafts(drafts)
+        val recent = recoverableDrafts()
         if (drafts.isEmpty() && recent.isEmpty()) {
             Toast.makeText(this, R.string.drafts_none, Toast.LENGTH_LONG).show()
             return
@@ -707,7 +705,14 @@ class MessageListActivity : SoftKeyActivity() {
                                 .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
                                 .putExtra(ComposeActivity.EXTRA_RECOVERY_ID, recovery.key))
                             else AlertDialog.Builder(this).setMessage(R.string.draft_delete_confirm)
-                                .setPositiveButton(android.R.string.ok) { _, _ -> ComposerJournal(this).remove(recovery.key) }
+                                .setPositiveButton(android.R.string.ok) { _, _ ->
+                                    val journal = ComposerJournal(this)
+                                    val recorded = journal.get(recovery.key)
+                                    if (com.shomer.email.mail.ComposerDraftSave.active(recovery.key) == null &&
+                                        recorded?.draft?.copy(updatedMillis = 0) == recovery.draft.copy(updatedMillis = 0)) {
+                                        journal.remove(recovery.key)
+                                    } else Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_SHORT).show()
+                                }
                                 .setNegativeButton(android.R.string.cancel, null).show()
                         }
                         .setNegativeButton(android.R.string.cancel, null).show()
@@ -721,8 +726,10 @@ class MessageListActivity : SoftKeyActivity() {
                         else AlertDialog.Builder(this)
                             .setMessage(R.string.draft_delete_confirm)
                             .setPositiveButton(android.R.string.ok) { _, _ ->
-                                PendingMail.discardDraft(this, d)
-                                recent.filter { it.draft.id == d.id }.forEach { ComposerJournal(this).remove(it.key) }
+                                if (!PendingMail.discardDraft(this, d)) {
+                                    Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_SHORT).show()
+                                }
+                                // Recovered edits are independent and can still be opened as new drafts.
                             }
                             .setNegativeButton(android.R.string.cancel, null)
                             .show()
@@ -960,7 +967,7 @@ class MessageListActivity : SoftKeyActivity() {
         entries.add(getString(R.string.menu_search) to { searchDialog() })
         if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
         val localDrafts = db.pendingList(PendingMail.DRAFTS, account.id)
-        val nDrafts = localDrafts.size + recoverableDrafts(localDrafts).size
+        val nDrafts = localDrafts.size + recoverableDrafts().size
         val nOut = db.pendingCount(PendingMail.OUTBOX)
         entries.add(getString(R.string.menu_drafts_fmt, nDrafts) to { draftsList() })
         entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })

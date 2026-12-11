@@ -510,11 +510,14 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
-    fun removeDraft(id: Long): Pending? {
+    private fun editorVersion(row: Pending) = row.copy(serverUid = -1, serverFolder = "", serverUidValidity = 0)
+
+    fun removeDraft(id: Long, expected: Pending? = null): Pending? {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val row = pending("drafts", id)
+            val row = pending("drafts", id) ?: return null
+            if (expected != null && editorVersion(row) != editorVersion(expected)) return null
             deletePending("drafts", id)
             db.setTransactionSuccessful()
             return row
@@ -561,6 +564,30 @@ class MailDb internal constructor(context: Context) :
         val db = writableDatabase
         ensureQueuedComposers(db)
         return db.rawQuery("SELECT 1 FROM queued_composers WHERE token=?", arrayOf(token)).use { it.moveToFirst() }
+    }
+
+    fun hasFinishedComposer(token: String): Boolean = hasQueuedComposer(token)
+
+    internal data class DraftCommit(val id: Long, val replaced: Pending?, val savedSeparately: Boolean)
+
+    /** The legacy queued_composers table now records either successful terminal operation.
+     *  Writing the same token twice (recreation/retry) cannot create another draft or send. */
+    internal fun commitComposerDraft(p: Pending, expected: Pending?, token: String): DraftCommit {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            ensureQueuedComposers(db)
+            db.insertOrThrow("queued_composers", null, ContentValues().apply { put("token", token) })
+            val current = p.id.takeIf { it > 0 }?.let { pending("drafts", it) }
+            val replace = current != null && expected != null && expected.accountId == p.accountId && current.accountId == p.accountId &&
+                editorVersion(current) == editorVersion(expected)
+            val id = savePending("drafts", if (replace) p else p.copy(
+                id = 0, serverUid = -1, serverFolder = "", serverUidValidity = 0
+            ))
+            check(id > 0) { "Draft transaction failed" }
+            db.setTransactionSuccessful()
+            return DraftCommit(id, current.takeIf { replace }, p.id > 0 && !replace)
+        } finally { db.endTransaction() }
     }
 
     data class Enqueued(val id: Long, val replaced: Pending?)
