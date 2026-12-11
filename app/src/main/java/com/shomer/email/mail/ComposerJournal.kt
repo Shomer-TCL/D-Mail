@@ -64,6 +64,8 @@ internal class ComposerJournal(context: Context) {
 
     fun remove(key: String) { dir(key).deleteRecursively() }
 
+    class TooLarge : IOException()
+
     companion object {
         private val KEY = Regex("[a-f0-9-]{36}")
         fun newKey(): String = UUID.randomUUID().toString()
@@ -88,6 +90,5 @@ internal class ComposerJournal(context: Context) {
                 written += n
             }
         }
-        class TooLarge : IOException()
     }
 }

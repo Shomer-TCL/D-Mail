@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.widget.EditText
+import android.widget.Button
+import android.widget.TextView
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.MailAccount
@@ -17,6 +19,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Duration
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -72,12 +75,32 @@ class ComposerJournalTest {
         val output = ByteArrayOutputStream()
         assertEquals(20_000L, ComposerJournal.copy(payload.inputStream(), output, 20_000))
         assertArrayEquals(payload, output.toByteArray())
-        assertThrows(ComposerJournal.Companion.TooLarge::class.java) {
+        assertThrows(ComposerJournal.TooLarge::class.java) {
             ComposerJournal.copy(payload.inputStream(), ByteArrayOutputStream(), 19_999)
         }
         assertThrows(IllegalStateException::class.java) {
             ComposerJournal.copy(payload.inputStream(), ByteArrayOutputStream(), 20_000) { error("cancelled") }
         }
+    }
+
+    @Test fun missingAttachmentIsVisibleAndPreventsQueueing() {
+        assumeTrue(FlavorConfig.ATTACHMENTS)
+        val acct = MailAccount("missing-file", "", "missing@example.test", "unset",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        AccountStore.save(ctx, acct)
+        val db = MailDb.get(ctx)
+        val missing = File(PendingMail.dir(ctx), "missing.txt")
+        val id = db.savePending(PendingMail.DRAFTS, MailDb.Pending(accountId = acct.id,
+            to = "recipient@example.test", cc = "", subject = "Test", body = "Test",
+            files = listOf(MailDb.PendingFile(missing.path, missing.name, "text/plain"))))
+        val intent = Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, acct.id)
+            .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)
+        val editor = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+        assertTrue(editor.get().findViewById<TextView>(R.id.attachedLabel).text.toString().contains("missing.txt"))
+        editor.get().findViewById<Button>(R.id.sendButton).performClick()
+        assertTrue(db.pendingList(PendingMail.OUTBOX, acct.id).isEmpty())
+        assertNotNull(db.pending(PendingMail.DRAFTS, id))
+        editor.pause().stop().destroy()
     }
 
     @Test fun externalShareOnlyPassesExplicitTextAndVerifiedReadGrants() {
