@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailcheck_title">Background check status</string>
+    <string name="mailcheck_no_accounts">No mail accounts are set up.</string>
+    <string name="mailcheck_never">Not checked yet. Android schedules checks when connected.</string>
+    <string name="mailcheck_ready">Connected. New mail will be checked from this point onward.</string>
+    <string name="mailcheck_no_new">Checked successfully. No new unread mail.</string>
+    <string name="mailcheck_new">Checked successfully. New mail was found.</string>
+    <string name="mailcheck_catching_up">Checked successfully. Still catching up on older arrivals.</string>
+    <string name="mailcheck_sign_in">Sign-in failed. Check this account’s password in Accounts.</string>
+    <string name="mailcheck_security">Secure connection failed. Check the server settings and phone date.</string>
+    <string name="mailcheck_network">Couldn’t connect. Check the network and incoming server address.</string>
+    <string name="mailcheck_inbox">Inbox wasn’t available. Check the account and incoming server settings.</string>
+    <string name="mailcheck_server">Incoming mail server didn’t complete the check. Try refreshing the inbox.</string>
+    <string name="mailcheck_local">Couldn’t finish saving or posting the check. Check storage and notification settings.</string>
+    <string name="mailcheck_disabled">Notifications are off for this account.</string>
+    <string name="mailcheck_unavailable">Android notifications are unavailable. Check system notification settings.</string>
+    <string name="mailcheck_last_success">Last successful check: %1$s</string>
+    <string name="mailcheck_no_success">No successful background check recorded.</string>
+    <string name="mailcheck_last_attempt">Last attempt: %1$s</string>
+</resources>

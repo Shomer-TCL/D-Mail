@@ -26,6 +26,7 @@ import com.shomer.email.dpad.pageStep
 import com.shomer.email.Settings
 import com.shomer.email.input.SoftKeys
 import com.shomer.email.notify.Notifier
+import com.shomer.email.notify.MailCheckStatus
 import com.shomer.email.security.AccountStore
 
 class SettingsActivity : SoftKeyActivity() {
@@ -197,6 +198,7 @@ class SettingsActivity : SoftKeyActivity() {
             Notifier.ensureScheduled(this)
         }
         findViewById<View>(R.id.notifyAccountsButton).setOnClickListener { pickNotifyAccounts() }
+        findViewById<View>(R.id.notifyStatusButton).setOnClickListener { showMailCheckStatus() }
         findViewById<View>(R.id.notifySystemButton).setOnClickListener {
             if (Build.VERSION.SDK_INT >= 26) {
                 startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -291,6 +293,31 @@ class SettingsActivity : SoftKeyActivity() {
         super.onResume()
         updateKeyInfoVisibility() // appears once custom keys have been learned
         updateNotificationControls()
+    }
+
+    private fun showMailCheckStatus() {
+        val accounts = AccountStore.list(this)
+        val available = Notifier.canPost(this)
+        val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+        val rows = accounts.map { account ->
+            val entry = MailCheckStatus.read(this, account.id)
+            val result = entry.visible(Settings.accountNotifiable(this, account.id), available)
+            val lastSuccess = if (entry.lastSuccess > 0)
+                getString(R.string.mailcheck_last_success, date.format(java.util.Date(entry.lastSuccess)))
+            else getString(R.string.mailcheck_no_success)
+            buildString {
+                append(account.email).append('\n').append(getString(result.label)).append('\n').append(lastSuccess)
+                if (entry.lastAttempt > 0 && entry.lastAttempt != entry.lastSuccess) {
+                    append('\n').append(getString(R.string.mailcheck_last_attempt,
+                        date.format(java.util.Date(entry.lastAttempt))))
+                }
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(R.string.mailcheck_title)
+            .setPositiveButton(android.R.string.ok, null)
+        if (rows.isEmpty()) dialog.setMessage(R.string.mailcheck_no_accounts)
+        else dialog.setItems(rows.toTypedArray(), null)
+        dialog.show()
     }
 
     private fun updateNotificationControls() {

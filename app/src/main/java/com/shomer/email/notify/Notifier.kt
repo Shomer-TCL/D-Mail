@@ -75,6 +75,7 @@ object Notifier {
 
     fun cancelAccount(context: Context, accountId: String) {
         NotificationManagerCompat.from(context).cancel(accountId, 0)
+        MailCheckStatus.forget(context, accountId)
     }
 
     /** Post one notification per account summarizing its new messages. */
