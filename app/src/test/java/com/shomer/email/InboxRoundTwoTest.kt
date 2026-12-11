@@ -49,10 +49,10 @@ class InboxRoundTwoTest {
             .putString("folders-inbox", "[\"Archive\",\"INBOX\"]").commit()
         activity.findViewById<Button>(R.id.foldersButton).performClick()
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        assertEquals("Archive", dialog.listView.adapter.getItem(0))
-        assertEquals("INBOX", dialog.listView.adapter.getItem(1))
+        assertEquals("Archive", checkNotNull(dialog.listView).adapter.getItem(0))
+        assertEquals("INBOX", checkNotNull(dialog.listView).adapter.getItem(1))
         assertEquals(activity.getString(R.string.folders_refresh_choices),
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).text.toString())
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).text.toString())
     }
 
     private fun inbox(id: String): MessageListActivity {
