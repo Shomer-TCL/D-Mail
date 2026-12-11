@@ -41,6 +41,7 @@ class ReadActivity : SoftKeyActivity() {
         const val EXTRA_UID_VALIDITY = "uidValidity"
         const val EXTRA_UIDS = "uids"
         const val EXTRA_INDEX = "index"
+        const val EXTRA_RESULT_UID = "readerResultUid"
     }
 
     private lateinit var account: MailAccount
@@ -93,7 +94,7 @@ class ReadActivity : SoftKeyActivity() {
         web.onScrollPercent = { pct -> progress.progress = pct }
 
         uids = intent.getLongArrayExtra(EXTRA_UIDS) ?: LongArray(0)
-        index = intent.getIntExtra(EXTRA_INDEX, 0)
+        index = savedInstanceState?.getInt(EXTRA_INDEX) ?: intent.getIntExtra(EXTRA_INDEX, 0)
 
         findViewById<Button>(R.id.replyButton).setOnClickListener { reply() }
         findViewById<Button>(R.id.forwardButton).setOnClickListener { forward() }
@@ -108,7 +109,15 @@ class ReadActivity : SoftKeyActivity() {
             metaText.setOnClickListener { cycleViewMode() }
         }
 
+        // Focus the body upon entry, not when a body finishes loading. In particular,
+        // this leaves a navigation button (or any newer user focus choice) alone.
+        if (savedInstanceState == null) web.requestFocus()
         load()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(EXTRA_INDEX, index)
     }
 
     private fun sender(msg: MailDb.CachedMessage?): String =
@@ -145,6 +154,15 @@ class ReadActivity : SoftKeyActivity() {
         htmlImagesOn = false
 
         val uid = uids[index]
+        if (uid > 0L && mailboxUidValidity > 0L) {
+            setResult(
+                RESULT_OK,
+                Intent().putExtra(EXTRA_ACCOUNT_ID, account.id)
+                    .putExtra(EXTRA_FOLDER, folder)
+                    .putExtra(EXTRA_UID_VALIDITY, mailboxUidValidity)
+                    .putExtra(EXTRA_RESULT_UID, uid)
+            )
+        }
         val cached = db.message(account.id, folder, uid, mailboxUidValidity)
 
         if (cached != null && cached.bodyFetched) {
@@ -214,7 +232,6 @@ class ReadActivity : SoftKeyActivity() {
         render(msg)
         updateAttachmentsLine(msg)
         updateSoftKeys()
-        web.requestFocus()
     }
 
     private fun render(msg: MailDb.CachedMessage) {
