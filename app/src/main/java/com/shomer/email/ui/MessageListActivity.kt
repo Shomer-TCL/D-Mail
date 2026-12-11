@@ -195,6 +195,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     override fun onPause() {
+        movePickerRequest++
         cancelFolderRequest()
         super.onPause()
         autoRefreshHandler.removeCallbacks(autoRefreshRunnable)
@@ -1114,7 +1115,10 @@ class MessageListActivity : SoftKeyActivity() {
         onSuccess: () -> Unit, action: (ImapService) -> Boolean
     ) {
         if (source.validity <= 0L || source != currentTarget()) { actionError(ImapService.MailboxChanged()); return }
-        if (mutating) return
+        if (mutating) {
+            Toast.makeText(this, R.string.mailbox_change_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
         mutating = true
         lifecycleScope.launch {
             val result = try {
@@ -1135,8 +1139,23 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun markAllRead() {
         val source = currentTarget()
-        applyAction(source, done = R.string.mark_all_read_done,
-            onSuccess = { db.setSeenAll(account.id, source.folder, true, source.validity) }) { it.markAllSeen() }
+        val visit = folderVisit
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.menu_mark_all_read)
+            .setMessage(getString(R.string.mailbox_confirm_mark_all, source.folder, account.email))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.menu_mark_all_read) { _, _ ->
+                if (visit != folderVisit || source != currentTarget()) {
+                    actionError(ImapService.MailboxChanged())
+                    return@setPositiveButton
+                }
+                applyAction(source, done = R.string.mark_all_read_done,
+                    onSuccess = { db.setSeenAll(account.id, source.folder, true, source.validity) }) { it.markAllSeen() }
+            }.show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
     }
 
     private fun toggleSeen(msg: MailDb.CachedMessage, seen: Boolean) =
@@ -1175,20 +1194,35 @@ class MessageListActivity : SoftKeyActivity() {
         withBody(source, replying = false) { MessageComposeActions.forward(this, account, it) }
     }
 
+    private var movePickerRequest = 0L
+
     private fun moveDialog(source: FolderTarget, uids: List<Long>, bulk: Boolean = false) {
+        val request = ++movePickerRequest
+        val visit = folderVisit
+        val nav = navigationRevision
         lifecycleScope.launch {
             val folders = withContext(Dispatchers.IO) { runCatching { service(source).listFolders() }.getOrNull() }
-            if (source != currentTarget()) return@launch
+            if (!isCurrentMovePicker(request, visit, nav, source)) return@launch
             val targets = folders?.filter { it != source.folder }
             if (targets.isNullOrEmpty()) {
                 Toast.makeText(this@MessageListActivity, R.string.folders_error, Toast.LENGTH_SHORT).show()
                 return@launch
             }
             AlertDialog.Builder(this@MessageListActivity).setTitle(R.string.action_move)
-                .setItems(targets.toTypedArray()) { _, index -> moveTo(source, uids, targets[index], bulk) }
+                .setItems(targets.toTypedArray()) { _, index ->
+                    if (request == movePickerRequest && visit == folderVisit && source == currentTarget())
+                        moveTo(source, uids, targets[index], bulk)
+                    else actionError(ImapService.MailboxChanged())
+                }
+                .setNegativeButton(android.R.string.cancel, null)
                 .show()
         }
     }
+
+    private fun isCurrentMovePicker(request: Long, visit: Long, nav: Long, source: FolderTarget) =
+        request == movePickerRequest && visit == folderVisit && nav == navigationRevision &&
+            source == currentTarget() && !isFinishing && hasWindowFocus() &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
 
     private fun moveTo(source: FolderTarget, uids: List<Long>, destination: String, bulk: Boolean) =
         applyAction(source, isBulk = bulk, done = R.string.mailbox_moved,
