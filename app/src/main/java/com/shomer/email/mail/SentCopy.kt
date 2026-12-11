@@ -78,6 +78,7 @@ object SentCopy {
 
     private const val NO_SENT_FOLDER = MAX_RUNS + 1
     private val appendLock = Any()
+    private val markerLock = Any()
 
     private fun files(ctx: Context, accountId: String? = null): List<File> =
         dir(ctx).listFiles { file -> file.isFile && file.name.endsWith(".eml") &&
@@ -86,11 +87,11 @@ object SentCopy {
 
     private fun marker(file: File) = AtomicFile(File(file.parentFile, "${file.name}.attempts"))
 
-    private fun attempts(file: File): Int = runCatching {
-        marker(file).readFully().decodeToString().toInt().coerceAtLeast(0)
-    }.getOrDefault(0)
+    private fun attempts(file: File): Int = synchronized(markerLock) {
+        runCatching { marker(file).readFully().decodeToString().toInt().coerceAtLeast(0) }.getOrDefault(0)
+    }
 
-    private fun writeAttempts(file: File, value: Int) {
+    private fun writeAttempts(file: File, value: Int) = synchronized(markerLock) {
         val marker = marker(file)
         val output = marker.startWrite()
         try {
@@ -114,12 +115,14 @@ object SentCopy {
         kick(ctx)
     }
 
+    private fun deleteMarker(file: File) = synchronized(markerLock) { marker(file).delete() }
+
     internal fun resetAttempts(ctx: Context, accountId: String) = synchronized(appendLock) {
-        files(ctx, accountId).filter { attempts(it) >= MAX_RUNS }.forEach { marker(it).delete() }
+        files(ctx, accountId).filter { attempts(it) >= MAX_RUNS }.forEach(::deleteMarker)
     }
 
     private fun remove(file: File) {
-        if (file.delete() || !file.exists()) marker(file).delete()
+        if (file.delete() || !file.exists()) deleteMarker(file)
     }
 
     fun kick(ctx: Context) {
