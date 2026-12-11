@@ -17,6 +17,8 @@ import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.SmtpService
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -64,6 +66,12 @@ class SetupActivity : SoftKeyActivity() {
     private lateinit var serverSection: View
     private lateinit var provider: Spinner
     private var editingId: String? = null
+    private var validation: Job? = null
+    private var attempt = 0L
+    private lateinit var controls: List<View>
+
+    internal var connectionCheck: suspend (MailAccount) -> Pair<Int, ConnectionFailure>? =
+        ::runConnectionChecks
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -91,6 +99,8 @@ class SetupActivity : SoftKeyActivity() {
         providerHint = findViewById(R.id.providerHint)
         serverSection = findViewById(R.id.serverSection)
         status = findViewById(R.id.setupStatus)
+        controls = listOf(saveButton, provider, displayName, email, password,
+            imapHost, imapPort, imapSecurity, smtpHost, smtpPort, smtpSecurity)
 
         val securityOptions = listOf(getString(R.string.security_ssl), getString(R.string.security_starttls))
         val secAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, securityOptions)
@@ -122,7 +132,9 @@ class SetupActivity : SoftKeyActivity() {
             smtpPort.setText(a.smtpPort.toString())
             smtpSecurity.setSelection(if (a.smtpSsl) 0 else 1)
             val match = presets.indexOfFirst {
-                it.imapHost.equals(a.imapHost, true) && it.smtpHost.equals(a.smtpHost, true)
+                it.imapHost.equals(a.imapHost, true) && it.smtpHost.equals(a.smtpHost, true) &&
+                    it.imapPort == a.imapPort && it.smtpPort == a.smtpPort &&
+                    it.imapSsl == a.imapSsl && it.smtpSsl == a.smtpSsl
             }
             provider.setSelection(if (match >= 0) match else presets.size)
         }
@@ -130,38 +142,59 @@ class SetupActivity : SoftKeyActivity() {
         // Soft key (when enabled).
         setSoftKeys(getString(R.string.setup_save), { saveButton.performClick() })
 
-        saveButton.setOnClickListener {
-            val pos = provider.selectedItemPosition
-            val preset = presets.getOrNull(pos) // null = Custom
-            val account = MailAccount(
-                id = editingId ?: AccountStore.newId(),
+        fun snapshot(id: String): MailAccount? {
+            val preset = presets.getOrNull(provider.selectedItemPosition)
+            val incomingPort = preset?.imapPort ?: validPort(imapPort.text.toString()) ?: return null
+            val outgoingPort = preset?.smtpPort ?: validPort(smtpPort.text.toString()) ?: return null
+            return MailAccount(
+                id = id,
                 displayName = displayName.text.toString().trim(),
                 email = email.text.toString().trim(),
                 password = password.text.toString(),
                 imapHost = preset?.imapHost ?: imapHost.text.toString().trim(),
-                imapPort = preset?.imapPort ?: (imapPort.text.toString().trim().toIntOrNull() ?: 993),
+                imapPort = incomingPort,
                 imapSsl = preset?.imapSsl ?: (imapSecurity.selectedItemPosition == 0),
                 smtpHost = preset?.smtpHost ?: smtpHost.text.toString().trim(),
-                smtpPort = preset?.smtpPort ?: (smtpPort.text.toString().trim().toIntOrNull() ?: 465),
+                smtpPort = outgoingPort,
                 smtpSsl = preset?.smtpSsl ?: (smtpSecurity.selectedItemPosition == 0)
             )
+        }
+
+        saveButton.setOnClickListener {
+            if (validation != null) return@setOnClickListener
+            val account = snapshot(editingId ?: AccountStore.newId())
+            if (account == null) {
+                showStatus(getString(R.string.setup_invalid_port))
+                return@setOnClickListener
+            }
             if (account.email.isBlank() || account.password.isBlank() ||
                 account.imapHost.isBlank() || account.smtpHost.isBlank()
             ) {
                 showStatus(getString(R.string.setup_missing_fields))
                 return@setOnClickListener
             }
-            if (editingId != null) {
-                val prior = AccountStore.get(this, editingId)
-                if (prior == null || !account.email.equals(prior.email, true) ||
+            val prior = editingId?.let { AccountStore.get(this, it) }
+            if (editingId != null && (prior == null || !account.email.equals(prior.email, true) ||
                     !account.imapHost.equals(prior.imapHost, true) ||
-                    account.imapPort != prior.imapPort || account.imapSsl != prior.imapSsl) {
-                    showStatus(getString(R.string.setup_new_account_for_changed_mailbox))
-                    return@setOnClickListener
-                }
+                    account.imapPort != prior.imapPort || account.imapSsl != prior.imapSsl)) {
+                showStatus(getString(R.string.setup_new_account_for_changed_mailbox))
+                return@setOnClickListener
             }
-            validateAndSave(account, saveButton)
+            validateAndSave(account, prior) { snapshot(account.id) }
         }
+    }
+
+    private fun validPort(value: String): Int? = value.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+
+    override fun onPause() {
+        if (validation != null) {
+            attempt++
+            validation?.cancel()
+            validation = null
+            controls.forEach { it.isEnabled = true }
+            if (!isFinishing) showStatus(getString(R.string.setup_validation_interrupted))
+        }
+        super.onPause()
     }
 
     private fun applyProviderUi(position: Int) {
@@ -176,25 +209,46 @@ class SetupActivity : SoftKeyActivity() {
         }
     }
 
-    private fun validateAndSave(account: MailAccount, saveButton: Button) {
-        saveButton.isEnabled = false
-        showStatus(getString(R.string.setup_testing))
-        lifecycleScope.launch {
-            val error = withContext(Dispatchers.IO) {
-                val tests = listOf<Pair<Int, () -> Unit>>(
-                    R.string.setup_stage_incoming to { ImapService(account).testConnection() },
-                    R.string.setup_stage_outgoing to { SmtpService(account).testConnection() }
-                )
-                for ((stage, test) in tests) {
-                    try {
-                        test()
-                    } catch (e: Exception) {
-                        return@withContext stage to ConnectionFailure.from(e)
-                    }
+    private suspend fun runConnectionChecks(account: MailAccount): Pair<Int, ConnectionFailure>? =
+        withContext(Dispatchers.IO) {
+            val tests = listOf<Pair<Int, () -> Unit>>(
+                R.string.setup_stage_incoming to { ImapService(account).testConnection() },
+                R.string.setup_stage_outgoing to { SmtpService(account).testConnection() }
+            )
+            for ((stage, test) in tests) {
+                try {
+                    test()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@withContext stage to ConnectionFailure.from(e)
                 }
-                null
             }
-            saveButton.isEnabled = true
+            null
+        }
+
+    private fun validateAndSave(account: MailAccount, prior: MailAccount?, current: () -> MailAccount?) {
+        val token = ++attempt
+        controls.forEach { it.isEnabled = false }
+        showStatus(getString(R.string.setup_testing))
+        // LAZY ensures that even a synchronous checker cannot finish before
+        // its Job is registered; all UI changes and the guarded commit are on main.
+        validation = lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val error = try {
+                connectionCheck(account)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                R.string.setup_stage_incoming to ConnectionFailure.from(e)
+            }
+            if (token != attempt || isFinishing) return@launch
+            validation = null
+            controls.forEach { it.isEnabled = true }
+            if (current() != account ||
+                (editingId != null && AccountStore.get(this@SetupActivity, account.id) != prior)) {
+                showStatus(getString(R.string.setup_details_changed))
+                return@launch
+            }
             if (error == null) {
                 if (runCatching { AccountStore.save(this@SetupActivity, account) }.isFailure) {
                     showStatus(getString(R.string.setup_store_failure))
@@ -218,6 +272,7 @@ class SetupActivity : SoftKeyActivity() {
                 showStatus(getString(R.string.setup_stage_failure_fmt, getString(error.first), getString(tip)))
             }
         }
+        validation?.start()
     }
 
     private fun showStatus(text: String) {
