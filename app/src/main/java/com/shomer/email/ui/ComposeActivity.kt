@@ -158,6 +158,9 @@ class ComposeActivity : SoftKeyActivity() {
         val attach = findViewById<Button>(R.id.attachButton)
         attachedLabel = findViewById(R.id.attachedLabel)
         toField = to; ccField = cc; subjectField = subject; bodyField = body
+        if (FlavorConfig.ATTACHMENTS) {
+            body.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) holdToRecord.cancel() }
+        }
         inReplyTo = intent.getStringExtra(EXTRA_IN_REPLY_TO) ?: ""
         references = intent.getStringExtra(EXTRA_REFERENCES) ?: ""
 
@@ -283,6 +286,11 @@ class ComposeActivity : SoftKeyActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && FlavorConfig.ATTACHMENTS) holdToRecord.cancel()
+    }
+
     override fun onPause() {
         sendConfirmation?.dismiss()
         sendConfirmation = null
@@ -361,6 +369,7 @@ class ComposeActivity : SoftKeyActivity() {
 
     private fun closeComposer() {
         closed = true
+        holdToRecord.cancel()
         autosave.removeCallbacks(saveRecovery)
         importJob?.cancel()
         journal.remove(recoveryId)

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hold_rec_limit">Voice note stopped at 30 seconds and was not attached.</string>
+</resources>
