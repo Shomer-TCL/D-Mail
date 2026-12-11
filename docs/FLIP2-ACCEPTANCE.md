@@ -112,3 +112,25 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   distinct from failures, Android notification blocks, app opt-out, and a
   successful check that found no new mail. No subject, sender, or server
   error text should appear in the status history.
+
+## Draft Send, paging, notification batches, and Sent filing
+
+- Open one saved draft in two editor sessions. Save a newer revision in one,
+  then try Send from the older session. It must stay open without queuing the
+  stale draft or deleting the newer revision. Normal Send still works for
+  the current revision.
+- With a delayed IMAP fixture, press Next/Previous repeatedly on uncached
+  messages, then back out or flip shut. Verify only the latest queued body
+  load starts after the single in-flight request, and no old result changes
+  the visible message or quietly marks old mail as read.
+- Deliver enough mail to span multiple notification checks. Verify the
+  summary merges unseen items per account without alerting again for old
+  ones, and does not resurrect dismissed/tapped summaries. Disable mail
+  alerts and verify privacy and retry behavior during the transition.
+- For outgoing mail, test a verified exact live Message-ID in Sent, a
+  different returned header, a deleted exact candidate, and an incomplete
+  or rejected server search. Only a real exact copy or confirmed APPEND
+  retires the local Sent copy. None of these cases resends the email.
+- Start a slow contact search in To, then move to Cc, open Send review, or
+  leave the composer. Only the latest request in the active Compose window
+  may open a picker or change the intended recipient field.
