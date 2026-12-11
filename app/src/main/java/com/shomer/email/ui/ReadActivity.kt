@@ -38,12 +38,14 @@ class ReadActivity : SoftKeyActivity() {
     companion object {
         const val EXTRA_ACCOUNT_ID = "accountId"
         const val EXTRA_FOLDER = "folder"
+        const val EXTRA_UID_VALIDITY = "uidValidity"
         const val EXTRA_UIDS = "uids"
         const val EXTRA_INDEX = "index"
     }
 
     private lateinit var account: MailAccount
     private var folder: String = "INBOX"
+    private var mailboxUidValidity = 0L
     private lateinit var db: MailDb
     private lateinit var web: SafeWebView
     private lateinit var fromText: TextView
@@ -73,6 +75,7 @@ class ReadActivity : SoftKeyActivity() {
         account = loaded
         folder = intent.getStringExtra(EXTRA_FOLDER) ?: "INBOX"
         db = MailDb.get(this)
+        mailboxUidValidity = intent.getLongExtra(EXTRA_UID_VALIDITY, db.mailboxUidValidity(account.id, folder))
         viewMode = if (FlavorConfig.IMAGES) defaultViewMode() else SafeWebView.RenderMode.TEXT
         lastNonHtmlMode =
             if (viewMode == SafeWebView.RenderMode.HTML) SafeWebView.RenderMode.TEXT_IMG else viewMode
@@ -128,7 +131,7 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun current(): MailDb.CachedMessage? =
-        if (index in uids.indices) db.message(account.id, folder, uids[index]) else null
+        if (index in uids.indices) db.message(account.id, folder, uids[index], mailboxUidValidity) else null
 
     private fun load() {
         // Late results from the old message cannot change the current reader state.
@@ -142,7 +145,7 @@ class ReadActivity : SoftKeyActivity() {
         htmlImagesOn = false
 
         val uid = uids[index]
-        val cached = db.message(account.id, folder, uid)
+        val cached = db.message(account.id, folder, uid, mailboxUidValidity)
 
         if (cached != null && cached.bodyFetched) {
             applyMessageDefaults(cached)
@@ -151,6 +154,8 @@ class ReadActivity : SoftKeyActivity() {
             return
         }
 
+        fromText.text = cached?.fromName.orEmpty()
+        subjectText.text = cached?.subject.orEmpty()
         metaText.text = getString(R.string.read_loading)
         attachmentsLine.visibility = View.GONE
         imagesLine.visibility = View.GONE
@@ -158,31 +163,33 @@ class ReadActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    ImapService(account, folder).fetchMessage(uid, markSeen = true)?.also { full ->
+                    ImapService(account, folder, mailboxUidValidity).fetchMessage(uid, markSeen = false)?.also { full ->
                         db.upsertEnvelope(account.id, folder, full.envelope)
                         db.saveBody(
                             account.id, folder, uid,
                             full.body.plain, full.body.html, full.body.blockedParts,
-                            AttachmentOps.metasToJson(full.body.attachments)
+                            AttachmentOps.metasToJson(full.body.attachments), mailboxUidValidity
                         )
-                        db.setSeen(account.id, folder, uid, true)
                     }
                 }
             }
             if (!messageScope.isCurrent(requestToken)) return@launch
-            val msg = db.message(account.id, folder, uid)
+            val msg = db.message(account.id, folder, uid, mailboxUidValidity)
             if (msg != null) applyMessageDefaults(msg)
             if (result.isFailure || msg == null || !msg.bodyFetched) {
-                metaText.text = getString(R.string.read_offline)
+                val hint = getString(if (result.exceptionOrNull() is ImapService.MailboxChanged)
+                    R.string.mailbox_changed_refresh else R.string.read_offline)
+                metaText.text = hint
                 msg?.let {
                     fromText.text = it.fromName
                     subjectText.text = it.subject
                 }
-                web.showPlaceholder(getString(R.string.read_offline))
+                web.showPlaceholder(hint)
                 updateSoftKeys()
                 return@launch
             }
             show(msg)
+            if (!msg.seen) markSeen(uid)
         }
     }
 
@@ -602,28 +609,34 @@ class ReadActivity : SoftKeyActivity() {
             .show()
     }
 
+    private val syncingSeen = mutableSetOf<Long>()
+
     private fun toggleSeen() {
-        if (index !in uids.indices) return
-        val uid = uids[index]
-        val newSeen = !(current()?.seen ?: true)
-        db.setSeen(account.id, folder, uid, newSeen)
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { ImapService(account, folder).setSeen(uid, newSeen) }
-        }
-        Toast.makeText(
-            this,
-            if (newSeen) R.string.action_mark_read else R.string.action_mark_unread,
-            Toast.LENGTH_SHORT
-        ).show()
-        updateSoftKeys()
+        val item = current() ?: return
+        markSeen(item.uid, !item.seen, explicit = true)
     }
 
-    private fun markSeen(uid: Long) {
-        db.setSeen(account.id, folder, uid, true)
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { ImapService(account, folder).setSeen(uid, true) }
+    private fun markSeen(uid: Long, seen: Boolean = true, explicit: Boolean = false) {
+        if (mailboxUidValidity <= 0) {
+            if (explicit) reportMailFailure(ImapService.MailboxChanged())
+            return
         }
-        updateSoftKeys()
+        if (!syncingSeen.add(uid)) return
+        val token = messageScope.token
+        lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        ImapService(account, folder, mailboxUidValidity).setSeen(uid, seen).also {
+                            if (it) db.setSeen(account.id, folder, uid, seen, mailboxUidValidity)
+                        }
+                    }
+                }
+            } finally { syncingSeen.remove(uid) }
+            if (!messageScope.isCurrent(token)) return@launch
+            if (!result.getOrDefault(false) && explicit) reportMailFailure(result.exceptionOrNull())
+            updateSoftKeys()
+        }
     }
 
     private fun move(delta: Int) {
@@ -658,45 +671,39 @@ class ReadActivity : SoftKeyActivity() {
     private fun forward() =
         loadForCompose(replying = false) { MessageComposeActions.forward(this, account, it) }
 
-    /** Delete = move to Trash when the server has one, else confirm permanent delete. */
+    private fun reportMailFailure(error: Throwable? = null) {
+        val hint = when (error) {
+            is ImapService.MailboxChanged -> R.string.mailbox_changed_refresh
+            is ImapService.SafeDeleteUnavailable -> R.string.mailbox_targeted_delete_unavailable
+            else -> R.string.mailbox_flag_failed
+        }
+        Toast.makeText(this, hint, Toast.LENGTH_LONG).show()
+    }
+
+    /** Move to Trash only. Failure to find Trash is not permission to delete. */
     private fun deleteCurrent() {
-        if (index !in uids.indices) return
-        val uid = uids[index]
+        val message = current() ?: return
+        val marker = messageScope.token
         lifecycleScope.launch {
-            val trash = withContext(Dispatchers.IO) {
-                runCatching { ImapService(account).findTrashFolder() }.getOrNull()
+            val trash = withContext(Dispatchers.IO) { runCatching { ImapService(account).findTrashFolder() }.getOrNull() }
+            if (!messageScope.isCurrent(marker)) return@launch
+            if (trash == null || trash == message.folder) {
+                Toast.makeText(this@ReadActivity, if (trash == null) R.string.mailbox_no_trash
+                    else R.string.mailbox_already_trash, Toast.LENGTH_LONG).show()
+                return@launch
             }
-            if (trash != null && trash != folder) {
-                val ok = withContext(Dispatchers.IO) {
-                    runCatching { ImapService(account, folder).moveTo(uid, trash) }.getOrDefault(false)
-                }
-                if (ok) {
-                    db.delete(account.id, folder, uid)
-                    Toast.makeText(this@ReadActivity, getString(R.string.moved_fmt, trash), Toast.LENGTH_SHORT).show()
-                    finish()
-                } else {
-                    Toast.makeText(this@ReadActivity, R.string.action_failed, Toast.LENGTH_SHORT).show()
-                }
-            } else {
-                AlertDialog.Builder(this@ReadActivity)
-                    .setMessage(R.string.confirm_delete_perm)
-                    .setPositiveButton(android.R.string.ok) { _, _ ->
-                        lifecycleScope.launch {
-                            val ok = withContext(Dispatchers.IO) {
-                                runCatching { ImapService(account, folder).deletePermanent(uid) }.getOrDefault(false)
-                            }
-                            if (ok) {
-                                db.delete(account.id, folder, uid)
-                                Toast.makeText(this@ReadActivity, R.string.deleted, Toast.LENGTH_SHORT).show()
-                                finish()
-                            } else {
-                                Toast.makeText(this@ReadActivity, R.string.action_failed, Toast.LENGTH_SHORT).show()
-                            }
-                        }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ImapService(account, message.folder, message.uidValidity).moveTo(message.uid, trash).also {
+                        if (it) db.delete(account.id, message.folder, message.uid, message.uidValidity)
                     }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
+                }
             }
+            if (!messageScope.isCurrent(marker)) return@launch
+            if (result.getOrDefault(false)) {
+                Toast.makeText(this@ReadActivity, getString(R.string.moved_fmt, trash), Toast.LENGTH_SHORT).show()
+                finish()
+            } else reportMailFailure(result.exceptionOrNull())
         }
     }
 }

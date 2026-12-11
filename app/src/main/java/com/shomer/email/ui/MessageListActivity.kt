@@ -56,6 +56,11 @@ class MessageListActivity : SoftKeyActivity() {
 
     /** Lowest sequence number fetched this session; null until a successful refresh. */
     private var windowStart: Int? = null
+    private var windowValidity = 0L
+    private var folderVisit = 0L
+    private var renderedValidity = 0L
+    private var searchRevision = 0L
+    private var searchServerValidity = 0L
     private var loading = false
     private var pendingLoadOlder = false
 
@@ -72,6 +77,22 @@ class MessageListActivity : SoftKeyActivity() {
     private var threadOf: Map<Long, List<MailDb.CachedMessage>> = emptyMap()
     /** Multi-select: chosen UIDs (null = not selecting). */
     private var selected: MutableSet<Long>? = null
+    private var selectionTarget: FolderTarget? = null
+
+    private data class FolderTarget(val folder: String, val validity: Long)
+
+    private fun target(row: MailDb.CachedMessage) = FolderTarget(row.folder, row.uidValidity)
+    private fun currentTarget() = FolderTarget(folder, db.mailboxUidValidity(account.id, folder))
+    private fun service(target: FolderTarget) = ImapService(account, target.folder, target.validity)
+
+    private fun actionError(error: Throwable? = null) {
+        val message = when (error) {
+            is ImapService.MailboxChanged -> R.string.mailbox_changed_refresh
+            is ImapService.SafeDeleteUnavailable -> R.string.mailbox_targeted_delete_unavailable
+            else -> R.string.mailbox_flag_failed
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
 
     private val autoRefreshHandler = Handler(Looper.getMainLooper())
     private val autoRefreshRunnable = object : Runnable {
@@ -174,7 +195,9 @@ class MessageListActivity : SoftKeyActivity() {
     private fun searchRows(q: String): List<MailDb.CachedMessage> {
         val local = db.search(account.id, folder, q)
         val seen = local.map { it.uid }.toHashSet()
-        val server = db.messagesByUid(account.id, folder, searchServerUids.filter { it !in seen })
+        val server = if (db.mailboxUidValidity(account.id, folder) == searchServerValidity)
+            searchServerUids.filter { it !in seen }.mapNotNull { db.message(account.id, folder, it, searchServerValidity) }
+        else emptyList()
         return (local + server).sortedByDescending { it.dateMillis }
     }
 
@@ -198,6 +221,9 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun runSearch(q: String) {
+        val revision = ++searchRevision
+        val source = folder
+        val visit = folderVisit
         searchQuery = q
         searchServerUids = emptySet()
         t9.setLength(0)
@@ -207,14 +233,16 @@ class MessageListActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val found = ImapService(account, folder).search(q)
-                    for (e in found) db.upsertEnvelope(account.id, folder, e)
-                    found.map { it.uid }.toSet()
+                    val found = ImapService(account, source).searchPage(q)
+                    cachePage(source, found)
+                    found
                 }
             }
-            if (searchQuery != q) return@launch   // left search meanwhile
-            result.onSuccess { uids ->
-                searchServerUids = uids
+            if (searchQuery != q || visit != folderVisit || revision != searchRevision) return@launch
+            result.onSuccess { page ->
+                if (page.uidValidity != db.mailboxUidValidity(account.id, source)) return@onSuccess
+                searchServerValidity = page.uidValidity
+                searchServerUids = page.envelopes.map { it.uid }.toSet()
                 renderCache(focusFirst = false)
                 showStatus(getString(R.string.search_done_fmt, adapter.itemCount))
             }.onFailure {
@@ -239,6 +267,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun exitSearch() {
+        ++searchRevision
         searchQuery = null
         searchServerUids = emptySet()
         updateTitle()
@@ -247,6 +276,16 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun renderCache(focusFirst: Boolean) {
+        val validity = db.mailboxUidValidity(account.id, folder)
+        if (validity != renderedValidity) {
+            renderedValidity = validity
+            selected = null
+            selectionTarget = null
+            openThread = null
+            threadOf = emptyMap()
+            normalSoftKeys()
+            updateTitle()
+        }
         val q = searchQuery
         baseRows = if (q == null) db.messages(account.id, folder, Settings.sortUnreadFirst(this))
         else searchRows(q)
@@ -395,46 +434,53 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun refresh(silent: Boolean) {
         if (loading) return
+        val source = folder
+        val visit = folderVisit
         loading = true
         if (!silent) showStatus(getString(R.string.list_loading))
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val svc = ImapService(account, folder)
-                    val page = svc.fetchPage(null, pageSize)
-                    for (e in page.envelopes) db.upsertEnvelope(account.id, folder, e)
-                    page
+                    ImapService(account, source).fetchPage(null, pageSize).also { cachePage(source, it) }
                 }
             }
+            if (visit != folderVisit) return@launch
             loading = false
             result.onSuccess { page ->
                 windowStart = page.windowStart
-                Settings.setLastRefresh(this@MessageListActivity, account.id, folder)
-                // Show the fresh envelopes NOW; body prefetch happens in the
-                // background (it used to block this render for its whole run).
+                windowValidity = page.uidValidity
+                Settings.setLastRefresh(this@MessageListActivity, account.id, source)
                 renderCache(focusFirst = false)
-                lifecycleScope.launch(Dispatchers.IO) {
-                    runCatching { prefetchBodies(ImapService(account, folder), page.envelopes) }
+                lifecycleScope.launch(Dispatchers.IO) { prefetchBodies(source, page) }
+                if (searchQuery == null && t9.isEmpty()) {
+                    if (adapter.itemCount == 0) showStatus(getString(R.string.list_empty)) else hideStatus()
                 }
-                if (adapter.itemCount == 0) showStatus(getString(R.string.list_empty))
-                else hideStatus()
                 if (pendingLoadOlder) {
                     pendingLoadOlder = false
                     loadOlderPage()
                 }
             }.onFailure {
                 pendingLoadOlder = false
-                if (adapter.itemCount > 0) showStatus(getString(R.string.list_offline_cached))
-                else showStatus(getString(R.string.list_error, it.message ?: it.javaClass.simpleName))
+                if (searchQuery == null && t9.isEmpty()) {
+                    if (adapter.itemCount > 0) showStatus(getString(R.string.list_offline_cached))
+                    else showStatus(getString(R.string.list_error, getString(R.string.action_failed)))
+                }
             }
         }
     }
 
+    private fun cachePage(source: String, page: ImapService.Page) {
+        if (!db.observeMailbox(account.id, source, page.uidValidity, page.mailboxObservation)) {
+            throw ImapService.MailboxChanged()
+        }
+        for (e in page.envelopes) db.upsertEnvelope(account.id, source, e)
+    }
+
     private fun loadOlderPage() {
-        val before = windowStart ?: run {
-            // Cache-only view (e.g. fresh app start): sync first to learn the
-            // server window, then this is re-invoked automatically.
+        val target = currentTarget()
+        val visit = folderVisit
+        val before = windowStart.takeIf { windowValidity == target.validity } ?: run {
             pendingLoadOlder = true
             refresh(silent = true)
             return
@@ -445,40 +491,37 @@ class MessageListActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val page = ImapService(account, folder).fetchPage(before, pageSize)
-                    for (e in page.envelopes) db.upsertEnvelope(account.id, folder, e)
-                    page
-                }
+                runCatching { service(target).fetchPage(before, pageSize).also { cachePage(target.folder, it) } }
             }
+            if (visit != folderVisit) return@launch
             loading = false
             result.onSuccess { page ->
                 windowStart = page.windowStart
+                windowValidity = page.uidValidity
                 renderCache(focusFirst = false)
-                hideStatus()
+                if (searchQuery == null && t9.isEmpty()) hideStatus()
             }.onFailure {
-                showStatus(getString(R.string.list_error, it.message ?: it.javaClass.simpleName))
+                if (it is ImapService.MailboxChanged) {
+                    windowStart = null
+                    refresh(silent = false)
+                } else actionError(it)
             }
         }
     }
 
-    /** Cache newest bodies so they read offline. Uses PEEK — does not mark seen. */
-    private fun prefetchBodies(svc: ImapService, envelopes: List<ImapService.Envelope>) {
+    /** Cache newest bodies with PEEK and the generation selected during listing. */
+    private fun prefetchBodies(source: String, page: ImapService.Page) {
+        val svc = service(FolderTarget(source, page.uidValidity))
         val limit = Settings.prefetchBodies(this)
-        if (limit <= 0) return
         var done = 0
-        for (e in envelopes) {
-            if (done >= limit) break
-            val cached = db.message(account.id, folder, e.uid)
-            if (cached?.bodyFetched == true) continue
+        for (e in page.envelopes) {
+            if (done >= limit || db.mailboxUidValidity(account.id, source) != page.uidValidity) break
+            if (db.message(account.id, source, e.uid, page.uidValidity)?.bodyFetched == true) continue
             runCatching {
                 svc.fetchMessage(e.uid, markSeen = false)?.let { full ->
-                    db.saveBody(
-                        account.id, folder, e.uid,
-                        full.body.plain, full.body.html, full.body.blockedParts,
-                        com.shomer.email.attach.AttachmentOps
-                            .metasToJson(full.body.attachments)
-                    )
+                    db.saveBody(account.id, source, e.uid, full.body.plain, full.body.html,
+                        full.body.blockedParts, com.shomer.email.attach.AttachmentOps.metasToJson(full.body.attachments),
+                        page.uidValidity)
                 }
             }
             done++
@@ -512,7 +555,8 @@ class MessageListActivity : SoftKeyActivity() {
         startActivity(
             Intent(this, ReadActivity::class.java)
                 .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, account.id)
-                .putExtra(ReadActivity.EXTRA_FOLDER, folder)
+                .putExtra(ReadActivity.EXTRA_FOLDER, msg.folder)
+                .putExtra(ReadActivity.EXTRA_UID_VALIDITY, msg.uidValidity)
                 .putExtra(ReadActivity.EXTRA_UIDS, adapter.uidList())
                 .putExtra(ReadActivity.EXTRA_INDEX, position)
         )
@@ -705,6 +749,14 @@ class MessageListActivity : SoftKeyActivity() {
                 .setItems(folders.toTypedArray()) { _, which ->
                     ++composeRequest
                     folder = folders[which]
+                    ++folderVisit
+                    ++searchRevision
+                    pendingLoadOlder = false
+                    loading = false
+                    selected = null
+                    selectionTarget = null
+                    t9.setLength(0)
+                    normalSoftKeys()
                     openThread = null
                     searchQuery = null
                     searchServerUids = emptySet()
@@ -768,14 +820,14 @@ class MessageListActivity : SoftKeyActivity() {
             .setTitle(msg.subject.ifBlank { msg.fromName })
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> toggleSeen(msg.uid, !msg.seen)
-                    1 -> toggleFlag(msg.uid, !msg.flagged)
+                    0 -> toggleSeen(msg, !msg.seen)
+                    1 -> toggleFlag(msg, !msg.flagged)
                     2 -> replyTo(msg)
                     3 -> replyTo(msg, all = true)
                     4 -> forward(msg)
-                    5 -> moveDialog(msg.uid)
-                    6 -> moveToTrash(msg.uid)
-                    7 -> confirmDeletePermanent(msg.uid)
+                    5 -> moveDialog(target(msg), listOf(msg.uid))
+                    6 -> moveToTrash(target(msg), listOf(msg.uid))
+                    7 -> confirmDeletePermanent(target(msg), listOf(msg.uid))
                     8 -> startSelect(msg)
                 }
             }
@@ -789,6 +841,8 @@ class MessageListActivity : SoftKeyActivity() {
         threadOf[row.uid]?.map { it.uid } ?: listOf(row.uid)
 
     private fun startSelect(first: MailDb.CachedMessage) {
+        if (target(first) != currentTarget()) { actionError(ImapService.MailboxChanged()); return }
+        selectionTarget = target(first)
         selected = membersOf(first).toMutableSet()
         updateTitle()
         show()
@@ -806,6 +860,7 @@ class MessageListActivity : SoftKeyActivity() {
     )
 
     private fun endSelect() {
+        selectionTarget = null
         selected = null
         status.visibility = View.GONE
         normalSoftKeys()
@@ -815,6 +870,8 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun bulkActions() {
         val sel = selected?.toList() ?: return
+        val source = selectionTarget ?: return
+        if (source != currentTarget()) { endSelect(); actionError(ImapService.MailboxChanged()); return }
         if (sel.isEmpty()) {
             AlertDialog.Builder(this)
                 .setMessage(R.string.select_none)
@@ -834,21 +891,17 @@ class MessageListActivity : SoftKeyActivity() {
             .setTitle(getString(R.string.select_title_fmt, sel.size))
             .setItems(items) { _, which ->
                 when (which) {
-                    0, 1 -> bulk(sel, local = { u -> db.setSeen(account.id, folder, u, which == 0) }) {
-                        it.setSeenBulk(sel, which == 0)
-                    }
-                    2, 3 -> bulk(sel, local = { u -> db.setFlagged(account.id, folder, u, which == 2) }) {
-                        it.setFlaggedBulk(sel, which == 2)
-                    }
-                    4 -> bulkMoveDialog(sel)
-                    5 -> lifecycleScope.launch {
-                        val trash = withContext(Dispatchers.IO) {
-                            runCatching { ImapService(account).findTrashFolder() }.getOrNull()
-                        }
-                        if (trash != null && trash != folder) bulkMove(sel, trash) else bulkDeleteConfirm(sel)
-                    }
-                    6 -> bulkDeleteConfirm(sel)
+                    0, 1 -> applyAction(source, isBulk = true, onSuccess = {
+                        sel.forEach { db.setSeen(account.id, source.folder, it, which == 0, source.validity) }
+                    }) { it.setSeenBulk(sel, which == 0) }
+                    2, 3 -> applyAction(source, isBulk = true, onSuccess = {
+                        sel.forEach { db.setFlagged(account.id, source.folder, it, which == 2, source.validity) }
+                    }) { it.setFlaggedBulk(sel, which == 2) }
+                    4 -> moveDialog(source, sel, true)
+                    5 -> moveToTrash(source, sel, true)
+                    6 -> confirmDeletePermanent(source, sel, true)
                     7 -> {
+                        if (selectionTarget != source || currentTarget() != source) return@setItems
                         selected = (0 until adapter.itemCount).mapNotNull { adapter.getItem(it) }
                             .flatMap { membersOf(it) }.toMutableSet()
                         updateTitle(); show()
@@ -859,92 +912,47 @@ class MessageListActivity : SoftKeyActivity() {
             .show()
     }
 
-    /** Change the cache at once, then the server; the list says if the server failed. */
-    private fun bulk(
-        uids: List<Long>,
-        local: (Long) -> Unit,
-        removeLocal: Boolean = false,
-        doneText: String? = null,
-        server: (ImapService) -> Boolean
+    private var mutating = false
+
+    private fun applyAction(
+        source: FolderTarget, isBulk: Boolean = false, done: Int? = null,
+        onSuccess: () -> Unit, action: (ImapService) -> Boolean
     ) {
+        if (source.validity <= 0L || source != currentTarget()) { actionError(ImapService.MailboxChanged()); return }
+        if (mutating) return
+        mutating = true
         lifecycleScope.launch {
-            if (!removeLocal) { uids.forEach(local); show(); renderCache(focusFirst = false) }
-            val ok = withContext(Dispatchers.IO) {
-                runCatching { server(ImapService(account, folder)) }.getOrDefault(false)
-            }
-            if (ok && removeLocal) uids.forEach(local)
-            endSelect()
-            renderCache(focusFirst = false)
-            Toast.makeText(
-                this@MessageListActivity,
-                if (ok) doneText ?: getString(R.string.select_done_fmt, uids.size) else getString(R.string.action_failed),
-                Toast.LENGTH_SHORT
-            ).show()
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        action(service(source)).also { if (it) onSuccess() }
+                    }
+                }
+            } finally { mutating = false }
+            if (source.folder != folder) return@launch
+            if (result.getOrDefault(false)) {
+                if (isBulk && source == selectionTarget) endSelect()
+                renderCache(focusFirst = false)
+                if (done != null) Toast.makeText(this@MessageListActivity, done, Toast.LENGTH_SHORT).show()
+            } else actionError(result.exceptionOrNull())
         }
-    }
-
-    private fun bulkMoveDialog(uids: List<Long>) {
-        lifecycleScope.launch {
-            val folders = withContext(Dispatchers.IO) {
-                runCatching { ImapService(account).listFolders() }.getOrNull()
-            }
-            val targets = folders?.filter { it != folder }
-            if (targets.isNullOrEmpty()) {
-                Toast.makeText(this@MessageListActivity, R.string.folders_error, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            AlertDialog.Builder(this@MessageListActivity)
-                .setTitle(R.string.action_move)
-                .setItems(targets.toTypedArray()) { _, which -> bulkMove(uids, targets[which]) }
-                .show()
-        }
-    }
-
-    private fun bulkMove(uids: List<Long>, target: String) =
-        bulk(uids, local = { db.delete(account.id, folder, it) }, removeLocal = true,
-            doneText = getString(R.string.moved_fmt, target)) { it.moveBulk(uids, target) }
-
-    private fun bulkDeleteConfirm(uids: List<Long>) {
-        AlertDialog.Builder(this)
-            .setMessage(getString(R.string.select_confirm_delete_fmt, uids.size))
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                bulk(uids, local = { db.delete(account.id, folder, it) }, removeLocal = true,
-                    doneText = getString(R.string.deleted)) { it.deletePermanentBulk(uids) }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
     private fun markAllRead() {
-        db.setSeenAll(account.id, folder, true)
-        renderCache(focusFirst = false)
-        lifecycleScope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching { ImapService(account, folder).markAllSeen() }.getOrDefault(false)
-            }
-            Toast.makeText(
-                this@MessageListActivity,
-                if (ok) R.string.mark_all_read_done else R.string.action_failed,
-                Toast.LENGTH_SHORT
-            ).show()
-        }
+        val source = currentTarget()
+        applyAction(source, done = R.string.mark_all_read_done,
+            onSuccess = { db.setSeenAll(account.id, source.folder, true, source.validity) }) { it.markAllSeen() }
     }
 
-    private fun toggleSeen(uid: Long, seen: Boolean) {
-        db.setSeen(account.id, folder, uid, seen)
-        renderCache(focusFirst = false)
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { ImapService(account, folder).setSeen(uid, seen) }
+    private fun toggleSeen(msg: MailDb.CachedMessage, seen: Boolean) =
+        applyAction(target(msg), onSuccess = { db.setSeen(account.id, msg.folder, msg.uid, seen, msg.uidValidity) }) {
+            it.setSeen(msg.uid, seen)
         }
-    }
 
-    private fun toggleFlag(uid: Long, flagged: Boolean) {
-        db.setFlagged(account.id, folder, uid, flagged)
-        renderCache(focusFirst = false)
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { ImapService(account, folder).setFlagged(uid, flagged) }
+    private fun toggleFlag(msg: MailDb.CachedMessage, flagged: Boolean) =
+        applyAction(target(msg), onSuccess = { db.setFlagged(account.id, msg.folder, msg.uid, flagged, msg.uidValidity) }) {
+            it.setFlagged(msg.uid, flagged)
         }
-    }
 
     private var composeRequest = 0L
 
@@ -972,64 +980,46 @@ class MessageListActivity : SoftKeyActivity() {
         withBody(source, replying = false) { MessageComposeActions.forward(this, account, it) }
     }
 
-    private fun moveDialog(uid: Long) {
+    private fun moveDialog(source: FolderTarget, uids: List<Long>, bulk: Boolean = false) {
         lifecycleScope.launch {
-            val folders = withContext(Dispatchers.IO) {
-                runCatching { ImapService(account).listFolders() }.getOrNull()
-            }
-            val targets = folders?.filter { it != folder }
+            val folders = withContext(Dispatchers.IO) { runCatching { service(source).listFolders() }.getOrNull() }
+            if (source != currentTarget()) return@launch
+            val targets = folders?.filter { it != source.folder }
             if (targets.isNullOrEmpty()) {
                 Toast.makeText(this@MessageListActivity, R.string.folders_error, Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            AlertDialog.Builder(this@MessageListActivity)
-                .setTitle(R.string.action_move)
-                .setItems(targets.toTypedArray()) { _, which -> doMove(uid, targets[which]) }
+            AlertDialog.Builder(this@MessageListActivity).setTitle(R.string.action_move)
+                .setItems(targets.toTypedArray()) { _, index -> moveTo(source, uids, targets[index], bulk) }
                 .show()
         }
     }
 
-    private fun doMove(uid: Long, target: String) {
+    private fun moveTo(source: FolderTarget, uids: List<Long>, destination: String, bulk: Boolean) =
+        applyAction(source, isBulk = bulk, done = R.string.mailbox_moved,
+            onSuccess = { uids.forEach { db.delete(account.id, source.folder, it, source.validity) } }) {
+            it.moveBulk(uids, destination)
+        }
+
+    private fun moveToTrash(source: FolderTarget, uids: List<Long>, bulk: Boolean = false) {
         lifecycleScope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching { ImapService(account, folder).moveTo(uid, target) }.getOrDefault(false)
-            }
-            if (ok) {
-                db.delete(account.id, folder, uid)
-                renderCache(focusFirst = false)
-                Toast.makeText(this@MessageListActivity, getString(R.string.moved_fmt, target), Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this@MessageListActivity, R.string.action_failed, Toast.LENGTH_SHORT).show()
+            val trash = withContext(Dispatchers.IO) { runCatching { service(source).findTrashFolder() }.getOrNull() }
+            if (source != currentTarget()) return@launch
+            when {
+                trash == null -> Toast.makeText(this@MessageListActivity, R.string.mailbox_no_trash, Toast.LENGTH_LONG).show()
+                trash == source.folder -> Toast.makeText(this@MessageListActivity, R.string.mailbox_already_trash, Toast.LENGTH_LONG).show()
+                else -> moveTo(source, uids, trash, bulk)
             }
         }
     }
 
-    private fun moveToTrash(uid: Long) {
-        lifecycleScope.launch {
-            val trash = withContext(Dispatchers.IO) {
-                runCatching { ImapService(account).findTrashFolder() }.getOrNull()
-            }
-            if (trash != null && trash != folder) doMove(uid, trash)
-            else confirmDeletePermanent(uid)
-        }
-    }
-
-    private fun confirmDeletePermanent(uid: Long) {
+    private fun confirmDeletePermanent(source: FolderTarget, uids: List<Long>, bulk: Boolean = false) {
         AlertDialog.Builder(this)
-            .setMessage(R.string.confirm_delete_perm)
+            .setMessage(if (bulk) getString(R.string.select_confirm_delete_fmt, uids.size) else getString(R.string.confirm_delete_perm))
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                lifecycleScope.launch {
-                    val ok = withContext(Dispatchers.IO) {
-                        runCatching { ImapService(account, folder).deletePermanent(uid) }.getOrDefault(false)
-                    }
-                    if (ok) {
-                        db.delete(account.id, folder, uid)
-                        renderCache(focusFirst = false)
-                        Toast.makeText(this@MessageListActivity, R.string.deleted, Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this@MessageListActivity, R.string.action_failed, Toast.LENGTH_SHORT).show()
-                    }
-                }
+                applyAction(source, isBulk = bulk, done = R.string.deleted, onSuccess = {
+                    uids.forEach { db.delete(account.id, source.folder, it, source.validity) }
+                }) { it.deletePermanentBulk(uids) }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
