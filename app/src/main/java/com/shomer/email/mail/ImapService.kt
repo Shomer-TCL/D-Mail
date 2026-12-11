@@ -59,9 +59,13 @@ class ImapService(
     data class Page(
         val envelopes: List<Envelope>,
         val totalCount: Int,
-        val windowStart: Int,
+        val nextBeforeUid: Long?,
         val uidValidity: Long,
-        val mailboxObservation: Long
+        val mailboxObservation: Long,
+        /** Inclusive UID range explicitly checked by the server; never set for search. */
+        val verifiedRange: LongRange? = null,
+        /** The server matched more messages than this bounded result contains. */
+        val searchTruncated: Boolean = false
     )
 
     private fun session(): Session {
@@ -169,20 +173,42 @@ class ImapService(
     }
 
     /**
-     * Envelope metadata only — no bodies, no attachment bytes.
-     * Pass beforeSeq=null for the newest page; pass the previous Page's
-     * windowStart to load the next older page.
+     * Fetch a page within a stable UID boundary (exclusive), regardless of
+     * messages removed since the previous call. The sequence positions used
+     * to find the lower edge never leave this connection. Separately verify
+     * membership of the exact UID interval before replacing cached entries.
      */
-    fun fetchPage(beforeSeq: Int?, pageSize: Int): Page =
-        withObservedFolder(uidTarget = beforeSeq != null) { folder, stamp ->
-        val total = folder.messageCount
-        val end = minOf(beforeSeq?.minus(1) ?: total, total)
-        if (total <= 0 || end < 1) return@withObservedFolder Page(emptyList(), total, 1, folder.uidValidity, stamp)
-        val start = maxOf(1, end - pageSize + 1)
-        val msgs = folder.getMessages(start, end)
-        folder.fetch(msgs, envelopeProfile())
-        Page(msgs.map { toEnvelope(folder, it, stamp) }.reversed(), total, start, folder.uidValidity, stamp)
-    }
+    fun fetchPage(beforeUid: Long?, pageSize: Int): Page =
+        withObservedFolder(uidTarget = beforeUid != null) { folder, stamp ->
+            require(beforeUid == null || beforeUid in 1..UidPaging.MAX_UID)
+            val size = pageSize.coerceIn(1, UidPaging.MAX_PAGE_SIZE)
+            val total = folder.messageCount
+            val validity = folder.uidValidity
+            val end = beforeUid?.let { boundary ->
+                UidPaging.lastBefore(total, boundary) { folder.getUID(folder.getMessage(it)) }
+            } ?: total
+            val highestExisting = if (end > 0) folder.getUID(folder.getMessage(end)).also {
+                check(it in 1..UidPaging.MAX_UID && (beforeUid == null || it < beforeUid))
+            } else 0L
+            // UIDNEXT bounds the checked snapshot so mail arriving during the
+            // fetch isn't mistaken for missing mail. It also covers deletions
+            // at the top (and previously nonempty mailboxes now empty).
+            val upper = beforeUid?.minus(1) ?: maxOf(highestExisting,
+                folder.uidNext.takeIf { it in 1..(UidPaging.MAX_UID + 1) }?.minus(1) ?: 0L)
+            val start = maxOf(1, end - size + 1)
+            val lower = if (start == 1) 1L else folder.getUID(folder.getMessage(start)).also {
+                check(it in 1..highestExisting) { "Mailbox changed during paging" }
+            }
+            if (upper < lower) return@withObservedFolder Page(emptyList(), total, null, validity, stamp)
+            val range = lower..upper
+            val messages = folder.getMessagesByUID(lower, upper)
+            // A failed/partial fetch must not be interpreted as deletion.
+            check(messages.size <= size && messages.all { it != null }) { "Mailbox changed during paging" }
+            if (messages.isNotEmpty()) folder.fetch(messages, envelopeProfile())
+            val envelopes = messages.map { toEnvelope(folder, it, stamp) }.sortedByDescending { it.uid }
+            check(envelopes.all { it.uid in range } && envelopes.map { it.uid }.distinct().size == envelopes.size)
+            Page(envelopes, total, lower.takeIf { start > 1 }, validity, stamp, verifiedRange = range)
+        }
 
     /** Envelope, flags, BODYSTRUCTURE metadata and UID: never body bytes. */
     private fun envelopeProfile(): FetchProfile {
@@ -209,7 +235,7 @@ class ImapService(
 
     fun searchPage(query: String, limit: Int = 100): Page = withObservedFolder { folder, stamp ->
         val q = query.trim()
-        if (q.isEmpty()) return@withObservedFolder Page(emptyList(), folder.messageCount, 1, folder.uidValidity, stamp)
+        if (q.isEmpty()) return@withObservedFolder Page(emptyList(), folder.messageCount, null, folder.uidValidity, stamp)
         val term: SearchTerm = OrTerm(
             arrayOf(
                 SubjectTerm(q),
@@ -218,13 +244,12 @@ class ImapService(
                 BodyTerm(q)
             )
         )
-        val hits = folder.search(term)
-            .sortedByDescending { it.messageNumber }
-            .take(limit)
-            .toTypedArray()
-        if (hits.isEmpty()) return@withObservedFolder Page(emptyList(), folder.messageCount, 1, folder.uidValidity, stamp)
-        folder.fetch(hits, envelopeProfile())
-        Page(hits.map { toEnvelope(folder, it, stamp) }, folder.messageCount, 1, folder.uidValidity, stamp)
+        val matches = folder.search(term)
+        val cap = limit.coerceIn(1, UidPaging.MAX_SEARCH_HITS)
+        val hits = matches.sortedByDescending { it.messageNumber }.take(cap).toTypedArray()
+        if (hits.isNotEmpty()) folder.fetch(hits, envelopeProfile())
+        Page(hits.map { toEnvelope(folder, it, stamp) }, folder.messageCount, null, folder.uidValidity, stamp,
+            searchTruncated = matches.size > cap)
     }
 
     private fun toEnvelope(folder: IMAPFolder, m: Message, observation: Long): Envelope {

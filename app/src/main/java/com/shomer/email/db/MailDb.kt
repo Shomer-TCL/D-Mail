@@ -6,6 +6,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.UidPaging
 
 /**
  * Offline message cache. Plain SQLite (no annotation processing) so the CI
@@ -166,27 +167,66 @@ class MailDb internal constructor(context: Context) :
         readableDatabase.rawQuery("SELECT uidValidity FROM mailboxes WHERE accountId=? AND folder=?",
             arrayOf(accountId, folder)).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
+    private fun canObserve(accountId: String, folder: String, uidValidity: Long, observedAt: Long): Boolean =
+        uidValidity > 0 && observedAt > 0 && observedAt >= (observations[accountId to folder] ?: 0L)
+
+    private fun syncMailboxRow(db: SQLiteDatabase, accountId: String, folder: String, uidValidity: Long) {
+        if (mailboxUidValidity(accountId, folder) == uidValidity) return
+        db.delete("messages", "accountId=? AND folder=?", arrayOf(accountId, folder))
+        val row = ContentValues().apply {
+            put("accountId", accountId)
+            put("folder", folder)
+            put("uidValidity", uidValidity)
+        }
+        check(db.insertWithOnConflict("mailboxes", null, row, SQLiteDatabase.CONFLICT_REPLACE) >= 0)
+    }
+
     @Synchronized
     fun observeMailbox(accountId: String, folder: String, uidValidity: Long, observedAt: Long): Boolean {
-        if (uidValidity <= 0 || observedAt <= 0) return false
-        val key = accountId to folder
-        val latest = observations[key] ?: 0L
-        if (observedAt < latest) return false
+        if (!canObserve(accountId, folder, uidValidity, observedAt)) return false
         if (mailboxUidValidity(accountId, folder) != uidValidity) {
             val db = writableDatabase
             db.beginTransaction()
             try {
-                db.delete("messages", "accountId=? AND folder=?", arrayOf(accountId, folder))
-                val row = ContentValues().apply {
-                    put("accountId", accountId)
-                    put("folder", folder)
-                    put("uidValidity", uidValidity)
-                }
-                check(db.insertWithOnConflict("mailboxes", null, row, SQLiteDatabase.CONFLICT_REPLACE) >= 0)
+                syncMailboxRow(db, accountId, folder, uidValidity)
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
         }
-        observations[key] = observedAt
+        observations[accountId to folder] = observedAt
+        return true
+    }
+
+    /**
+     * Atomically apply envelopes and remove absent UIDs only from the range
+     * actually verified for this account, folder, and mailbox generation.
+     * Search pages never delete rows just because they did not match.
+     */
+    @Synchronized
+    fun cachePage(accountId: String, folder: String, page: ImapService.Page): Boolean {
+        val validity = page.uidValidity
+        val stamp = page.mailboxObservation
+        if (!canObserve(accountId, folder, validity, stamp)) return false
+        val range = page.verifiedRange
+        val uids = page.envelopes.map { it.uid }
+        if (uids.size > UidPaging.MAX_PAGE_SIZE || uids.toSet().size != uids.size ||
+            (range != null && (range.isEmpty() || range.first < 1 || range.last > UidPaging.MAX_UID)) ||
+            page.envelopes.any { it.uidValidity != validity || it.mailboxObservation != stamp ||
+                it.uid !in 1..UidPaging.MAX_UID || (range != null && it.uid !in range) }) return false
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            syncMailboxRow(db, accountId, folder, validity)
+            for (envelope in page.envelopes) writeEnvelope(db, accountId, folder, envelope)
+            if (range != null) {
+                val present = if (uids.isEmpty()) "" else " AND uid NOT IN (" + uids.joinToString(",") { "?" } + ")"
+                val args = listOf(accountId, folder, validity.toString(), range.first.toString(), range.last.toString()) +
+                    uids.map(Long::toString)
+                db.delete("messages", "accountId=? AND folder=? AND uidValidity=? AND uid>=? AND uid<=?$present",
+                    args.toTypedArray())
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        observations[accountId to folder] = stamp
         return true
     }
 
@@ -194,7 +234,10 @@ class MailDb internal constructor(context: Context) :
     @Synchronized
     fun upsertEnvelope(accountId: String, folder: String, e: ImapService.Envelope) {
         if (e.uid <= 0 || !observeMailbox(accountId, folder, e.uidValidity, e.mailboxObservation)) return
-        val db = writableDatabase
+        writeEnvelope(writableDatabase, accountId, folder, e)
+    }
+
+    private fun writeEnvelope(db: SQLiteDatabase, accountId: String, folder: String, e: ImapService.Envelope) {
         val cv = ContentValues().apply {
             put("fromName", e.fromName)
             put("fromEmail", e.fromEmail)
@@ -255,14 +298,53 @@ class MailDb internal constructor(context: Context) :
         return out
     }
 
+    // Don't copy large cached bodies, attachment JSON or address headers
+    // into each inbox/search cursor window. Open/reply loads the exact row.
+    private val listColumns = arrayOf("accountId", "folder", "uid", "fromName", "fromEmail",
+        "subject", "dateMillis", "seen", "flagged", "hasAttachment", "messageId",
+        "inReplyTo", "refs", "uidValidity")
+
+    fun listRows(accountId: String, folder: String, unreadFirst: Boolean = false): List<CachedMessage> {
+        val order = if (unreadFirst) "seen ASC, dateMillis DESC, uid DESC" else "dateMillis DESC, uid DESC"
+        return readableDatabase.query("messages", listColumns, "accountId=? AND folder=?",
+            arrayOf(accountId, folder), null, null, order).use { c ->
+            buildList { while (c.moveToNext()) add(read(c, includeBody = false)) }
+        }
+    }
+
+    /** Merge cached matches with at most the verified server-hit cap. */
+    fun searchRows(
+        accountId: String, folder: String, query: String, serverUidValidity: Long = 0L,
+        serverUids: Collection<Long> = emptyList()
+    ): List<CachedMessage> {
+        val like = searchPattern(query)
+        val server = serverUids.asSequence().filter { it in 1..UidPaging.MAX_UID }.distinct()
+            .take(UidPaging.MAX_SEARCH_HITS).toList().takeIf { serverUidValidity > 0L }.orEmpty()
+        val args = mutableListOf(accountId, folder, like, like, like, like)
+        val extra = if (server.isEmpty()) "" else {
+            args.add(serverUidValidity.toString())
+            args.addAll(server.map(Long::toString))
+            " OR (uidValidity=? AND uid IN (" + server.joinToString(",") { "?" } + "))"
+        }
+        return readableDatabase.query("messages", listColumns, "accountId=? AND folder=? AND ($localSearch$extra)",
+            args.toTypedArray(), null, null, "dateMillis DESC, uid DESC").use { c ->
+            buildList { while (c.moveToNext()) add(read(c, includeBody = false)) }
+        }
+    }
+
+    private fun searchPattern(query: String): String =
+        "%" + query.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+    private val localSearch = "fromName LIKE ? ESCAPE '\\' OR fromEmail LIKE ? ESCAPE '\\' " +
+        "OR subject LIKE ? ESCAPE '\\' OR bodyPlain LIKE ? ESCAPE '\\'"
+
     /** Offline search of the cached folder: sender, subject and any cached body. */
     fun search(accountId: String, folder: String, query: String): List<CachedMessage> {
-        val like = "%" + query.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        val like = searchPattern(query)
         val out = ArrayList<CachedMessage>()
         readableDatabase.query(
             "messages", null,
-            "accountId=? AND folder=? AND (fromName LIKE ? ESCAPE '\\' OR fromEmail LIKE ? ESCAPE '\\' " +
-                "OR subject LIKE ? ESCAPE '\\' OR bodyPlain LIKE ? ESCAPE '\\')",
+            "accountId=? AND folder=? AND ($localSearch)",
             arrayOf(accountId, folder, like, like, like, like),
             null, null, "dateMillis DESC"
         ).use { c -> while (c.moveToNext()) out.add(read(c)) }
@@ -320,7 +402,7 @@ class MailDb internal constructor(context: Context) :
         writableDatabase.delete("outbox", "accountId=?", arrayOf(accountId))
     }
 
-    private fun read(c: Cursor): CachedMessage = CachedMessage(
+    private fun read(c: Cursor, includeBody: Boolean = true): CachedMessage = CachedMessage(
         accountId = c.getString(c.getColumnIndexOrThrow("accountId")),
         folder = c.getString(c.getColumnIndexOrThrow("folder")),
         uid = c.getLong(c.getColumnIndexOrThrow("uid")),
@@ -331,18 +413,18 @@ class MailDb internal constructor(context: Context) :
         seen = c.getInt(c.getColumnIndexOrThrow("seen")) == 1,
         flagged = c.getInt(c.getColumnIndexOrThrow("flagged")) == 1,
         hasAttachment = c.getInt(c.getColumnIndexOrThrow("hasAttachment")) == 1,
-        bodyPlain = c.getString(c.getColumnIndexOrThrow("bodyPlain")),
-        bodyHtml = c.getString(c.getColumnIndexOrThrow("bodyHtml")),
-        blockedParts = c.getInt(c.getColumnIndexOrThrow("blockedParts")),
-        bodyFetched = c.getInt(c.getColumnIndexOrThrow("bodyFetched")) == 1,
-        attachmentsJson = c.getString(c.getColumnIndexOrThrow("attachmentsJson")),
+        bodyPlain = if (includeBody) c.getString(c.getColumnIndexOrThrow("bodyPlain")) else null,
+        bodyHtml = if (includeBody) c.getString(c.getColumnIndexOrThrow("bodyHtml")) else null,
+        blockedParts = if (includeBody) c.getInt(c.getColumnIndexOrThrow("blockedParts")) else 0,
+        bodyFetched = includeBody && c.getInt(c.getColumnIndexOrThrow("bodyFetched")) == 1,
+        attachmentsJson = if (includeBody) c.getString(c.getColumnIndexOrThrow("attachmentsJson")) else null,
         messageId = c.getString(c.getColumnIndexOrThrow("messageId")) ?: "",
         inReplyTo = c.getString(c.getColumnIndexOrThrow("inReplyTo")) ?: "",
         refs = c.getString(c.getColumnIndexOrThrow("refs")) ?: "",
         uidValidity = c.getLong(c.getColumnIndexOrThrow("uidValidity")),
-        replyToAddresses = c.getString(c.getColumnIndexOrThrow("replyToAddresses")),
-        originalToAddresses = c.getString(c.getColumnIndexOrThrow("originalToAddresses")),
-        originalCcAddresses = c.getString(c.getColumnIndexOrThrow("originalCcAddresses"))
+        replyToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("replyToAddresses")) else null,
+        originalToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalToAddresses")) else null,
+        originalCcAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalCcAddresses")) else null
     )
 
     // ---- Seen flags in bulk ----
