@@ -1,5 +1,6 @@
 package com.shomer.email
 
+import android.content.DialogInterface
 import android.content.Intent
 import android.os.Looper
 import android.view.KeyEvent
@@ -57,7 +58,7 @@ class ComposeSendReviewTest {
         assertTrue(dialog.isShowing)
         val text = dialog.findViewById<TextView>(android.R.id.message)!!.text.toString()
         assertEquals("From: sender@example.test\n\nTo:\nto@example.test\nsecond@example.test\n\nCc:\ncopy@example.test", text)
-        assertTrue(dialog.getButton(AlertDialog.BUTTON_NEGATIVE).hasFocus())
+        assertTrue(dialog.getButton(DialogInterface.BUTTON_NEGATIVE).hasFocus())
         assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
 
         @Suppress("DEPRECATION")
@@ -97,7 +98,7 @@ class ComposeSendReviewTest {
         activity.findViewById<Button>(R.id.sendButton).performClick()
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         activity.findViewById<EditText>(R.id.composeTo).setText("different@example.test")
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse(dialog.isShowing)
         assertFalse(activity.isFinishing)

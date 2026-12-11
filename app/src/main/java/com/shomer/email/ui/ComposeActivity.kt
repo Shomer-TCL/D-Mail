@@ -1,5 +1,6 @@
 package com.shomer.email.ui
 
+import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -261,9 +262,10 @@ class ComposeActivity : SoftKeyActivity() {
             .create()
         dialog.setOnDismissListener { if (sendConfirmation === dialog) sendConfirmation = null }
         sendConfirmation = dialog
+        holdToRecord.cancel()
         dialog.show()
         // First OK after opening is safe. Directional movement is needed to Queue.
-        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
+        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).requestFocus()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
