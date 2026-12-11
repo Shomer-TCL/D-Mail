@@ -15,6 +15,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnNextLayout
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -212,7 +213,7 @@ class MessageListActivity : SoftKeyActivity() {
             if (searchQuery != q) return@launch   // left search meanwhile
             result.onSuccess { uids ->
                 searchServerUids = uids
-                renderCache(focusFirst = true)
+                renderCache(focusFirst = false)
                 showStatus(getString(R.string.search_done_fmt, adapter.itemCount))
             }.onFailure {
                 showStatus(getString(R.string.search_offline_fmt, adapter.itemCount))
@@ -220,12 +221,19 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
+    private var navigationRevision = 0L
+    private var readerReturn: MessageAdapter.MessageKey? = null
+    private var conversationReturn: MessageAdapter.MessageKey? = null
+
     private fun closeThread() {
         openThread = null
         t9.setLength(0)
         status.visibility = View.GONE
         updateTitle()
-        renderCache(focusFirst = true)
+        renderCache(focusFirst = false)
+        val returning = conversationReturn
+        conversationReturn = null
+        requestRowFocus(returning)
     }
 
     private fun exitSearch() {
@@ -245,10 +253,40 @@ class MessageListActivity : SoftKeyActivity() {
         if (focusFirst) focusFirstRow()
     }
 
-    private fun focusFirstRow() {
-        list.post {
-            list.scrollToPosition(0)
-            list.post { list.getChildAt(0)?.requestFocus() }
+    private fun focusFirstRow() = requestRowFocus(null)
+
+    private fun requestRowFocus(key: MessageAdapter.MessageKey?, visitedWindow: Boolean = false) {
+        val position = if (key == null) 0 else adapter.positionFor(key)
+        if (position < 0 || position >= adapter.itemCount) return
+        val expected = ++navigationRevision
+        val initialFocus = currentFocus
+        val initialRow = focusedRowIdentity(initialFocus)
+        val wanted = adapter.getItemId(position)
+        fun restore() {
+            val focused = currentFocus
+            if (navigationRevision != expected || !list.isAttachedToWindow ||
+                (focused != null && focused !== initialFocus && focused !== list) ||
+                (initialRow != null && focused === initialFocus && focusedRowIdentity(focused) != initialRow)
+            ) return
+            if (!hasWindowFocus() && !visitedWindow) return
+            val holder = list.findViewHolderForItemId(wanted)
+            holder?.takeIf { it.bindingAdapterPosition != RecyclerView.NO_POSITION }?.itemView?.requestFocus()
+        }
+        list.doOnNextLayout { restore() }
+        list.scrollToPosition(position)
+    }
+
+    override fun focusedRowIdentity(view: View?): Long? = if (::list.isInitialized && view != null)
+        list.findContainingViewHolder(view)?.itemId?.takeUnless { it == RecyclerView.NO_ID } else null
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            navigationRevision++
+        } else if (::list.isInitialized) {
+            val returning = readerReturn ?: return
+            readerReturn = null
+            requestRowFocus(returning, visitedWindow = true)
         }
     }
 
@@ -276,13 +314,17 @@ class MessageListActivity : SoftKeyActivity() {
             }
         }
         if (inThread != null || !Settings.threaded(this) || searchQuery != null) threadOf = emptyMap()
+        val conversationKeys = threadOf.mapValues { (_, members) ->
+            MessageAdapter.MessageKey.of(members.minBy { it.uid })
+        }
         val sel = selected
         adapter.submit(
             if (sel == null) rows
             else rows.map { r ->
                 val on = membersOf(r).all { it in sel }
                 r.copy(subject = getString(if (on) R.string.select_on_fmt else R.string.select_off_fmt, r.subject))
-            }
+            },
+            conversationKeys = conversationKeys
         )
         if (digits.isNotEmpty()) {
             showStatus(
@@ -295,13 +337,15 @@ class MessageListActivity : SoftKeyActivity() {
     override val okClicksOnRelease = true
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) navigationRevision++
+        val revision = navigationRevision
         // a Menu key opens More, on key up so the menu's window doesn't get the release
         if (event.keyCode == KeyEvent.KEYCODE_MENU) {
             if (event.action == KeyEvent.ACTION_UP && !event.isCanceled && ::list.isInitialized) moreMenu()
             return true
         }
         // up/down: exactly one message per press
-        if (::list.isInitialized && list.stepRow(event)) return true
+        if (::list.isInitialized && list.stepRow(event) { revision == navigationRevision }) return true
         return super.dispatchKeyEvent(event)
     }
 
@@ -441,17 +485,19 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun openMessage(position: Int) {
         val msg = adapter.getItem(position) ?: return
+        val rowKey = adapter.keyAt(position)
         val sel = selected
         if (sel != null) {
             val members = membersOf(msg)
             if (members.all { it in sel }) sel.removeAll(members) else sel.addAll(members)
             updateTitle()
             show()
-            list.post { list.layoutManager?.findViewByPosition(position)?.requestFocus() }
+            requestRowFocus(rowKey)
             return
         }
         val group = threadOf[msg.uid]
         if (openThread == null && group != null && group.size > 1) {
+            conversationReturn = rowKey
             openThread = group.map { it.uid }.toSet()
             t9.setLength(0)
             status.visibility = View.GONE
@@ -460,6 +506,7 @@ class MessageListActivity : SoftKeyActivity() {
             focusFirstRow()
             return
         }
+        readerReturn = rowKey
         startActivity(
             Intent(this, ReadActivity::class.java)
                 .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, account.id)

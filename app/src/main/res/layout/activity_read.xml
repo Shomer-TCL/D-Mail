@@ -54,7 +54,7 @@
             android:text="@string/read_forward" />
         <Button android:id="@+id/deleteButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-            android:text="@string/read_delete" />
+            android:text="@string/select_actions" />
         <Button android:id="@+id/prevButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
             android:text="@string/read_prev" />

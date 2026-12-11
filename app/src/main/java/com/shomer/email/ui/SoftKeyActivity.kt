@@ -26,6 +26,12 @@ open class SoftKeyActivity : ScaledActivity() {
      */
     protected open val okClicksOnRelease = false
     private val okHold = OkHold()
+    protected open fun focusedRowIdentity(view: View?): Long? = null
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) okHold.reset()
+    }
 
     override fun setContentView(layoutResID: Int) {
         val root = LinearLayout(this)
@@ -88,7 +94,7 @@ open class SoftKeyActivity : ScaledActivity() {
                 return true // consume DOWN and UP so nothing else reacts
             }
         }
-        if (okClicksOnRelease && okHold.handle(event, currentFocus)) {
+        if (okClicksOnRelease && okHold.handle(event, currentFocus, focusedRowIdentity(currentFocus))) {
             return true
         }
         return super.dispatchKeyEvent(event)

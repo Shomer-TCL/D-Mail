@@ -6,6 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
 import com.shomer.email.contacts.ContactPhotos
@@ -24,13 +25,42 @@ class MessageAdapter(
     private val onLongPress: (position: Int) -> Unit
 ) : RecyclerView.Adapter<MessageAdapter.Holder>() {
 
-    private val items = ArrayList<MailDb.CachedMessage>()
-
-    fun submit(list: List<MailDb.CachedMessage>) {
-        items.clear()
-        items.addAll(list)
-        notifyDataSetChanged()
+    data class MessageKey(val accountId: String, val folder: String, val generation: Long, val uid: Long) {
+        companion object {
+            fun of(message: MailDb.CachedMessage) =
+                MessageKey(message.accountId, message.folder, message.uidValidity, message.uid)
+        }
     }
+
+    private var items = emptyList<MailDb.CachedMessage>()
+    private var keys = emptyList<MessageKey>()
+    private val ids = mutableMapOf<MessageKey, Long>()
+    private var nextId = 0L
+
+    init { setHasStableIds(true) }
+
+    fun submit(list: List<MailDb.CachedMessage>, conversationKeys: Map<Long, MessageKey> = emptyMap()) {
+        val old = items
+        val oldKeys = keys
+        val newKeys = list.map { conversationKeys[it.uid] ?: MessageKey.of(it) }
+        val updates = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize() = old.size
+            override fun getNewListSize() = list.size
+            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int) =
+                oldKeys[oldItemPosition] == newKeys[newItemPosition]
+            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int) =
+                old[oldItemPosition] == list[newItemPosition]
+        })
+        items = list
+        keys = newKeys
+        updates.dispatchUpdatesTo(this)
+    }
+
+    override fun getItemId(position: Int): Long =
+        keys.getOrNull(position)?.let { ids.getOrPut(it) { nextId++ } } ?: RecyclerView.NO_ID
+
+    fun keyAt(position: Int): MessageKey? = keys.getOrNull(position)
+    fun positionFor(key: MessageKey): Int = keys.indexOf(key)
 
     fun getItem(position: Int): MailDb.CachedMessage? = items.getOrNull(position)
 
@@ -94,10 +124,13 @@ class MessageAdapter(
         holder.monogram.visibility = View.VISIBLE
         holder.avatar.setImageBitmap(null)
         val email = e.fromEmail
+        holder.avatar.tag = email
         val ctx = holder.itemView.context.applicationContext
+        val boundId = getItemId(position)
         scope.launch {
             val bmp = withContext(Dispatchers.IO) { ContactPhotos.lookup(ctx, email) }
-            if (holder.bindingAdapterPosition == position && bmp != null) {
+            if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION &&
+                holder.itemId == boundId && holder.avatar.tag == email && bmp != null) {
                 holder.avatar.setImageBitmap(bmp)
                 holder.monogram.visibility = View.GONE
             }

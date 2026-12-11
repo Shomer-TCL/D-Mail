@@ -93,7 +93,7 @@ class ReadActivity : SoftKeyActivity() {
 
         findViewById<Button>(R.id.replyButton).setOnClickListener { reply() }
         findViewById<Button>(R.id.forwardButton).setOnClickListener { forward() }
-        findViewById<Button>(R.id.deleteButton).setOnClickListener { deleteCurrent() }
+        findViewById<Button>(R.id.deleteButton).setOnClickListener { readerActions() }
         findViewById<Button>(R.id.prevButton).setOnClickListener { move(-1) }
         findViewById<Button>(R.id.nextButton).setOnClickListener { move(+1) }
 
@@ -553,24 +553,52 @@ class ReadActivity : SoftKeyActivity() {
 
     // ---- Soft keys ----
 
-    /** Left = Reply everywhere. Right = View cycle in Pro, read/unread otherwise. */
-    private fun updateSoftKeys() {
-        if (FlavorConfig.IMAGES) {
-            // Label shows the view the key switches TO.
-            val label = if (viewMode == SafeWebView.RenderMode.HTML)
-                getString(R.string.softkey_text) else getString(R.string.softkey_html)
-            setSoftKeys(
-                getString(R.string.read_reply), { reply() },
-                label, { toggleHtml() }
-            )
-        } else {
-            val seen = current()?.seen != false
-            setSoftKeys(
-                getString(R.string.read_reply), { reply() },
-                getString(if (seen) R.string.action_mark_unread else R.string.action_mark_read),
-                { toggleSeen() }
-            )
+    private fun updateSoftKeys() = setSoftKeys(
+        getString(R.string.read_reply), { reply() },
+        getString(R.string.select_actions), { readerActions() }
+    )
+
+    private fun readerActions() {
+        val message = current() ?: return
+        val token = messageScope.token
+        val entries = mutableListOf<Pair<String, () -> Unit>>()
+        entries.add(getString(R.string.action_reply_all) to { reply(all = true) })
+        entries.add(getString(R.string.action_forward) to { forward() })
+        entries.add(getString(if (message.seen) R.string.action_mark_unread else R.string.action_mark_read) to { toggleSeen() })
+        if (FlavorConfig.IMAGES) entries.add(getString(R.string.read_view_mode) to { pickViewMode() })
+        if (FlavorConfig.ATTACHMENTS && attachments().isNotEmpty()) {
+            entries.add(getString(R.string.read_attachments_title) to { attachmentDialog() })
         }
+        entries.add(getString(R.string.action_trash) to { deleteCurrent() })
+        AlertDialog.Builder(this)
+            .setTitle(R.string.select_actions)
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which ->
+                if (messageScope.isCurrent(token) && current()?.uid == message.uid) entries[which].second()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun pickViewMode() {
+        if (!FlavorConfig.IMAGES) return
+        val token = messageScope.token
+        val modes = listOf(SafeWebView.RenderMode.TEXT, SafeWebView.RenderMode.TEXT_IMG, SafeWebView.RenderMode.HTML)
+        val labels = arrayOf(getString(R.string.view_text), getString(R.string.view_textimg), getString(R.string.view_html))
+        AlertDialog.Builder(this)
+            .setTitle(R.string.read_view_mode)
+            .setSingleChoiceItems(labels, modes.indexOf(viewMode)) { dialog, choice ->
+                dialog.dismiss()
+                if (messageScope.isCurrent(token)) {
+                    viewMode = modes[choice]
+                    if (viewMode != SafeWebView.RenderMode.HTML) lastNonHtmlMode = viewMode
+                    current()?.let {
+                        render(it)
+                        updateImagesLine()
+                    }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun toggleSeen() {
