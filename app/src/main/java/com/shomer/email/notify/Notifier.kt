@@ -183,7 +183,7 @@ object Notifier {
         val ctx = context.applicationContext
         acknowledgements.execute {
             try {
-                acknowledge(ctx, parts[1], parts[2], through)
+                runCatching { acknowledge(ctx, parts[1], parts[2], through) }
             } finally {
                 done()
             }
@@ -212,7 +212,12 @@ object Notifier {
             cancelSurface(context, account.id)
             return true
         }
-        if (!canPost(context)) return false
+        if (!canPost(context) || !Settings.accountNotifiable(context, account.id)) return false
+        val db = MailDb.get(context)
+        if (db.mailboxUidValidity(account.id, "INBOX") != state.validity) {
+            cancelSurface(context, account.id)
+            return false
+        }
         val intent = Intent(context, MessageListActivity::class.java)
             .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -240,7 +245,6 @@ object Notifier {
                 .build())
 
         if (Settings.notifyShowHeader(context)) {
-            val db = MailDb.get(context)
             val style = NotificationCompat.InboxStyle()
             for (uid in state.previews.asReversed()) {
                 db.notificationPreview(account.id, state.validity, uid)?.let { (from, subject) ->
