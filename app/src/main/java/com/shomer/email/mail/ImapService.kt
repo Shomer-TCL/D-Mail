@@ -251,12 +251,17 @@ class ImapService(
                 BodyTerm(q)
             )
         )
-        val matches = folder.search(term)
         val cap = limit.coerceIn(1, UidPaging.MAX_SEARCH_HITS)
-        val hits = matches.sortedByDescending { it.messageNumber }.take(cap).toTypedArray()
+        val matches = folder.doCommand { ServerSearch.run(it, term, cap) } as ServerSearch.Result
+        // An intervening expunge may remove a hit; resolve exact UIDs rather
+        // than reusing sequence numbers, which can now refer to another mail.
+        val hits = if (matches.newest.isEmpty()) emptyArray() else
+            folder.getMessagesByUID(matches.newest).filterNotNull().toTypedArray()
         if (hits.isNotEmpty()) folder.fetch(hits, envelopeProfile())
-        Page(hits.map { toEnvelope(folder, it, stamp) }, folder.messageCount, null, folder.uidValidity, stamp,
-            searchTruncated = matches.size > cap)
+        val selected = matches.newest.toSet()
+        val envelopes = hits.map { toEnvelope(folder, it, stamp) }.filter { it.uid in selected }
+            .sortedByDescending { it.uid }
+        Page(envelopes, folder.messageCount, null, folder.uidValidity, stamp, searchTruncated = matches.truncated)
     }
 
     private fun toEnvelope(folder: IMAPFolder, m: Message, observation: Long): Envelope {
