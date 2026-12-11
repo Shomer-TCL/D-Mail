@@ -1,5 +1,9 @@
 package com.shomer.email.notify
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -54,15 +58,33 @@ object Notifier {
         wm.enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
     }
 
+    fun canPost(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return false
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= 26) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val channel = manager?.getNotificationChannel(CHANNEL_ID) ?: return false
+            if (channel.importance == NotificationManager.IMPORTANCE_NONE) return false
+            if (Build.VERSION.SDK_INT >= 28 && channel.group != null &&
+                manager.getNotificationChannelGroup(channel.group)?.isBlocked == true) return false
+        }
+        return true
+    }
+
     /** Post one notification per account summarizing its new messages. */
-    fun notifyNewMail(context: Context, account: MailAccount, messages: List<ImapService.Envelope>) {
-        if (messages.isEmpty()) return
+    @SuppressLint("MissingPermission") // canPost also checks runtime and channel settings.
+    fun notifyNewMail(context: Context, account: MailAccount, messages: List<ImapService.Envelope>): Boolean {
+        if (messages.isEmpty() || !canPost(context)) return false
         val showHeader = Settings.notifyShowHeader(context)
         val count = messages.size
 
         val intent = Intent(context, MessageListActivity::class.java)
             .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        intent.data = android.net.Uri.Builder().scheme("dmail").authority("notification")
+            .appendPath(account.id).build()
         val pi = PendingIntent.getActivity(
             context, account.id.hashCode(), intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -75,6 +97,12 @@ object Notifier {
             .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(pi)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(context.getString(R.string.notify_channel_name))
+                .setContentText(text)
+                .build())
 
         if (showHeader) {
             val style = NotificationCompat.InboxStyle()
@@ -83,8 +111,9 @@ object Notifier {
             builder.setStyle(style)
         }
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(account.id.hashCode(), builder.build())
-        }
+        return runCatching {
+            NotificationManagerCompat.from(context).notify(account.id, 0, builder.build())
+            true
+        }.getOrDefault(false)
     }
 }

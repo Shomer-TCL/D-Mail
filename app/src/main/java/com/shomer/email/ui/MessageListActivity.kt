@@ -771,6 +771,33 @@ class MessageListActivity : SoftKeyActivity() {
 
     // ---- More menu ----
 
+    private fun showSentCopyStatus() {
+        val ctx = applicationContext
+        val accountId = account.id
+        lifecycleScope.launch {
+            val counts = withContext(Dispatchers.IO) { com.shomer.email.mail.SentCopy.status(ctx, accountId) }
+            val detail = listOfNotNull(
+                getString(R.string.sent_copy_pending_fmt, counts.pending).takeIf { counts.pending > 0 },
+                getString(R.string.sent_copy_failed_fmt, counts.failed).takeIf { counts.failed > 0 },
+                getString(R.string.sent_copy_folder_missing).takeIf { counts.missingFolder > 0 }
+            ).joinToString("\n").ifBlank { getString(R.string.sent_copy_none) }
+            val dialog = AlertDialog.Builder(this@MessageListActivity)
+                .setTitle(R.string.sent_copy_menu).setMessage(detail)
+                .setNegativeButton(android.R.string.cancel, null)
+            if (counts.failed > 0) dialog.setPositiveButton(R.string.sent_copy_retry) { _, _ ->
+                lifecycleScope.launch {
+                    val scheduled = withContext(Dispatchers.IO) {
+                        runCatching { com.shomer.email.mail.SentCopy.retryFailed(ctx, accountId) }.isSuccess
+                    }
+                    Toast.makeText(this@MessageListActivity,
+                        if (scheduled) R.string.sent_copy_retry_queued else R.string.action_failed,
+                        Toast.LENGTH_SHORT).show()
+                }
+            }
+            dialog.show()
+        }
+    }
+
     private fun moreMenu() {
         val entries = ArrayList<Pair<String, () -> Unit>>()
         entries.add(getString(R.string.menu_search) to { searchDialog() })
@@ -780,6 +807,7 @@ class MessageListActivity : SoftKeyActivity() {
         val nOut = db.pendingCount(PendingMail.OUTBOX)
         entries.add(getString(R.string.menu_drafts_fmt, nDrafts) to { draftsList() })
         entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })
+        entries.add(getString(R.string.sent_copy_menu) to { showSentCopyStatus() })
         entries.add(getString(R.string.menu_mark_all_read) to { markAllRead() })
         entries.add(
             getString(if (Settings.threaded(this)) R.string.menu_threads_off else R.string.menu_threads_on) to {

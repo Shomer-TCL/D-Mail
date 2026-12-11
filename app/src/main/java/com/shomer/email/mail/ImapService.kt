@@ -138,6 +138,36 @@ class ImapService(
         store.getFolder(folderName).unreadMessageCount
     }
 
+    internal data class NotificationBatch(
+        val uidValidity: Long, val mailboxObservation: Long, val through: Long,
+        val hasMore: Boolean, val unread: List<Envelope>
+    )
+
+    /** A bounded UID window, unaffected by shifting IMAP sequence numbers. */
+    internal fun notificationBatch(
+        prior: com.shomer.email.notify.NotificationCatchUp.Cursor?
+    ): NotificationBatch = withObservedFolder { folder, observation ->
+        val validity = folder.uidValidity
+        val next = folder.uidNext
+        val ceiling = if (next > 0) next - 1 else {
+            val count = folder.messageCount
+            if (count == 0) 0L else folder.getUID(folder.getMessage(count)).also {
+                check(it > 0L) { "Could not determine inbox state" }
+            }
+        }
+        val chunk = com.shomer.email.notify.NotificationCatchUp.window(prior, validity, ceiling)
+        val unread = if (!chunk.fetch) emptyList() else {
+            val after = checkNotNull(prior).through
+            val messages = folder.getMessagesByUID(after + 1, chunk.through).filterNotNull().toTypedArray()
+            if (messages.isNotEmpty()) folder.fetch(messages, envelopeProfile())
+            messages.filterNot { it.isSet(Flags.Flag.SEEN) || it.isSet(Flags.Flag.DELETED) }
+                .map { toEnvelope(folder, it, observation) }
+                .filter { it.uid > after && it.uid <= chunk.through }
+                .sortedByDescending { it.uid }
+        }
+        NotificationBatch(validity, observation, chunk.through, chunk.more, unread)
+    }
+
     /**
      * Envelope metadata only — no bodies, no attachment bytes.
      * Pass beforeSeq=null for the newest page; pass the previous Page's
@@ -401,12 +431,14 @@ class ImapService(
      * the Sent folder is searched for the mail's Message-ID, so a retry can
      * never leave two copies.
      */
-    fun appendSent(raw: ByteArray): SentCopy = withStore { store ->
+    fun appendSent(raw: ByteArray): SentCopy = appendSent(raw.inputStream())
+
+    fun appendSent(raw: java.io.InputStream): SentCopy = withStore { store ->
         if (isGmailHost(account.imapHost) ||
             (store as? com.sun.mail.imap.IMAPStore)?.hasCapability("X-GM-EXT-1") == true
         ) return@withStore SentCopy.GMAIL_SKIPPED
         val name = findSentFolder(store) ?: return@withStore SentCopy.NO_SENT_FOLDER
-        val msg = javax.mail.internet.MimeMessage(session(), raw.inputStream())
+        val msg = javax.mail.internet.MimeMessage(session(), raw)
         val folder = store.getFolder(name) as IMAPFolder
         folder.open(Folder.READ_WRITE)
         try {

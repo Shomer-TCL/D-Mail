@@ -127,6 +127,13 @@
             android:focusable="true" android:background="@drawable/focus_bg"
             android:minHeight="48dp" />
 
+        <Button android:id="@+id/notifyAccountsButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:visibility="gone" android:text="@string/notify_pick_title" />
+        <Button android:id="@+id/notifySystemButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:visibility="gone" android:text="@string/notify_system_settings" />
+
         <TextView
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:paddingTop="12dp"

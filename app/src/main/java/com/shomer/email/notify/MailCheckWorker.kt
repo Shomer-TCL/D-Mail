@@ -9,47 +9,43 @@ import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
 
-/**
- * Periodic background check for new mail. Envelope metadata only — the same
- * kosher IMAP layer; no bodies, no attachments.
- *
- * Per-account state ("highest UID seen") lives in the notify_state prefs so
- * enabling notifications never floods with old mail: the first pass just
- * records the current newest UID silently.
- */
+/** Periodic envelope-only check; no message bodies or attachment bytes are downloaded. */
 class MailCheckWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-
     override fun doWork(): Result {
         val ctx = applicationContext
-        if (Settings.notifyMode(ctx) == "off") return Result.success()
+        if (Settings.notifyMode(ctx) == "off" || !Notifier.canPost(ctx)) return Result.success()
+        var hasMore = false
         for (account in AccountStore.list(ctx)) {
+            if (isStopped) return Result.success()
             if (!Settings.accountNotifiable(ctx, account.id)) continue
-            runCatching { check(ctx, account) }
+            if (runCatching { check(ctx, account) }.getOrDefault(false)) hasMore = true
         }
-        return Result.success()
+        return if (hasMore) Result.retry() else Result.success()
     }
 
-    private fun check(ctx: Context, account: MailAccount) {
+    private fun check(ctx: Context, account: MailAccount): Boolean {
         val state = ctx.getSharedPreferences("notify_state", Context.MODE_PRIVATE)
-        val key = "lastUid_${account.id}"
-        val lastUid = state.getLong(key, 0L)
-
-        val page = ImapService(account, "INBOX").fetchPage(null, 10)
-        if (page.envelopes.isEmpty()) return
-        val maxUid = page.envelopes.maxOf { it.uid }
-
-        // Cache envelopes so the app opens fresh from the notification.
-        val db = MailDb.get(ctx)
-        for (e in page.envelopes) db.upsertEnvelope(account.id, "INBOX", e)
-
-        if (lastUid == 0L) {
-            // First run after enabling: set the baseline, don't notify old mail.
-            state.edit().putLong(key, maxUid).apply()
-            return
+        val throughKey = "lastUid_${account.id}"
+        val validityKey = "uidValidity_${account.id}"
+        val prior = state.getLong(validityKey, 0).takeIf { it > 0 }?.let {
+            NotificationCatchUp.Cursor(it, state.getLong(throughKey, 0).coerceAtLeast(0))
         }
+        fun enabled() = !isStopped && Settings.notifyMode(ctx) != "off" && Notifier.canPost(ctx) &&
+            Settings.accountNotifiable(ctx, account.id) && AccountStore.get(ctx, account.id) == account
 
-        val fresh = page.envelopes.filter { it.uid > lastUid && !it.seen }
-        state.edit().putLong(key, maxOf(lastUid, maxUid)).apply()
-        if (fresh.isNotEmpty()) Notifier.notifyNewMail(ctx, account, fresh)
+        val batch = ImapService(account, "INBOX").notificationBatch(prior)
+        if (!enabled()) return false
+        val db = MailDb.get(ctx)
+        if (!db.observeMailbox(account.id, "INBOX", batch.uidValidity, batch.mailboxObservation)) return false
+        for (mail in batch.unread) db.upsertEnvelope(account.id, "INBOX", mail)
+        fun current() = enabled() && db.mailboxUidValidity(account.id, "INBOX") == batch.uidValidity
+
+        val committed = NotificationCatchUp.commitIfHandled(
+            batch.unread.size,
+            post = { current() && Notifier.notifyNewMail(ctx, account, batch.unread) },
+            commit = { current() && state.edit().putLong(validityKey, batch.uidValidity)
+                .putLong(throughKey, batch.through).commit() }
+        )
+        return committed && batch.hasMore
     }
 }

@@ -11,6 +11,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.lifecycle.lifecycleScope
 import com.shomer.email.R
+import com.shomer.email.mail.ConnectionFailure
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.SmtpService
@@ -179,19 +180,26 @@ class SetupActivity : SoftKeyActivity() {
         saveButton.isEnabled = false
         showStatus(getString(R.string.setup_testing))
         lifecycleScope.launch {
-            val error: String? = withContext(Dispatchers.IO) {
-                try {
-                    ImapService(account).testConnection()
-                    SmtpService(account).testConnection()
-                    null
-                } catch (e: Exception) {
-                    // Never include credentials in surfaced errors.
-                    (e.message ?: e.javaClass.simpleName).take(200)
+            val error = withContext(Dispatchers.IO) {
+                val tests = listOf<Pair<Int, () -> Unit>>(
+                    R.string.setup_stage_incoming to { ImapService(account).testConnection() },
+                    R.string.setup_stage_outgoing to { SmtpService(account).testConnection() }
+                )
+                for ((stage, test) in tests) {
+                    try {
+                        test()
+                    } catch (e: Exception) {
+                        return@withContext stage to ConnectionFailure.from(e)
+                    }
                 }
+                null
             }
             saveButton.isEnabled = true
             if (error == null) {
-                AccountStore.save(this@SetupActivity, account)
+                if (runCatching { AccountStore.save(this@SetupActivity, account) }.isFailure) {
+                    showStatus(getString(R.string.setup_store_failure))
+                    return@launch
+                }
                 if (isTaskRoot) {
                     startActivity(
                         Intent(this@SetupActivity, MessageListActivity::class.java)
@@ -200,7 +208,14 @@ class SetupActivity : SoftKeyActivity() {
                 }
                 finish()
             } else {
-                showStatus(getString(R.string.setup_failed, error))
+                val tip = when (error.second) {
+                    ConnectionFailure.SIGN_IN -> R.string.setup_sign_in_failure
+                    ConnectionFailure.SECURITY -> R.string.setup_secure_failure
+                    ConnectionFailure.NETWORK -> R.string.setup_network_failure
+                    ConnectionFailure.INBOX -> R.string.setup_inbox_failure
+                    ConnectionFailure.SERVER -> R.string.setup_server_failure
+                }
+                showStatus(getString(R.string.setup_stage_failure_fmt, getString(error.first), getString(tip)))
             }
         }
     }

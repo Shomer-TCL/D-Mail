@@ -1,6 +1,7 @@
 package com.shomer.email.mail
 
 import android.content.Context
+import android.util.AtomicFile
 import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -14,6 +15,7 @@ import com.shomer.email.security.AccountStore
 import java.io.File
 import java.util.concurrent.TimeUnit
 import javax.mail.internet.MimeMessage
+import javax.mail.util.SharedFileInputStream
 
 /**
  * Copies of sent mail waiting to go into the account's IMAP Sent folder.
@@ -26,7 +28,7 @@ import javax.mail.internet.MimeMessage
  */
 object SentCopy {
     private const val TAG = "DMailSent"
-    /** Tries per copy; after the last failed one the copy is dropped (logged). */
+    /** Tries per copy; exhausted copies are kept for manual retry. */
     const val MAX_RUNS = 4
 
     fun dir(ctx: Context): File = File(ctx.filesDir, "sentcopy").apply { mkdirs() }
@@ -60,16 +62,65 @@ object SentCopy {
             if (isGmailHost(account.imapHost)) return
             val d = dir(ctx)
             val tmp = File(d, "${account.id}__${System.nanoTime()}.tmp")
-            tmp.outputStream().use { msg.writeTo(it) }
-            tmp.renameTo(File(d, tmp.name.removeSuffix(".tmp") + ".eml"))
-            kick(ctx)
-        } catch (e: Exception) {
-            Log.w(TAG, "could not keep a copy for Sent: ${e.message}")
+            try {
+                tmp.outputStream().use { msg.writeTo(it); it.fd.sync() }
+                check(tmp.renameTo(File(d, tmp.name.removeSuffix(".tmp") + ".eml")))
+                kick(ctx)
+            } finally {
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            Log.w(TAG, "Could not stage the Sent copy")
         }
     }
 
-    fun hasWaiting(ctx: Context): Boolean =
-        dir(ctx).listFiles { f -> f.name.endsWith(".eml") }?.isNotEmpty() == true
+    data class Status(val pending: Int, val failed: Int, val missingFolder: Int)
+
+    private const val NO_SENT_FOLDER = MAX_RUNS + 1
+    private val appendLock = Any()
+
+    private fun files(ctx: Context, accountId: String? = null): List<File> =
+        dir(ctx).listFiles { file -> file.isFile && file.name.endsWith(".eml") &&
+            (accountId == null || file.name.substringBefore("__") == accountId) }
+            ?.sortedBy { it.lastModified() }.orEmpty()
+
+    private fun marker(file: File) = AtomicFile(File(file.parentFile, "${file.name}.attempts"))
+
+    private fun attempts(file: File): Int = runCatching {
+        marker(file).readFully().decodeToString().toInt().coerceAtLeast(0)
+    }.getOrDefault(0)
+
+    private fun writeAttempts(file: File, value: Int) {
+        val marker = marker(file)
+        val output = marker.startWrite()
+        try {
+            output.write(value.toString().encodeToByteArray())
+            marker.finishWrite(output)
+        } catch (e: Exception) {
+            marker.failWrite(output)
+            throw e
+        }
+    }
+
+    fun status(ctx: Context, accountId: String): Status {
+        val a = files(ctx, accountId).map(::attempts)
+        return Status(a.count { it < MAX_RUNS }, a.count { it >= MAX_RUNS }, a.count { it == NO_SENT_FOLDER })
+    }
+
+    fun hasWaiting(ctx: Context): Boolean = files(ctx).any { attempts(it) < MAX_RUNS }
+
+    fun retryFailed(ctx: Context, accountId: String) {
+        resetAttempts(ctx, accountId)
+        kick(ctx)
+    }
+
+    internal fun resetAttempts(ctx: Context, accountId: String) = synchronized(appendLock) {
+        files(ctx, accountId).filter { attempts(it) >= MAX_RUNS }.forEach { marker(it).delete() }
+    }
+
+    private fun remove(file: File) {
+        if (file.delete() || !file.exists()) marker(file).delete()
+    }
 
     fun kick(ctx: Context) {
         val req = OneTimeWorkRequestBuilder<SentCopyWorker>()
@@ -80,31 +131,45 @@ object SentCopy {
             .enqueueUniqueWork("sentcopy", ExistingWorkPolicy.APPEND_OR_REPLACE, req)
     }
 
-    internal fun runOnce(ctx: Context, lastTry: Boolean): Boolean {
+    internal fun runOnce(
+        ctx: Context,
+        stopped: () -> Boolean,
+        accountLookup: (String) -> MailAccount? = { AccountStore.get(ctx, it) },
+        append: (MailAccount, File) -> ImapService.SentCopy = { account, file ->
+            SharedFileInputStream(file).use { ImapService(account).appendSent(it) }
+        }
+    ): Boolean = synchronized(appendLock) {
         var retry = false
-        val files = dir(ctx).listFiles { f -> f.name.endsWith(".eml") }?.sortedBy { it.name } ?: return false
-        for (f in files) {
-            val accountId = f.name.substringBefore("__")
-            val account = AccountStore.get(ctx, accountId)
-            if (account == null) { f.delete(); continue }
-            try {
-                val r = ImapService(account).appendSent(f.readBytes())
-                Log.i(TAG, "sent copy: $r")
-                f.delete()
-            } catch (e: Exception) {
-                Log.w(TAG, "append to Sent failed: ${e.message}")
-                if (lastTry) f.delete() else retry = true
+        for (file in files(ctx)) {
+            if (stopped()) break
+            val previous = attempts(file)
+            if (previous >= MAX_RUNS) continue
+            val account = accountLookup(file.name.substringBefore("__"))
+            if (account == null) {
+                // Preserve staged mail if account storage is temporarily unavailable.
+                if (runCatching { writeAttempts(file, MAX_RUNS) }.isFailure) retry = true
+                continue
+            }
+            val result = try {
+                append(account, file)
+            } catch (_: Exception) {
+                Log.w(TAG, "Could not save a copy to Sent")
+                val next = previous + 1
+                if (runCatching { writeAttempts(file, next) }.isFailure || next < MAX_RUNS) retry = true
+                continue
+            }
+            if (result == ImapService.SentCopy.NO_SENT_FOLDER) {
+                if (runCatching { writeAttempts(file, NO_SENT_FOLDER) }.isFailure) retry = true
+            } else {
+                remove(file)
+                if (file.exists()) retry = true
             }
         }
-        return retry
+        retry
     }
 }
 
 class SentCopyWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    companion object { private val lock = Any() }
-
-    override fun doWork(): Result = synchronized(lock) {
-        val lastTry = runAttemptCount + 1 >= SentCopy.MAX_RUNS
-        if (SentCopy.runOnce(applicationContext, lastTry)) Result.retry() else Result.success()
-    }
+    override fun doWork(): Result =
+        if (SentCopy.runOnce(applicationContext, stopped = { isStopped })) Result.retry() else Result.success()
 }

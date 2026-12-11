@@ -187,16 +187,26 @@ class SettingsActivity : SoftKeyActivity() {
             ),
             notifyModes.indexOf(Settings.notifyMode(this)).coerceAtLeast(0)
         ) {
-            val m = notifyModes[it]
-            if (m == "selected") {
-                Settings.setNotifyMode(this, m)
-                pickNotifyAccounts()
-            } else if (m != Settings.notifyMode(this)) {
-                Settings.setNotifyMode(this, m)
+            val mode = notifyModes[it]
+            val changed = mode != Settings.notifyMode(this)
+            if (changed) {
+                Settings.setNotifyMode(this, mode)
+                if (mode != "off") requestNotifyPermission()
             }
-            if (m != "off") requestNotifyPermission()
+            updateNotificationControls()
             Notifier.ensureScheduled(this)
         }
+        findViewById<View>(R.id.notifyAccountsButton).setOnClickListener { pickNotifyAccounts() }
+        findViewById<View>(R.id.notifySystemButton).setOnClickListener {
+            if (Build.VERSION.SDK_INT >= 26) {
+                startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
+            } else {
+                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:$packageName")))
+            }
+        }
+        updateNotificationControls()
 
         bindSpinner(
             R.id.notifyContentSpinner,
@@ -280,6 +290,20 @@ class SettingsActivity : SoftKeyActivity() {
     override fun onResume() {
         super.onResume()
         updateKeyInfoVisibility() // appears once custom keys have been learned
+        updateNotificationControls()
+    }
+
+    private fun updateNotificationControls() {
+        val mode = Settings.notifyMode(this)
+        findViewById<View>(R.id.notifyAccountsButton).visibility =
+            if (mode == "selected") View.VISIBLE else View.GONE
+        findViewById<View>(R.id.notifySystemButton).visibility =
+            if (mode != "off" && !Notifier.canPost(this)) View.VISIBLE else View.GONE
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == 77) updateNotificationControls()
     }
 
     /** The report entry only exists after custom soft keys are set up. */
