@@ -15,15 +15,17 @@ compile time in `app/src/<flavor>/java/com/shomer/email/FlavorConfig.kt`.
 | --- | --- | --- | --- | --- |
 | **D-Mail Kosher** | `kosher` / `com.shomer.email` | Never downloaded; metadata only | Not available | Not available |
 | **D-Mail Plus** | `plus` / `com.shomer.email.plus` | Open, save or send on request | Not available | Not available |
-| **D-Mail Pro** | `pro` / `com.shomer.email.pro` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Loaded by WebView only after opt-in |
-| **D-Mail Max** | `gefilte` / `com.shomer.email.gefilte` | Open, save or send on request | Remote images loaded by WebView after opt-in; embedded images fetched by the app | Loaded by WebView only after opt-in |
+| **D-Mail Pro** | `pro` / `com.shomer.email.pro` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Fetched by the app after opt-in, within message limits |
+| **D-Mail Max** | `gefilte` / `com.shomer.email.gefilte` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Fetched by the app after opt-in, within message limits |
 
 All editions open messages as text by default (Pro/Max can show unloaded image
 placeholders or use a chosen default view). Remote images are off by default;
 Pro/Max can load them for one message or use an explicitly enabled automatic
 setting. A one-message approval never carries over to the next message. Links
-do not navigate automatically, and JavaScript and file/content access remain
-off even when images are enabled. The four-edition privacy suite gates future
+do not navigate automatically. The reader bounds combined message body size
+and the count, bytes and pixels of loaded images. The WebView receives only
+locally prepared images; its own networking, JavaScript and file/content
+access stay off. The four-edition privacy suite gates future
 CI builds and releases; see [BUILDING.md](BUILDING.md).
 
 ## Features
