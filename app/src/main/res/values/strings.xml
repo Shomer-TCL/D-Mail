@@ -340,12 +340,12 @@
     <string name="draft_delete_confirm">Delete this draft?</string>
     <string name="menu_drafts_fmt">Drafts (%1$d)</string>
     <string name="menu_outbox_fmt">Outbox (%1$d)</string>
-    <string name="outbox_title">Outbox</string>
-    <string name="outbox_none">The Outbox is empty.</string>
+    <string name="outbox_title_fmt">Outbox: %1$s</string>
+    <string name="outbox_none_fmt">No Outbox mail for %1$s.</string>
     <string name="outbox_waiting">Waiting for a connection</string>
     <string name="outbox_retrying_fmt">Tried %1$d times: %2$s</string>
     <string name="outbox_stuck_fmt">Stopped trying: %1$s. Pick Send now to try again.</string>
-    <string name="outbox_send_all">Send all now</string>
+    <string name="outbox_send_all_fmt">Send all now (%1$d)</string>
     <string name="outbox_send_now">Send now</string>
     <string name="outbox_edit">Edit (moves it back to Drafts)</string>
     <string name="outbox_delete">Delete</string>

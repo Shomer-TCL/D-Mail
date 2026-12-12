@@ -135,8 +135,8 @@ object PendingMail {
     }
 
     /** Reopen or run an old pre-upgrade worker to repair lost scheduling. */
-    fun kickOutbox(ctx: Context) {
-        MailDb.get(ctx).pendingList(OUTBOX, null).filter { OutboxState.schedule(it.attempts) }
+    fun kickOutbox(ctx: Context, accountId: String? = null) {
+        MailDb.get(ctx).pendingList(OUTBOX, accountId).filter { OutboxState.schedule(it.attempts) }
             .forEach { scheduleOutboxItem(ctx, it.id) }
     }
 

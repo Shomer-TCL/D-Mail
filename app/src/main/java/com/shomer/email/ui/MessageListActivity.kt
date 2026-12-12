@@ -186,8 +186,10 @@ class MessageListActivity : SoftKeyActivity() {
         }
         renderCache(focusFirst = false)
         scheduleAutoRefresh()
-        // Anything left in the Outbox goes as soon as there is a network.
-        if (db.pendingCount(PendingMail.OUTBOX) > 0) runCatching { PendingMail.kickOutbox(this) }
+        // Repair lost scheduling for this account only; existing background jobs keep running.
+        if (db.pendingCount(PendingMail.OUTBOX, account.id) > 0) {
+            runCatching { PendingMail.kickOutbox(this, account.id) }
+        }
         if (com.shomer.email.mail.SentCopy.hasWaiting(this)) com.shomer.email.mail.SentCopy.kick(this)
     }
 
@@ -762,7 +764,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun outboxList() {
-        val out = db.pendingList(PendingMail.OUTBOX, null)
+        val out = db.pendingList(PendingMail.OUTBOX, account.id)
         if (out.isEmpty()) {
             Toast.makeText(this, R.string.outbox_none, Toast.LENGTH_LONG).show()
             return
@@ -772,9 +774,9 @@ class MessageListActivity : SoftKeyActivity() {
             val sender = AccountStore.get(this, it.accountId)?.email ?: getString(R.string.outbox_error_account)
             pendingLabel(it) + "\n" + getString(R.string.outbox_from_fmt, sender) + "\n" + outboxState(it)
         }.toMutableList()
-        if (sendable.isNotEmpty()) labels.add(getString(R.string.outbox_send_all))
+        if (sendable.isNotEmpty()) labels.add(getString(R.string.outbox_send_all_fmt, sendable.size))
         AlertDialog.Builder(this)
-            .setTitle(R.string.outbox_title)
+            .setTitle(getString(R.string.outbox_title_fmt, account.email))
             .setItems(labels.toTypedArray()) { _, which ->
                 if (which == out.size) sendOutboxNow(sendable)
                 else openOutboxItem(out[which].id)
@@ -784,7 +786,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun openOutboxItem(id: Long) {
-        val p = db.pending(PendingMail.OUTBOX, id)
+        val p = db.pending(PendingMail.OUTBOX, id)?.takeIf { it.accountId == account.id }
         if (p == null) { outboxChanged(); return }
         val dialog = AlertDialog.Builder(this).setTitle(pendingLabel(p))
         when {
@@ -816,7 +818,7 @@ class MessageListActivity : SoftKeyActivity() {
         AlertDialog.Builder(this)
             .setMessage(if (uncertain) R.string.outbox_remove_uncertain_confirm else R.string.outbox_delete_confirm)
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                val p = db.pending(PendingMail.OUTBOX, id)
+                val p = db.pending(PendingMail.OUTBOX, id)?.takeIf { it.accountId == account.id }
                 val allowed = if (uncertain) p?.attempts == OutboxState.UNCERTAIN
                     else p != null && OutboxState.unsent(p.attempts)
                 if (p == null || !allowed || !db.removeOutbox(id, p.attempts)) outboxChanged()
@@ -835,7 +837,7 @@ class MessageListActivity : SoftKeyActivity() {
     private fun sendOutboxNow(items: List<MailDb.Pending>) {
         var scheduled = false
         items.forEach { p ->
-            if (OutboxState.unsent(p.attempts) && db.compareOutbox(p.id, p.attempts, 0)) {
+            if (p.accountId == account.id && OutboxState.unsent(p.attempts) && db.compareOutbox(p.id, p.attempts, 0)) {
                 if (runCatching { PendingMail.scheduleOutboxItem(this, p.id, now = true) }.isSuccess) scheduled = true
             }
         }
@@ -970,7 +972,7 @@ class MessageListActivity : SoftKeyActivity() {
         if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
         val localDrafts = db.pendingList(PendingMail.DRAFTS, account.id)
         val nDrafts = localDrafts.size + recoverableDrafts().size
-        val nOut = db.pendingCount(PendingMail.OUTBOX)
+        val nOut = db.pendingCount(PendingMail.OUTBOX, account.id)
         entries.add(getString(R.string.menu_drafts_fmt, nDrafts) to { draftsList() })
         entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })
         entries.add(getString(R.string.sent_copy_menu) to { showSentCopyStatus() })

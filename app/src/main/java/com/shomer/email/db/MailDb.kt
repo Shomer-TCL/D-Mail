@@ -580,8 +580,11 @@ class MailDb internal constructor(context: Context) :
         return out
     }
 
-    fun pendingCount(table: String): Int =
-        readableDatabase.rawQuery("SELECT COUNT(*) FROM $table", null)
+    fun pendingCount(table: String, accountId: String? = null): Int =
+        readableDatabase.rawQuery(
+            if (accountId == null) "SELECT COUNT(*) FROM $table" else "SELECT COUNT(*) FROM $table WHERE accountId=?",
+            accountId?.let { arrayOf(it) }
+        )
             .use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
     fun deletePending(table: String, id: Long) {
