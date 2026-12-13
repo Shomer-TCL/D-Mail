@@ -22,7 +22,15 @@ internal class ComposerJournal(context: Context) {
         val sharedCursor: Int = 0)
 
     /** Only one live editor may claim this recovery token; rotations release ownership. */
-    fun claim(key: String, owner: Any): Boolean = editors.putIfAbsent(dir(key).path, owner) == null
+    fun claim(key: String, owner: Any): Boolean {
+        val path = dir(key).path
+        if (retiring.contains(path) || editors.putIfAbsent(path, owner) != null) return false
+        if (retiring.contains(path)) {
+            editors.remove(path, owner)
+            return false
+        }
+        return true
+    }
     fun release(key: String, owner: Any) { editors.remove(dir(key).path, owner) }
 
     fun enqueue(edit: Edit, strict: Boolean = false): CompletableDeferred<Boolean> {
@@ -39,8 +47,11 @@ internal class ComposerJournal(context: Context) {
 
     fun retire(key: String) {
         val path = dir(key).path
+        if (!retiring.add(path)) return
         latest.remove(path)
-        writes.execute { remove(key) }
+        writes.execute {
+            try { remove(key) } finally { retiring.remove(path) }
+        }
     }
 
     fun awaitWrites() = writes.submit {}.get()
@@ -85,8 +96,11 @@ internal class ComposerJournal(context: Context) {
         edit.sourceRevision?.let { raw.put("sourceRevision", it) }
         val stream = target.startWrite()
         try {
-            stream.write(raw.toString().toByteArray(Charsets.UTF_8))
+            val bytes = raw.toString().toByteArray(Charsets.UTF_8)
+            stream.write(bytes)
+            stream.fd.sync() // AtomicFile itself only logs sync failures on some Android releases.
             target.finishWrite(stream)
+            check(target.readFully().contentEquals(bytes)) { "Could not commit draft recovery" }
             runCatching { collectUnreferenced(edit.key, edit.draft.files) }
         } catch (e: Exception) {
             target.failWrite(stream)
@@ -97,7 +111,10 @@ internal class ComposerJournal(context: Context) {
     fun get(key: String): Edit? {
         if (!KEY.matches(key)) return null
         val path = dir(key).path
-        return latest[path] ?: synchronized(diskLock) { latest[path] ?: read(key) }
+        if (retiring.contains(path)) return null
+        return latest[path] ?: synchronized(diskLock) {
+            if (retiring.contains(path)) null else latest[path] ?: read(key)
+        }
     }
 
     private fun read(key: String): Edit? = runCatching {
@@ -221,6 +238,7 @@ internal class ComposerJournal(context: Context) {
         private val spoolLock = Any()
         private val latest = ConcurrentHashMap<String, Edit>()
         private val editors = ConcurrentHashMap<String, Any>()
+        private val retiring = ConcurrentHashMap.newKeySet<String>()
         private val staging = hashSetOf<String>()
         private val pins = hashMapOf<String, Int>()
         private val deferredDeletes = hashSetOf<String>()
