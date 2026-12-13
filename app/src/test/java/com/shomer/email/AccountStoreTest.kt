@@ -6,6 +6,8 @@ import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
 import org.json.JSONArray
 import org.junit.Assert.*
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -24,6 +26,12 @@ class AccountStoreTest {
         EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
+
+    @Before @After fun isolateEncryptedAccountPreferences() {
+        // Robolectric can reuse preferences when editions reuse a test process.
+        assertTrue(prefs("dmail_accounts").edit().clear().commit())
+        assertTrue(prefs("dmail_credentials").edit().clear().commit())
+    }
 
     @Test fun olderRecordsDefaultBothLoginNamesToEmail() {
         val rows = JSONArray(AccountStore.encode(listOf(a)))
