@@ -766,7 +766,7 @@ class MessageListActivity : SoftKeyActivity() {
     private fun outboxList() {
         val out = db.pendingList(PendingMail.OUTBOX, account.id)
         if (out.isEmpty()) {
-            Toast.makeText(this, R.string.outbox_none, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, getString(R.string.outbox_none_fmt, account.email), Toast.LENGTH_LONG).show()
             return
         }
         val sendable = out.filter { OutboxState.unsent(it.attempts) }
