@@ -600,7 +600,10 @@ class MailDb internal constructor(context: Context) :
         put("body", p.body)
         put("inReplyTo", p.inReplyTo)
         put("refs", p.refs)
-        put("files", filesToJson(p.files))
+        val entries = filesToJson(p.files)
+        require(entries.length <= PendingTextBudget.MAX_FILE_METADATA_BYTES &&
+            entries.toByteArray(Charsets.UTF_8).size <= PendingTextBudget.MAX_FILE_METADATA_BYTES)
+        put("files", entries)
         put("serverUid", p.serverUid)
         put("serverFolder", p.serverFolder)
         put("serverUidValidity", p.serverUidValidity)
@@ -719,6 +722,23 @@ class MailDb internal constructor(context: Context) :
             args.toTypedArray(), null, null, "updatedMillis DESC,id DESC", limit.coerceIn(1, 101).toString()).use { c ->
             buildList { while (c.moveToNext()) add(PendingLabel(c.getLong(0), c.getString(1), c.getString(2),
                 c.getString(3), c.getInt(4), c.getString(5), c.getString(6), c.getInt(7) != 0, c.getLong(8))) }
+        }
+    }
+
+    internal data class OutboxSchedule(val id: Long, val attempts: Int, val updatedMillis: Long)
+    internal fun schedulableOutbox(accountId: String?, limit: Int,
+        before: Pair<Long, Long>?): List<OutboxSchedule> {
+        val where = mutableListOf("attempts BETWEEN -18 AND 7 AND attempts NOT IN(-9,-10) OR attempts=-31")
+        val args = mutableListOf<String>()
+        if (accountId != null) { where += "accountId=?"; args += accountId }
+        if (before != null) {
+            where += "(updatedMillis<? OR (updatedMillis=? AND id<?))"
+            args += listOf(before.first.toString(), before.first.toString(), before.second.toString())
+        }
+        return readableDatabase.query("outbox", arrayOf("id", "attempts", "updatedMillis"),
+            where.joinToString(") AND (", "(", ")"), args.toTypedArray(),
+            null, null, "updatedMillis DESC,id DESC", limit.coerceIn(1, 100).toString()).use { c ->
+            buildList { while (c.moveToNext()) add(OutboxSchedule(c.getLong(0), c.getInt(1), c.getLong(2))) }
         }
     }
 

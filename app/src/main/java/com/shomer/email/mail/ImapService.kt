@@ -579,8 +579,9 @@ class ImapService(
     /** Best-effort Trash folder detection. */
     /** The server's Drafts folder: the \\Drafts special-use mark first, then by name. */
     fun findDraftsFolder(): String? = withStore { store ->
-        val all = store.defaultFolder.list("*")
-            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
+        val all = store.defaultFolder.list("*").asSequence()
+            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 && it.fullName.length in 1..512 }
+            .toList()
         val marked = all.filter { f ->
             (f as? IMAPFolder)?.attributes?.any { it.equals("\\Drafts", true) } == true
         }.map { it.fullName }
@@ -605,13 +606,12 @@ class ImapService(
             add(FetchProfile.Item.FLAGS)
             add("Message-ID")
         })
-        val matches = hits.filter { m ->
-            val headers = m.getHeader("Message-ID") ?: throw DraftCopyUnconfirmed()
-            if (headers.size != 1) throw DraftCopyUnconfirmed()
-            headers.single().trim() == messageId && m.isSet(Flags.Flag.DRAFT) && !m.isSet(Flags.Flag.DELETED)
-        }
-        if (matches.size > 1) throw DraftCopyUnconfirmed()
-        return matches.singleOrNull()?.let { folder.getUID(it).takeIf { uid -> uid > 0 } ?: throw DraftCopyUnconfirmed() }
+        val candidates = hits.map {
+            val header = SentMessageIdentity.expected(it.getHeader("Message-ID")) ?: throw DraftCopyUnconfirmed()
+            Triple(folder.getUID(it), header, it.isSet(Flags.Flag.DRAFT) && !it.isSet(Flags.Flag.DELETED))
+        }.filter { it.second == messageId }
+        if (candidates.isEmpty()) return null
+        return candidates.singleOrNull()?.takeIf { it.third }?.first ?: throw DraftCopyUnconfirmed()
     }
 
     /** No automatic second APPEND after an ambiguous handoff. */

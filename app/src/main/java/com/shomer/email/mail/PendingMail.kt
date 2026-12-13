@@ -121,9 +121,12 @@ object PendingMail {
     }
 
     fun queue(ctx: Context, p: MailDb.Pending, composerToken: String?,
-        expectedDraft: MailDb.Pending? = null): MailDb.Enqueued {
+        expectedDraft: MailDb.Pending? = null, expectedRoute: String? = null): MailDb.Enqueued {
         MailPartLimits.requireOutgoingCount(p.files.size)
-        val saved = AccountRemoval.enqueue(ctx, p, composerToken, expectedDraft)
+        val live = checkNotNull(AccountStore.get(ctx, p.accountId)) { "Sending account unavailable" }
+        val currentRoute = SmtpRoute.from(live)
+        check(expectedRoute == null || expectedRoute == currentRoute) { "Sending account settings changed" }
+        val saved = AccountRemoval.enqueue(ctx, p.copy(smtpRoute = expectedRoute ?: currentRoute), composerToken, expectedDraft)
         // Scheduling is recoverable and must not turn a committed queue into a UI failure.
         runCatching { scheduleOutboxItem(ctx, saved.id) }
         saved.replaced?.let { runCatching { syncDraft(ctx, it.id) } }
@@ -146,7 +149,7 @@ object PendingMail {
         val db = MailDb.get(ctx)
         var before: Pair<Long, Long>? = null
         do {
-            val page = db.pendingLabels(OUTBOX, accountId, 50, before)
+            val page = db.schedulableOutbox(accountId, 50, before)
             for (row in page) if (OutboxState.schedule(row.attempts)) {
                 if (accountId != null) scheduleOutboxItem(ctx, row.id)
                 else scheduleOutboxItem(ctx, row.id).result.get(20, TimeUnit.SECONDS)
@@ -321,8 +324,9 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
             if (!db.compareOutbox(id, p.attempts, recovered)) return Result.success()
             p = p.copy(attempts = recovered)
         }
+        if (p.attempts == OutboxState.ACCEPTED) return keepSent(db, p,
+            runCatching { AccountStore.get(ctx, p.accountId) }.getOrNull())
         val account = AccountStore.get(ctx, p.accountId)
-        if (p.attempts == OutboxState.ACCEPTED) return keepSent(db, p, account)
         if (!OutboxState.ready(p.attempts)) return Result.success()
         val claim = OutboxState.claim(p.attempts)
         val handoff = OutboxState.handoff(p.attempts)
@@ -548,12 +552,25 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
         } catch (_: ImapService.MailboxChanged) {
             val prior = entry?.takeIf { it.staged }
             if (prior != null) {
-                // Stale UIDs are unusable. Park the old operation for inspection and
-                // allow the next run to re-discover the current Drafts generation.
-                db.rememberDraftCleanup(MailDb.DraftCleanup(account.id, prior.folder, prior.validity,
-                    prior.uid, DraftMirrorJournal.GENERATION_CHANGED, prior.messageId))
-                journal.clear(id)
-                if (p != null) Result.retry() else Result.success()
+                // A UID may have changed while the identical Message-ID survived reindexing.
+                // Resolve it in the new generation before allowing another APPEND.
+                val fresh = runCatching { ImapService(account, prior.folder).findDraftCopy(prior.messageId) }
+                if (fresh.isFailure) {
+                    status(DraftMirrorJournal.UNCONFIRMED)
+                    if (runAttemptCount < 3) Result.retry() else Result.success()
+                } else {
+                    val copyInNewGeneration = fresh.getOrNull()
+                    if (copyInNewGeneration != null) {
+                        journal.put(id, prior.copy(uid = copyInNewGeneration.uid,
+                            validity = copyInNewGeneration.uidValidity))
+                        Result.retry()
+                    } else {
+                        db.rememberDraftCleanup(MailDb.DraftCleanup(account.id, prior.folder, prior.validity,
+                            prior.uid, DraftMirrorJournal.GENERATION_CHANGED, prior.messageId))
+                        journal.clear(id)
+                        if (p != null) Result.retry() else Result.success()
+                    }
+                }
             } else {
                 status(DraftMirrorJournal.FAILED)
                 Result.success()
