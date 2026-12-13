@@ -45,6 +45,16 @@ class ReaderMarkupTest {
         assertEquals(raster, approved.resources.values.single())
     }
 
+    @Test fun textAndImagesRetainsPlainAlternativeAndFindsHtmlImageReferences() {
+        val html = """<p>Do not duplicate alternate body</p><img src="https://example.com/picture.png">"""
+        val result = ReaderMarkup.prepare("Plain version", html, SafeWebView.RenderMode.TEXT_IMG,
+            false, false, emptyMap())
+        assertTrue(result.body.contains("Plain version"))
+        assertTrue(result.body.contains("[image]"))
+        assertFalse(result.body.contains("Do not duplicate"))
+        assertEquals(listOf("https://example.com/picture.png"), result.sources.urls)
+    }
+
     @Test fun treeWorkAndOutputAreBounded() {
         val input = "<p>line</p>".repeat(8_000)
         val result = ReaderMarkup.prepare(null, input, SafeWebView.RenderMode.HTML, false, false, emptyMap())

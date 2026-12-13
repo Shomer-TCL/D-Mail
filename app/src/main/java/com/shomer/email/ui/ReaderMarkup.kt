@@ -91,6 +91,25 @@ internal object ReaderMarkup {
         val truncated = truncateUtf16(input, MAX_INPUT)
         if (!markup) {
             text(truncated, linkify = true)
+            if (mode == SafeWebView.RenderMode.TEXT_IMG && !html.isNullOrBlank()) {
+                // Multipart/alternative often supplies both plain text and HTML.
+                // Keep the plain version; only surface image placeholders from the alternate.
+                val root = MailText.parsedBody(truncateUtf16(html, MAX_INPUT))
+                val nodes = ArrayDeque<Node>()
+                root.childNodes().asReversed().forEach(nodes::addLast)
+                var inspected = 0
+                while (nodes.isNotEmpty() && inspected++ < MAX_NODES && sourceCount <= ReaderImages.MAX_IMAGES) {
+                    if (inspected % 64 == 0) checkActive()
+                    val next = nodes.removeLast() as? Element ?: continue
+                    if (next.normalName() in hidden) continue
+                    if (next.normalName() == "img") {
+                        val count = sources.size
+                        image(next.attr("src"))
+                        if (sources.size > count) output.append('\n')
+                    } else next.childNodes().asReversed().forEach(nodes::addLast)
+                }
+                if (nodes.isNotEmpty()) imageLimited = true
+            }
         } else {
             val root = MailText.parsedBody(truncated)
             data class Frame(val node: Node, val insideAnchor: Boolean, val close: String? = null)

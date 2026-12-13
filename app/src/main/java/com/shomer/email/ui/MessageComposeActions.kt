@@ -49,7 +49,7 @@ internal object MessageComposeActions {
         val envelope = service.fetchReplyEnvelope(source.uid) ?: return null
         if (envelope.uid != source.uid || envelope.uidValidity != source.uidValidity) return null
         return AccountRemoval.withCurrentAccount(context, account) {
-            db.upsertEnvelope(account.id, source.folder, envelope)
+            db.upsertEnvelope(account.id, source.folder, envelope.copy(hasAttachment = cached.hasAttachment))
             current()?.takeIf { it.hasReplyHeaders && !needsFreshMailbox(db, source) }
         }?.let(::prepare)
     }
