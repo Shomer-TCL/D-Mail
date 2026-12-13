@@ -1,35 +1,66 @@
 package com.shomer.email.ui
 
-import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Process
+import android.content.DialogInterface
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
+import com.shomer.email.R
+import com.shomer.email.security.AccountStore
 import com.shomer.email.FlavorConfig
 import com.shomer.email.mail.MailPartLimits
 
 /** External share intents cannot choose an account, load a draft, or set recipients. */
-class ComposeShareActivity : Activity() {
+class ComposeShareActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (FlavorConfig.ATTACHMENTS) {
-            runCatching {
-                sanitise(this, intent) { uri ->
-                    checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) ==
-                        android.content.pm.PackageManager.PERMISSION_GRANTED
-                }?.let(::startActivity)
+        if (!FlavorConfig.ATTACHMENTS) { finish(); return }
+        val handoff = runCatching {
+            sanitise(this, intent) { uri ->
+                checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
             }
+        }.getOrNull()
+        if (handoff == null) { finish(); return }
+        val accounts = AccountStore.list(this)
+        fun open(id: String) {
+            if (isFinishing || AccountStore.get(this, id) == null) { finish(); return }
+            runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }
+            finish()
         }
-        finish()
+        when (accounts.size) {
+            0 -> {
+                android.widget.Toast.makeText(this, R.string.compose_account_unavailable,
+                    android.widget.Toast.LENGTH_LONG).show()
+                finish()
+            }
+            1 -> open(accounts.single().id)
+            else -> AlertDialog.Builder(this)
+                .setTitle(R.string.compose_share_account)
+                .setItems(accounts.map { it.email }.toTypedArray()) { _, which -> open(accounts[which].id) }
+                .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show().getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                    isFocusableInTouchMode = true
+                    requestFocus()
+                }
+        }
     }
 
     companion object {
+        private const val MAX_SHARED_TEXT = 48_000
         @Suppress("DEPRECATION")
         internal fun sanitise(context: Context, source: Intent, allowed: (Uri) -> Boolean): Intent? {
             if (source.action !in setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) return null
-            val text = source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.take(100_000)
+            val originalText = source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            val truncated = (originalText?.length ?: 0) > MAX_SHARED_TEXT
+            var end = minOf(originalText?.length ?: 0, MAX_SHARED_TEXT)
+            if (truncated && end > 0 && Character.isHighSurrogate(checkNotNull(originalText)[end - 1])) end--
+            val text = originalText?.substring(0, end)
             val streams = mutableListOf<Uri>()
             val limit = MailPartLimits.MAX_FILES_PER_PICK
             var overflow = 0
@@ -56,6 +87,7 @@ class ComposeShareActivity : Activity() {
             return Intent(context, ComposeActivity::class.java)
                 .setAction(Intent.ACTION_SEND)
                 .putExtra(Intent.EXTRA_TEXT, text)
+                .putExtra(ComposeActivity.EXTRA_SHARE_TEXT_TRUNCATED, truncated)
                 .putExtra(ComposeActivity.EXTRA_SHARE_FILES_SKIPPED, skipped)
                 .apply {
                     if (uris.isNotEmpty()) {

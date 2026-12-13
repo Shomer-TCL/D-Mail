@@ -219,6 +219,8 @@
     <string name="compose_attach">Attach</string>
     <string name="compose_attached_fmt">📎 %1$d attached: %2$s</string>
     <string name="compose_remove_title">Remove attachment</string>
+    <string name="compose_share_account">Choose the sending account</string>
+    <string name="compose_share_text_truncated">Shared text was shortened. Review it before sending.</string>
     <plurals name="compose_files_skipped">
         <item quantity="one">%1$d file skipped. Limits: %2$d per selection, %3$d per draft.</item>
         <item quantity="other">%1$d files skipped. Limits: %2$d per selection, %3$d per draft.</item>

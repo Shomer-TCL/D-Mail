@@ -60,6 +60,7 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_NO_SIGNATURE = "noSignature"
         /** Reopen a saved draft (MailDb "drafts" row id). */
         const val EXTRA_DRAFT_ID = "draftId"
+        internal const val EXTRA_SHARE_TEXT_TRUNCATED = "shareTextTruncated"
         internal const val EXTRA_SHARE_FILES_SKIPPED = "shareFilesSkipped"
         internal const val EXTRA_RECOVERY_ID = "composerRecoveryId"
         private const val MAX_TOTAL_BYTES = ComposerDraftSave.MAX_BYTES
@@ -240,7 +241,16 @@ class ComposeActivity : SoftKeyActivity() {
                 override fun afterTextChanged(s: Editable?) = Unit
             })
         }
-        if (recovered == null && savedInstanceState == null && FlavorConfig.ATTACHMENTS) handleShareIntent(body)
+        if (recovered == null && FlavorConfig.ATTACHMENTS && intent.action == Intent.ACTION_SEND) {
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotEmpty() }?.let { shared ->
+                body.setText(shared + body.text.toString())
+                body.setSelection(0)
+            }
+            if (intent.getBooleanExtra(EXTRA_SHARE_TEXT_TRUNCATED, false)) {
+                Toast.makeText(this, R.string.compose_share_text_truncated, Toast.LENGTH_LONG).show()
+            }
+            handleShareIntent()
+        }
         savedInstanceState?.let(::restoreSelection)
 
         window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
@@ -712,11 +722,8 @@ class ComposeActivity : SoftKeyActivity() {
         contactLookupJob?.start()
     }
 
-    private fun handleShareIntent(bodyField: EditText) {
+    private fun handleShareIntent() {
         if (intent.action != Intent.ACTION_SEND) return
-        intent.getStringExtra(Intent.EXTRA_TEXT)?.let { shared ->
-            if (bodyField.text.isNullOrBlank()) bodyField.setText(shared)
-        }
         val skipped = intent.getIntExtra(EXTRA_SHARE_FILES_SKIPPED, 0).coerceAtLeast(0)
         val clip = intent.clipData
         if (clip == null) reportSkippedAttachments(skipped) else importClip(clip, skipped)
