@@ -36,24 +36,37 @@ internal object MessageComposeActions {
 
     fun reply(context: Context, account: MailAccount, source: MailDb.CachedMessage, all: Boolean) {
         if (needsFetch(source, true)) { unavailable(context); return }
+        val metadata = listOf(account.id, account.email, source.subject, source.fromEmail,
+            source.replyToAddresses.orEmpty(), source.originalToAddresses.orEmpty(),
+            source.originalCcAddresses.orEmpty(), source.messageId, source.refs, source.inReplyTo)
+        if (metadata.sumOf { it.length.toLong() } > ComposeSeed.MAX_HEADER_CHARS) {
+            headerTooLarge(context)
+            return
+        }
         val recipients = ReplyRouting.pick(account.email, source.fromEmail, source.replyToAddresses.orEmpty(),
             source.originalToAddresses.orEmpty(), source.originalCcAddresses.orEmpty(), all)
         if (recipients == null) {
             Toast.makeText(context, R.string.reply_recipient_missing, Toast.LENGTH_LONG).show()
             return
         }
-        val quoted = text(source)?.takeIf { it.isNotBlank() }?.lines()?.joinToString("\n") { "> $it" }
+        val original = text(source)?.takeIf { it.isNotBlank() }
         val refs = (source.refs.ifBlank { source.inReplyTo }.split(Regex("\\s+")) + source.messageId)
             .filter { it.isNotBlank() }.distinct().joinToString(" ")
-        context.startActivity(composer(context, account)
+        val draft = composer(context, account)
             .putExtra(ComposeActivity.EXTRA_TO, recipients.to).putExtra(ComposeActivity.EXTRA_CC, recipients.cc)
             .putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Re:"))
-            .putExtra(ComposeActivity.EXTRA_BODY, quoted?.let { "\n\n$it" }.orEmpty())
-            .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, source.messageId).putExtra(ComposeActivity.EXTRA_REFERENCES, refs))
+            .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, source.messageId).putExtra(ComposeActivity.EXTRA_REFERENCES, refs)
+        launch(context, draft, if (original == null) "" else "\n\n", original.orEmpty(),
+            quote = original != null, attachmentsExcluded = false)
     }
 
     fun forward(context: Context, account: MailAccount, source: MailDb.CachedMessage) {
         if (needsFetch(source, false)) { unavailable(context); return }
+        val metadata = listOf(account.id, source.subject, source.fromName, source.fromEmail)
+        if (metadata.sumOf { it.length.toLong() } > ComposeSeed.MAX_HEADER_CHARS) {
+            headerTooLarge(context)
+            return
+        }
         val body = text(source)
         if (body.isNullOrBlank()) {
             Toast.makeText(context, R.string.forward_no_text, Toast.LENGTH_LONG).show()
@@ -61,13 +74,36 @@ internal object MessageComposeActions {
         }
         val header = context.getString(R.string.forward_header, source.fromName, source.fromEmail, source.subject)
         val draft = composer(context, account).putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Fwd:"))
-            .putExtra(ComposeActivity.EXTRA_BODY, "\n\n$header\n\n$body")
-        if (source.blockedParts > 0 || source.hasAttachment) {
-            AlertDialog.Builder(context).setMessage(R.string.forward_text_only_explanation)
-                .setPositiveButton(R.string.forward_without_attachments) { _, _ -> context.startActivity(draft) }
-                .setNegativeButton(android.R.string.cancel, null).show()
-        } else context.startActivity(draft)
+        launch(context, draft, "\n\n$header\n\n", body,
+            quote = false, attachmentsExcluded = source.blockedParts > 0 || source.hasAttachment)
     }
+
+    private fun launch(context: Context, draft: Intent, prefix: String, text: String,
+                       quote: Boolean, attachmentsExcluded: Boolean) {
+        val body = ComposeSeed.putBody(draft, prefix, text, quote)
+        if (body == null) {
+            headerTooLarge(context)
+            return
+        }
+        val notes = buildList {
+            if (body.truncated) add(context.getString(R.string.compose_quote_truncated))
+            if (attachmentsExcluded) add(context.getString(R.string.forward_text_only_explanation))
+        }
+        if (notes.isEmpty()) context.startActivity(draft)
+        else {
+            val dialog = AlertDialog.Builder(context).setMessage(notes.joinToString("\n\n"))
+                .setPositiveButton(if (body.truncated) R.string.compose_use_shortened_text
+                    else R.string.forward_without_attachments) { _, _ -> context.startActivity(draft) }
+                .setNegativeButton(android.R.string.cancel, null).show()
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
+                isFocusableInTouchMode = true
+                requestFocus()
+            }
+        }
+    }
+
+    private fun headerTooLarge(context: Context) =
+        Toast.makeText(context, R.string.compose_headers_too_large, Toast.LENGTH_LONG).show()
 
     fun unavailable(context: Context) =
         Toast.makeText(context, R.string.compose_source_unavailable, Toast.LENGTH_LONG).show()

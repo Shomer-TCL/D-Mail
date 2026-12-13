@@ -375,6 +375,9 @@
     <string name="action_reply_all">Reply all</string>
     <string name="reply_recipient_missing">No reply address for this message.</string>
     <string name="compose_source_unavailable">Couldn’t load this message. Refresh and try again.</string>
+    <string name="compose_quote_truncated">Only the beginning of the original message fits in this draft. The original message is unchanged.</string>
+    <string name="compose_use_shortened_text">Use shortened text</string>
+    <string name="compose_headers_too_large">This message has too much address or header information to open this draft safely.</string>
     <string name="forward_no_text">This message has no text to forward.</string>
     <string name="forward_text_only_explanation">D-Mail can forward the text, but the attachments won’t be included.</string>
     <string name="forward_without_attachments">Forward without attachments</string>
