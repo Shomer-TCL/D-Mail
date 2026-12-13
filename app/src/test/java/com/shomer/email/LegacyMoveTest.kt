@@ -28,7 +28,7 @@ class LegacyMoveTest {
     @Test fun copyUidMustAcknowledgeExactSourceAndDistinctDestination() {
         assertTrue(LegacyMove.copyUidMatches("A7 OK [COPYUID 42 12:13,19 109:111] copied", expected))
         assertTrue(LegacyMove.copyUidMatches("A7 OK [COPYUID 42 13:12,19 111:109] copied", expected))
-        assertTrue(LegacyMove.copyUidMatches("A7 OK Copy completed", expected))
+        assertFalse(LegacyMove.copyUidMatches("A7 OK Copy completed", expected))
         assertFalse(LegacyMove.copyUidMatches("A7 OK [COPYUID 42 12:14 109:111] copied", expected))
         assertFalse(LegacyMove.copyUidMatches("A7 OK [COPYUID 42 12:13,19 109,109,110] copied", expected))
         assertFalse(LegacyMove.copyUidMatches("A7 OK [COPYUID 42 12:4294967295 109:111] copied", expected))

@@ -39,15 +39,15 @@ internal object LegacyMove {
     }
 
     /**
-     * A tagged OK unconditionally acknowledges COPY. If the server also sends
-     * COPYUID, verify that it covers the exact requested source set and has a
-     * one-to-one destination mapping before allowing exact deletion. UIDPLUS
-     * permits omitting COPYUID (e.g. an append-only destination).
+     * A tagged OK alone can silently omit source UIDs that vanished. Require
+     * COPYUID to cover exactly the requested source UIDs and a one-to-one
+     * destination mapping before allowing deletion. UIDPLUS permits omitting
+     * COPYUID for some destinations; those cases require manual verification.
      */
     fun copyUidMatches(taggedOk: String, requested: Collection<Long>): Boolean {
         val completed = Regex("^\\S+\\s+OK(?:\\s|$)", RegexOption.IGNORE_CASE).find(taggedOk) ?: return false
         val suffix = taggedOk.substring(completed.range.last + 1).trimStart()
-        if (!suffix.startsWith("[COPYUID", ignoreCase = true)) return true
+        if (!suffix.startsWith("[COPYUID", ignoreCase = true)) return false
         val code = suffix.substringBefore(']').takeIf { ']' in suffix } ?: return false
         val parts = code.drop(1).split(Regex("\\s+"))
         val size = requested.toSet().size
