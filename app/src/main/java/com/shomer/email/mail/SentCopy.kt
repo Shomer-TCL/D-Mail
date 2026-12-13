@@ -196,7 +196,9 @@ object SentCopy {
             if (stopped()) break
             val previous = attempts(file)
             if (previous >= MAX_RUNS) continue
-            val account = accountLookup(file.name.substringBefore("__"))
+            val account = try {
+                accountLookup(file.name.substringBefore("__"))
+            } catch (_: AccountStore.Unavailable) { retry = true; continue }
             if (account == null) {
                 // Preserve staged mail if account storage is temporarily unavailable.
                 if (runCatching { writeAttempts(file, MAX_RUNS) }.isFailure) retry = true

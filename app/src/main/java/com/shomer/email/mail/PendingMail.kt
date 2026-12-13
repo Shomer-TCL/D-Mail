@@ -326,7 +326,9 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
         }
         if (p.attempts == OutboxState.ACCEPTED) return keepSent(db, p,
             runCatching { AccountStore.get(ctx, p.accountId) }.getOrNull())
-        val account = AccountStore.get(ctx, p.accountId)
+        val account = try {
+            AccountStore.get(ctx, p.accountId)
+        } catch (_: AccountStore.Unavailable) { return Result.retry() }
         if (!OutboxState.ready(p.attempts)) return Result.success()
         val claim = OutboxState.claim(p.attempts)
         val handoff = OutboxState.handoff(p.attempts)
@@ -363,6 +365,10 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
                 return if (changed) Result.success() else Result.retry()
             }
         } catch (error: Exception) {
+            if (!started && error is AccountStore.Unavailable) {
+                db.compareOutbox(id, claim, p.attempts, p.lastError)
+                return Result.retry()
+            }
             val rejection = if (started) SmtpService.rejection(error) else null
             if (started && rejection == null) {
                 db.compareOutbox(id, handoff, OutboxState.UNCERTAIN)
@@ -411,7 +417,9 @@ class DraftCleanupWorker(context: Context, params: WorkerParameters) : Worker(co
         var retry = false
         for (item in page) {
             if (isStopped) return@synchronized Result.retry()
-            val account = AccountStore.get(ctx, item.accountId)
+            val account = try {
+                AccountStore.get(ctx, item.accountId)
+            } catch (_: AccountStore.Unavailable) { retry = true; continue }
             if (account == null) {
                 db.updateDraftCleanup(item, DraftMirrorJournal.ACCOUNT)
                 continue
@@ -469,7 +477,9 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
             val old = entry ?: DraftMirrorJournal.Entry(accountId, version)
             journal.put(id, old.copy(status = value))
         }
-        val account = AccountStore.get(ctx, accountId)
+        val account = try {
+            AccountStore.get(ctx, accountId)
+        } catch (_: AccountStore.Unavailable) { return Result.retry() }
         if (account == null) {
             status(DraftMirrorJournal.ACCOUNT)
             return Result.success()
@@ -546,6 +556,8 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
         } catch (_: ImapService.SafeDeleteUnavailable) {
             status(DraftMirrorJournal.NO_SAFE_DELETE)
             Result.success()
+        } catch (_: AccountStore.Unavailable) {
+            Result.retry()
         } catch (_: AuthenticationFailedException) {
             status(DraftMirrorJournal.ACCOUNT)
             Result.success()
