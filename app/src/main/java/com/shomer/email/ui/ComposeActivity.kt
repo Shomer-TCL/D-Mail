@@ -769,7 +769,7 @@ class ComposeActivity : SoftKeyActivity() {
                         check(bytes <= MAX_TOTAL_BYTES)
                     }
                     val record = PendingMail.queue(ctx,
-                        message.copy(files = copied, smtpRoute = SmtpRoute.from(account)), token, expected)
+                        message.copy(files = copied), token, expected, expectedRoute = SmtpRoute.from(account))
                     record.replaced?.let { old -> runCatching {
                         PendingMail.deleteFiles(ctx, old)
                         PendingMail.deleteServerDraft(ctx, old.accountId, old.serverFolder, old.serverUid, old.serverUidValidity)
