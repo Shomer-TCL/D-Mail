@@ -42,7 +42,7 @@ class SettingsActivity : SoftKeyActivity() {
     private val pageSizes = listOf(25, 50, 100, 200)
     // -1 = refresh on open only when stale (>15 min); 0 = off; 1440 = daily.
     private val refreshMinutes = listOf(0, -1, 1, 5, 15, 30, 60, 1440)
-    private val prefetchCounts = listOf(0, 10, 25, 50)
+    private val prefetchCounts = listOf(0, 10, 25)
     private val textScales = listOf(0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f)
     private val viewModes = listOf("text", "textimg", "html")
     private val readBgs = listOf(

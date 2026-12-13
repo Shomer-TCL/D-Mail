@@ -20,7 +20,7 @@ object Settings {
     fun setShowLinks(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("showLinks", v).apply()
 
     /** How many newest message bodies to prefetch for offline reading; 0 = off. */
-    fun prefetchBodies(ctx: Context): Int = p(ctx).getInt("prefetchBodies", 10)
+    fun prefetchBodies(ctx: Context): Int = p(ctx).getInt("prefetchBodies", 10).coerceIn(0, 25)
     fun setPrefetchBodies(ctx: Context, v: Int) = p(ctx).edit().putInt("prefetchBodies", v).apply()
 
     /** Text/app size multiplier applied to every screen and message bodies. */
