@@ -455,6 +455,10 @@ class MessageListActivity : SoftKeyActivity() {
                 threadOf = emptyMap()
                 normalSoftKeys()
                 updateTitle()
+                if (offset > 0) {
+                    renderCache(focusFirst = true, after = after)
+                    return@launch
+                }
             }
             val fallback = pendingReaderFocus
             pendingReaderFocus = null
@@ -1376,6 +1380,9 @@ class MessageListActivity : SoftKeyActivity() {
             val result = try {
                 withContext(Dispatchers.IO) {
                     runCatching {
+                        if (AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) { true } != true) {
+                            throw ImapService.MailboxChanged()
+                        }
                         action(ImapService(activeAccount, source.folder, source.validity)).also { ok ->
                             if (ok) AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) { onSuccess() }
                         }
@@ -1406,7 +1413,9 @@ class MessageListActivity : SoftKeyActivity() {
                 }
                 val activeAccount = account
                 applyAction(source, done = R.string.mark_all_read_done, onSuccess = {}) { svc ->
-                    val batch = svc.markAllSeen()
+                    val batch = svc.markAllSeen {
+                        AccountRemoval.withCurrentAccount(this, activeAccount) { true } == true
+                    }
                     AccountRemoval.withCurrentAccount(this, activeAccount) {
                         db.applyConfirmedSeen(activeAccount.id, source.folder, batch.confirmed, source.validity)
                         if (source.folder.equals("INBOX", true) && batch.confirmed.isNotEmpty()) {
