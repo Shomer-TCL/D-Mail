@@ -46,6 +46,7 @@ class InboxOutboxScopeTest {
         })
         click(outbox, ctx.getString(R.string.outbox_send_all_fmt, 1))
         assertEquals(0, db.pending(PendingMail.OUTBOX, firstUid)?.attempts)
+        assertEquals(ctx.getString(R.string.outbox_queued_offline), ShadowToast.getTextOfLatestToast())
         assertEquals(OutboxState.LIMIT, db.pending(PendingMail.OUTBOX, secondUid)?.attempts)
         controller.pause().stop().destroy()
     }
@@ -84,7 +85,8 @@ class InboxOutboxScopeTest {
     private fun inbox(first: String, second: String): org.robolectric.android.controller.ActivityController<MessageListActivity> {
         shadowOf(ctx).grantPermissions(Manifest.permission.READ_CONTACTS)
         val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
-        shadowOf(cm).setActiveNetworkInfo(null)
+        // Model an offline device through the shadow’s supported network state.
+        shadowOf(cm).setDefaultNetworkActive(false)
         Settings.setAutoRefreshMinutes(ctx, -1)
         SoftKeys.setMode(ctx, "off")
         for (id in listOf(first, second)) {
