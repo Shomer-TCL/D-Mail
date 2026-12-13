@@ -7,6 +7,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.PendingTextBudget
+import com.shomer.email.mail.MailboxLimits
+import com.shomer.email.mail.BodyExtractor
 import com.shomer.email.mail.UidPaging
 
 /**
@@ -181,14 +183,75 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (db.isReadOnly) return
+        // Older installations can already exceed today's budget. The cleanup
+        // contains no statements targeting drafts, outbox or local sent copies.
+        db.beginTransaction()
+        try {
+            trimEnvelopeCache(db)
+            db.execSQL("UPDATE messages SET " +
+                "fromName=substr(fromName,1,${MailboxLimits.NAME})," +
+                "fromEmail=CASE WHEN length(fromEmail)>${MailboxLimits.ADDRESS} THEN '' ELSE fromEmail END," +
+                "subject=substr(subject,1,${MailboxLimits.SUBJECT})," +
+                "messageId=CASE WHEN length(messageId)>${MailboxLimits.THREAD_HEADER} THEN '' ELSE messageId END," +
+                "inReplyTo=CASE WHEN length(inReplyTo)>${MailboxLimits.THREAD_HEADER} THEN '' ELSE inReplyTo END," +
+                "refs=CASE WHEN length(refs)>${MailboxLimits.THREAD_HEADER} THEN '' ELSE refs END," +
+                "replyToAddresses=CASE WHEN length(replyToAddresses)>${MailboxLimits.ADDRESS_HEADER} THEN '${MailboxLimits.HEADER_TOO_LARGE}' ELSE replyToAddresses END," +
+                "originalToAddresses=CASE WHEN length(originalToAddresses)>${MailboxLimits.ADDRESS_HEADER} THEN '${MailboxLimits.HEADER_TOO_LARGE}' ELSE originalToAddresses END," +
+                "originalCcAddresses=CASE WHEN length(originalCcAddresses)>${MailboxLimits.ADDRESS_HEADER} THEN '${MailboxLimits.HEADER_TOO_LARGE}' ELSE originalCcAddresses END " +
+                "WHERE length(fromName)>${MailboxLimits.NAME} OR length(fromEmail)>${MailboxLimits.ADDRESS} " +
+                "OR length(subject)>${MailboxLimits.SUBJECT} OR length(messageId)>${MailboxLimits.THREAD_HEADER} " +
+                "OR length(inReplyTo)>${MailboxLimits.THREAD_HEADER} OR length(refs)>${MailboxLimits.THREAD_HEADER} " +
+                "OR length(replyToAddresses)>${MailboxLimits.ADDRESS_HEADER} OR length(originalToAddresses)>${MailboxLimits.ADDRESS_HEADER} " +
+                "OR length(originalCcAddresses)>${MailboxLimits.ADDRESS_HEADER}")
+            db.execSQL("UPDATE messages SET bodyPlain=NULL, bodyHtml=NULL, bodyFetched=0, blockedParts=0, " +
+                "attachmentsJson=NULL WHERE length(CAST(COALESCE(bodyPlain,'') AS BLOB)) + " +
+                "length(CAST(COALESCE(bodyHtml,'') AS BLOB)) > ${BodyExtractor.MAX_BODY_BYTES} " +
+                "OR length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $MAX_ATTACHMENT_METADATA_BYTES")
+            trimBodyCache(db, -1)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
     private val observations = mutableMapOf<Pair<String, String>, Long>()
 
     fun mailboxUidValidity(accountId: String, folder: String): Long =
         readableDatabase.rawQuery("SELECT uidValidity FROM mailboxes WHERE accountId=? AND folder=?",
             arrayOf(accountId, folder)).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
+    private fun accountRemoved(accountId: String): Boolean =
+        readableDatabase.rawQuery("SELECT 1 FROM removed_mailbox_accounts WHERE accountId=?", arrayOf(accountId))
+            .use { it.moveToFirst() }
+
     private fun canObserve(accountId: String, folder: String, uidValidity: Long, observedAt: Long): Boolean =
-        uidValidity > 0 && observedAt > 0 && observedAt >= (observations[accountId to folder] ?: 0L)
+        uidValidity > 0 && observedAt > 0 && observedAt >= (observations[accountId to folder] ?: 0L) &&
+            !accountRemoved(accountId)
+
+    private fun fenceConfirmedMutation(accountId: String, folder: String, uidValidity: Long): Boolean {
+        if (uidValidity <= 0L || mailboxUidValidity(accountId, folder) != uidValidity || accountRemoved(accountId))
+            return false
+        val key = accountId to folder
+        // Snapshot sequence is acquired before SELECT. Neither a started page nor a
+        // viewed reader envelope should undo a confirmed subsequent mutation.
+        observations[key] = maxOf(observations[key] ?: 0L, ImapService.observationBarrier())
+        return true
+    }
+
+    private fun trimEnvelopeCache(db: SQLiteDatabase) {
+        // Newly browsed older mail remains usable: eviction follows cache insertion,
+        // not remote message date. Only the disposable messages table is affected.
+        db.execSQL("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages " +
+            "ORDER BY rowid DESC LIMIT -1 OFFSET $MAX_CACHE_ROWS)")
+    }
+
+    private fun trimBodyCache(db: SQLiteDatabase, protectedRowId: Long) {
+        db.execSQL("UPDATE messages SET bodyPlain=NULL, bodyHtml=NULL, bodyFetched=0, blockedParts=0, " +
+            "attachmentsJson=NULL WHERE rowid IN (SELECT rowid FROM messages WHERE bodyFetched<>0 " +
+            "ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END, rowid DESC LIMIT -1 OFFSET $MAX_CACHE_BODIES)",
+            arrayOf(protectedRowId))
+    }
 
     private fun syncMailboxRow(db: SQLiteDatabase, accountId: String, folder: String, uidValidity: Long) {
         if (mailboxUidValidity(accountId, folder) == uidValidity) return
@@ -244,6 +307,7 @@ class MailDb internal constructor(context: Context) :
                 db.delete("messages", "accountId=? AND folder=? AND uidValidity=? AND uid>=? AND uid<=?$present",
                     args.toTypedArray())
             }
+            trimEnvelopeCache(db)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         observations[accountId to folder] = stamp
@@ -254,26 +318,32 @@ class MailDb internal constructor(context: Context) :
     @Synchronized
     fun upsertEnvelope(accountId: String, folder: String, e: ImapService.Envelope) {
         if (e.uid <= 0 || !observeMailbox(accountId, folder, e.uidValidity, e.mailboxObservation)) return
-        writeEnvelope(writableDatabase, accountId, folder, e)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            writeEnvelope(db, accountId, folder, e)
+            trimEnvelopeCache(db)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     private fun writeEnvelope(db: SQLiteDatabase, accountId: String, folder: String, e: ImapService.Envelope) {
         val cv = ContentValues().apply {
-            put("fromName", e.fromName)
-            put("fromEmail", e.fromEmail)
-            put("subject", e.subject)
+            put("fromName", MailboxLimits.text(e.fromName, MailboxLimits.NAME))
+            put("fromEmail", e.fromEmail.takeIf { it.length <= MailboxLimits.ADDRESS }.orEmpty())
+            put("subject", MailboxLimits.text(e.subject, MailboxLimits.SUBJECT))
             put("dateMillis", e.dateMillis)
             put("seen", if (e.seen) 1 else 0)
             put("flagged", if (e.flagged) 1 else 0)
             put("hasAttachment", if (e.hasAttachment) 1 else 0)
             put("uidValidity", e.uidValidity)
-            e.replyToAddresses?.let { put("replyToAddresses", it) }
-            e.originalToAddresses?.let { put("originalToAddresses", it) }
-            e.originalCcAddresses?.let { put("originalCcAddresses", it) }
+            MailboxLimits.optionalAddress(e.replyToAddresses)?.let { put("replyToAddresses", it) }
+            MailboxLimits.optionalAddress(e.originalToAddresses)?.let { put("originalToAddresses", it) }
+            MailboxLimits.optionalAddress(e.originalCcAddresses)?.let { put("originalCcAddresses", it) }
             // Only overwrite threading headers when the fetch brought them.
-            if (e.messageId.isNotEmpty()) put("messageId", e.messageId)
-            if (e.inReplyTo.isNotEmpty()) put("inReplyTo", e.inReplyTo)
-            if (e.refs.isNotEmpty()) put("refs", e.refs)
+            if (e.messageId.isNotEmpty()) put("messageId", MailboxLimits.thread(e.messageId))
+            if (e.inReplyTo.isNotEmpty()) put("inReplyTo", MailboxLimits.thread(e.inReplyTo))
+            if (e.refs.isNotEmpty()) put("refs", MailboxLimits.thread(e.refs))
         }
         val updated = db.update(
             "messages", cv,
@@ -288,10 +358,16 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
+    @Synchronized
     fun saveBody(
         accountId: String, folder: String, uid: Long,
         plain: String?, html: String?, blockedParts: Int, attachmentsJson: String?, uidValidity: Long
     ) {
+        if (accountRemoved(accountId)) return
+        val bytes = (plain?.toByteArray(Charsets.UTF_8)?.size ?: 0).toLong() +
+            (html?.toByteArray(Charsets.UTF_8)?.size ?: 0)
+        if (bytes > BodyExtractor.MAX_BODY_BYTES ||
+            (attachmentsJson?.toByteArray(Charsets.UTF_8)?.size ?: 0) > MAX_ATTACHMENT_METADATA_BYTES) return
         val cv = ContentValues().apply {
             put("bodyPlain", plain)
             put("bodyHtml", html)
@@ -299,35 +375,45 @@ class MailDb internal constructor(context: Context) :
             put("bodyFetched", 1)
             put("attachmentsJson", attachmentsJson)
         }
-        writableDatabase.update(
-            "messages", cv,
-            "accountId=? AND folder=? AND uid=? AND uidValidity=?",
-            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
-        )
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val args = arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
+            if (db.update("messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?", args) > 0) {
+                val keep = db.rawQuery("SELECT rowid FROM messages WHERE accountId=? AND folder=? AND uid=? AND uidValidity=?", args)
+                    .use { c -> check(c.moveToFirst()); c.getLong(0) }
+                trimBodyCache(db, keep)
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
-    fun messages(accountId: String, folder: String, unreadFirst: Boolean = false): List<CachedMessage> {
-        val out = ArrayList<CachedMessage>()
-        val order = if (unreadFirst) "seen ASC, dateMillis DESC" else "dateMillis DESC"
-        readableDatabase.query(
-            "messages", null,
-            "accountId=? AND folder=?",
-            arrayOf(accountId, folder),
-            null, null, order
-        ).use { c -> while (c.moveToNext()) out.add(read(c)) }
-        return out
-    }
+    fun messages(accountId: String, folder: String, unreadFirst: Boolean = false): List<CachedMessage> =
+        listRows(accountId, folder, unreadFirst).mapNotNull { message(accountId, folder, it.uid, it.uidValidity) }
 
-    // Don't copy large cached bodies, attachment JSON or address headers
-    // into each inbox/search cursor window. Open/reply loads the exact row.
-    private val listColumns = arrayOf("accountId", "folder", "uid", "fromName", "fromEmail",
-        "subject", "dateMillis", "seen", "flagged", "hasAttachment", "messageId",
-        "inReplyTo", "refs", "uidValidity")
+    // Identity fields are never truncated. Display/thread fields are bounded in
+    // SQLite too, to keep older oversized rows out of Android's CursorWindow.
+    private val listColumns = arrayOf("accountId", "folder", "uid",
+        "substr(fromName,1,${MailboxLimits.NAME}) AS fromName",
+        "CASE WHEN length(fromEmail)>${MailboxLimits.ADDRESS} THEN '' ELSE fromEmail END AS fromEmail",
+        "substr(subject,1,${MailboxLimits.SUBJECT}) AS subject",
+        "dateMillis", "seen", "flagged", "hasAttachment",
+        checkedThreadColumn("messageId"), checkedThreadColumn("inReplyTo"), checkedThreadColumn("refs"), "uidValidity")
 
-    fun listRows(accountId: String, folder: String, unreadFirst: Boolean = false): List<CachedMessage> {
+    private fun checkedThreadColumn(name: String) =
+        "CASE WHEN length($name)>${MailboxLimits.THREAD_HEADER} THEN '' ELSE $name END AS $name"
+
+    private fun checkedAddressColumn(name: String) =
+        "CASE WHEN length($name)>${MailboxLimits.ADDRESS_HEADER} THEN '${MailboxLimits.HEADER_TOO_LARGE}' ELSE $name END AS $name"
+
+    private fun rowWindow(limit: Int, offset: Int): String =
+        "${limit.coerceIn(1, MAX_DISPLAY_ROWS + 1)} OFFSET ${offset.coerceIn(0, MAX_CACHE_ROWS)}"
+
+    fun listRows(accountId: String, folder: String, unreadFirst: Boolean = false,
+                 limit: Int = MAX_DISPLAY_ROWS, offset: Int = 0): List<CachedMessage> {
         val order = if (unreadFirst) "seen ASC, dateMillis DESC, uid DESC" else "dateMillis DESC, uid DESC"
         return readableDatabase.query("messages", listColumns, "accountId=? AND folder=?",
-            arrayOf(accountId, folder), null, null, order).use { c ->
+            arrayOf(accountId, folder), null, null, order, rowWindow(limit, offset)).use { c ->
             buildList { while (c.moveToNext()) add(read(c, includeBody = false)) }
         }
     }
@@ -335,7 +421,7 @@ class MailDb internal constructor(context: Context) :
     /** Merge cached matches with at most the verified server-hit cap. */
     fun searchRows(
         accountId: String, folder: String, query: String, serverUidValidity: Long = 0L,
-        serverUids: Collection<Long> = emptyList()
+        serverUids: Collection<Long> = emptyList(), limit: Int = MAX_DISPLAY_ROWS, offset: Int = 0
     ): List<CachedMessage> {
         val like = searchPattern(query)
         val server = serverUids.asSequence().filter { it in 1..UidPaging.MAX_UID }.distinct()
@@ -347,7 +433,7 @@ class MailDb internal constructor(context: Context) :
             " OR (uidValidity=? AND uid IN (" + server.joinToString(",") { "?" } + "))"
         }
         return readableDatabase.query("messages", listColumns, "accountId=? AND folder=? AND ($localSearch$extra)",
-            args.toTypedArray(), null, null, "dateMillis DESC, uid DESC").use { c ->
+            args.toTypedArray(), null, null, "dateMillis DESC, uid DESC", rowWindow(limit, offset)).use { c ->
             buildList { while (c.moveToNext()) add(read(c, includeBody = false)) }
         }
     }
@@ -359,21 +445,13 @@ class MailDb internal constructor(context: Context) :
         "OR subject LIKE ? ESCAPE '\\' OR bodyPlain LIKE ? ESCAPE '\\'"
 
     /** Offline search of the cached folder: sender, subject and any cached body. */
-    fun search(accountId: String, folder: String, query: String): List<CachedMessage> {
-        val like = searchPattern(query)
-        val out = ArrayList<CachedMessage>()
-        readableDatabase.query(
-            "messages", null,
-            "accountId=? AND folder=? AND ($localSearch)",
-            arrayOf(accountId, folder, like, like, like, like),
-            null, null, "dateMillis DESC"
-        ).use { c -> while (c.moveToNext()) out.add(read(c)) }
-        return out
-    }
+    fun search(accountId: String, folder: String, query: String): List<CachedMessage> =
+        searchRows(accountId, folder, query).mapNotNull { message(accountId, folder, it.uid, it.uidValidity) }
 
     /** Exact narrow preview query for the newest pending notice; no cached body is read. */
     internal fun notificationPreview(accountId: String, validity: Long, uid: Long): Pair<String, String>? =
-        readableDatabase.query("messages", arrayOf("fromName", "subject"),
+        readableDatabase.query("messages", arrayOf("substr(fromName,1,${MailboxLimits.NAME}) AS fromName",
+            "substr(subject,1,${MailboxLimits.SUBJECT}) AS subject"),
             "accountId=? AND folder=? AND uidValidity=? AND uid=? AND seen=0",
             arrayOf(accountId, "INBOX", validity.toString(), uid.toString()), null, null, null).use { c ->
             if (c.moveToFirst()) c.getString(0) to c.getString(1) else null
@@ -389,8 +467,8 @@ class MailDb internal constructor(context: Context) :
         val tooLarge = "(length(CAST(COALESCE(bodyPlain,'') AS BLOB)) + " +
             "length(CAST(COALESCE(bodyHtml,'') AS BLOB)) > $max OR " +
             "length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $max)"
-        val cols = listColumns + arrayOf("replyToAddresses", "originalToAddresses",
-            "originalCcAddresses", "bodyFetched", "blockedParts",
+        val cols = listColumns + arrayOf(checkedAddressColumn("replyToAddresses"), checkedAddressColumn("originalToAddresses"),
+            checkedAddressColumn("originalCcAddresses"), "bodyFetched", "blockedParts",
             "CASE WHEN $tooLarge THEN NULL ELSE bodyPlain END AS bodyPlain",
             "CASE WHEN $tooLarge THEN NULL ELSE bodyHtml END AS bodyHtml",
             "CASE WHEN $tooLarge THEN NULL ELSE attachmentsJson END AS attachmentsJson",
@@ -407,25 +485,36 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
-    fun setSeen(accountId: String, folder: String, uid: Long, seen: Boolean, uidValidity: Long) {
-        val cv = ContentValues().apply { put("seen", if (seen) 1 else 0) }
-        writableDatabase.update(
-            "messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?",
-            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
-        )
+    fun setSeen(accountId: String, folder: String, uid: Long, seen: Boolean, uidValidity: Long) =
+        updateConfirmedFlags(accountId, folder, listOf(uid), "seen", seen, uidValidity)
+
+    fun setFlagged(accountId: String, folder: String, uid: Long, flagged: Boolean, uidValidity: Long) =
+        updateConfirmedFlags(accountId, folder, listOf(uid), "flagged", flagged, uidValidity)
+
+    fun applyConfirmedSeen(accountId: String, folder: String, confirmed: Collection<Long>, uidValidity: Long) =
+        updateConfirmedFlags(accountId, folder, confirmed, "seen", true, uidValidity)
+
+    @Synchronized
+    private fun updateConfirmedFlags(accountId: String, folder: String, uids: Collection<Long>,
+                                     column: String, value: Boolean, validity: Long) {
+        if (uids.isEmpty() || !fenceConfirmedMutation(accountId, folder, validity)) return
+        val cv = ContentValues().apply { put(column, if (value) 1 else 0) }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            uids.distinct().chunked(200).forEach { ids ->
+                val placeholders = ids.joinToString(",") { "?" }
+                db.update("messages", cv, "accountId=? AND folder=? AND uidValidity=? AND uid IN ($placeholders)",
+                    (listOf(accountId, folder, validity.toString()) + ids.map(Long::toString)).toTypedArray())
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
-    fun setFlagged(accountId: String, folder: String, uid: Long, flagged: Boolean, uidValidity: Long) {
-        val cv = ContentValues().apply { put("flagged", if (flagged) 1 else 0) }
-        writableDatabase.update(
-            "messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?",
-            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
-        )
-    }
-
-    /** Remove a local row (after server delete, or after a move — the target
-     *  folder assigns a new UID, so the next refresh of that folder re-caches it). */
+    /** Remove a local row (after verified server delete or move). */
+    @Synchronized
     fun delete(accountId: String, folder: String, uid: Long, uidValidity: Long) {
+        if (!fenceConfirmedMutation(accountId, folder, uidValidity)) return
         writableDatabase.delete(
             "messages", "accountId=? AND folder=? AND uid=? AND uidValidity=?",
             arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
@@ -441,15 +530,18 @@ class MailDb internal constructor(context: Context) :
 
     /** Unsent work is never removed by cache cleanup. */
     @Synchronized
-    fun clearMailboxCache(accountId: String) {
+    fun clearMailboxCache(accountId: String, accountRemoved: Boolean = false) {
         val db = writableDatabase
         db.beginTransaction()
         try {
             val onlyAccount = arrayOf(accountId)
+            if (accountRemoved) db.insertWithOnConflict("removed_mailbox_accounts", null,
+                ContentValues().apply { put("accountId", accountId) }, SQLiteDatabase.CONFLICT_IGNORE)
             db.delete("messages", "accountId=?", onlyAccount)
             db.delete("mailboxes", "accountId=?", onlyAccount)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        if (accountRemoved) observations.keys.removeAll { it.first == accountId }
     }
 
     fun unsentCounts(accountId: String): Pair<Int, Int> =
@@ -483,13 +575,6 @@ class MailDb internal constructor(context: Context) :
         originalToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalToAddresses")) else null,
         originalCcAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalCcAddresses")) else null
     )
-
-    // ---- Seen flags in bulk ----
-
-    fun setSeenAll(accountId: String, folder: String, seen: Boolean, uidValidity: Long) {
-        val cv = ContentValues().apply { put("seen", if (seen) 1 else 0) }
-        writableDatabase.update("messages", cv, "accountId=? AND folder=? AND uidValidity=?", arrayOf(accountId, folder, uidValidity.toString()))
-    }
 
     // ---- Drafts and outbox ----
 
@@ -781,6 +866,11 @@ class MailDb internal constructor(context: Context) :
     }
 
     companion object {
+        const val MAX_DISPLAY_ROWS = 600
+        internal const val MAX_CACHE_ROWS = 2400
+        internal const val MAX_CACHE_BODIES = 96
+        private const val MAX_ATTACHMENT_METADATA_BYTES = 64 * 1024
+
         @Volatile private var instance: MailDb? = null
         fun get(context: Context): MailDb =
             instance ?: synchronized(this) {

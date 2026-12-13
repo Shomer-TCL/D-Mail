@@ -11,6 +11,9 @@ internal object ReplyRouting {
         val self = own.trim().lowercase(Locale.ROOT)
         val fromList = addresses(from)
         val ours = fromList.any { key(it) == self }
+        if ((!ours && replyTo == MailboxLimits.HEADER_TOO_LARGE) ||
+            ((ours || all) && to == MailboxLimits.HEADER_TOO_LARGE) ||
+            (all && cc == MailboxLimits.HEADER_TOO_LARGE)) return null
         val originalTo = addresses(to)
         val originalCc = addresses(cc)
         val destination = if (ours) originalTo else addresses(replyTo).ifEmpty { fromList }

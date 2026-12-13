@@ -33,6 +33,19 @@ internal object ServerSearch {
         }
     }
 
+    /** Server-only search for an exact owned UID scope; no client-side fallback. */
+    fun scoped(protocol: IMAPProtocol, uidSet: String, flagKey: String, cap: Int): Result {
+        require(uidSet.matches(Regex("[0-9,:]+")) && flagKey in setOf("SEEN", "UNSEEN", "FLAGGED", "UNFLAGGED"))
+        val args = com.sun.mail.iap.Argument().apply {
+            writeAtom("UID")
+            writeAtom(uidSet)
+            writeAtom(flagKey)
+        }
+        val responses: Array<Response?> = protocol.command("UID SEARCH", args)
+        try { return collect(responses, cap) }
+        finally { protocol.notifyResponseHandlers(responses) }
+    }
+
     internal fun collect(responses: Array<Response?>, cap: Int): Result {
         require(cap in 1..UidPaging.MAX_SEARCH_HITS)
         val completion = responses.lastOrNull()
