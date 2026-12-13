@@ -88,6 +88,26 @@ class PendingRecoveryPolicyTest {
         }
     }
 
+    @Test fun legacyExportKeepsAllUtf8BytesAndRejectsDifferentAccountOrRevision() {
+        val value = draft().copy(subject = "Saved Subject", files = listOf(
+            MailDb.PendingFile("/private/no-export", "private", "image/png")))
+        val id = db.savePending(PendingMail.DRAFTS, value)
+        // UTF-8 sequences deliberately cross multiple 8 KiB boundaries.
+        val oversized = "x".repeat(8190) + "𐍈é".repeat(70_000) + "last line\nnext line"
+        db.writableDatabase.execSQL("UPDATE drafts SET body=? WHERE id=?", arrayOf(oversized, id))
+        val revision = requireNotNull(db.pending(PendingMail.DRAFTS, id)).updatedMillis
+        val output = java.io.ByteArrayOutputStream()
+        assertFalse(db.writeLegacyMailText(PendingMail.DRAFTS, "wrong", id, revision, output))
+        assertFalse(db.writeLegacyMailText(PendingMail.DRAFTS, value.accountId, id, revision + 1, output))
+        assertEquals(0, output.size())
+        assertTrue(db.writeLegacyMailText(PendingMail.DRAFTS, value.accountId, id, revision, output))
+        val exported = output.toByteArray().decodeToString(throwOnInvalidSequence = true)
+        assertTrue(exported.contains("Subject: Saved Subject"))
+        assertEquals(oversized, exported.substringAfter("\n\n"))
+        assertFalse(exported.contains("/private/no-export"))
+        assertTrue(requireNotNull(db.pending(PendingMail.DRAFTS, id)).tooLarge)
+    }
+
     @Test fun onlyUnambiguousExactDraftFolderCanBeChosen() {
         assertEquals("INBOX/Drafts", chooseDraftFolder(emptyList(), listOf("Shared/Drafts", "Team Drafts", "INBOX/Drafts")))
         assertNull(chooseDraftFolder(emptyList(), listOf("Shared/Drafts", "Draft Archives")))

@@ -141,6 +141,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingExport.restore()
         val explicitAccount = intent.getStringExtra(EXTRA_ACCOUNT_ID)
         val loaded = runCatching {
             if (intent.hasExtra(EXTRA_ACCOUNT_ID)) AccountStore.get(this, explicitAccount)
@@ -811,6 +812,9 @@ class MessageListActivity : SoftKeyActivity() {
 
     private val pendingPageSize = 24
     private var pendingDraftRequest = 0L
+    private val pendingExport = PendingMailExport(this) {
+        if (::account.isInitialized) account.id else null
+    }
 
     private fun recoverableDrafts(): List<ComposerJournal.Edit> =
         ComposerJournal(this).list(account.id).filter { !db.hasFinishedComposer(it.key) }
@@ -842,7 +846,7 @@ class MessageListActivity : SoftKeyActivity() {
             }
             val drafts = draftPage.take(pendingPageSize)
             for (draft in drafts) entries += pendingLabel(draft.subject, draft.to) to {
-                if (draft.tooLarge) Notice.showTooLarge(this@MessageListActivity) else
+                if (draft.tooLarge) pendingExport.offer(PendingMail.DRAFTS, account.id, draft.id, draft.updatedMillis) else
                     AlertDialog.Builder(this@MessageListActivity).setTitle(pendingLabel(draft.subject, draft.to))
                         .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_delete))) { _, w ->
                             if (w == 0) openDraft(draft.id, draft.updatedMillis)
@@ -898,13 +902,6 @@ class MessageListActivity : SoftKeyActivity() {
             }.setNegativeButton(android.R.string.cancel, null).show()
     }
 
-    private object Notice {
-        fun showTooLarge(activity: Activity) {
-            AlertDialog.Builder(activity).setMessage(R.string.pending_mail_too_large)
-                .setPositiveButton(android.R.string.ok, null).show()
-        }
-    }
-
     private fun openDraft(id: Long, expectedRevision: Long? = null) {
         val request = ++pendingDraftRequest
         lifecycleScope.launch {
@@ -913,7 +910,10 @@ class MessageListActivity : SoftKeyActivity() {
                 isFinishing || !hasWindowFocus()) return@launch
             if (row == null || row.accountId != account.id || expectedRevision != null &&
                 row.updatedMillis != expectedRevision) { draftChanged(); return@launch }
-            if (row.tooLarge) { Notice.showTooLarge(this@MessageListActivity); return@launch }
+            if (row.tooLarge) {
+                pendingExport.offer(PendingMail.DRAFTS, account.id, row.id, row.updatedMillis)
+                return@launch
+            }
             startActivity(Intent(this@MessageListActivity, ComposeActivity::class.java)
                 .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, row.accountId)
                 .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)
@@ -976,7 +976,10 @@ class MessageListActivity : SoftKeyActivity() {
     private fun openOutboxItem(id: Long) {
         val p = db.pending(PendingMail.OUTBOX, id)?.takeIf { it.accountId == account.id }
         if (p == null) { outboxChanged(); return }
-        if (p.tooLarge) { Notice.showTooLarge(this); return }
+        if (p.tooLarge) {
+            pendingExport.offer(PendingMail.OUTBOX, account.id, p.id, p.updatedMillis)
+            return
+        }
         val problem = routeProblem(p.smtpRoute, AccountStore.get(this, account.id)?.let(SmtpRoute::from), p.tooLarge)
         val dialog = AlertDialog.Builder(this).setTitle(pendingLabel(p))
         when {

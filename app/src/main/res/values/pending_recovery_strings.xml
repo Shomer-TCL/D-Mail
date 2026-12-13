@@ -12,4 +12,8 @@
     <string name="draft_cleanup_generation">Folder changed. Check the old copy in webmail.</string>
     <string name="draft_cleanup_waiting">Waiting for cleanup.</string>
     <string name="draft_cleanup_unconfirmed">Could not confirm the old copy. Check Drafts in webmail.</string>
+    <string name="pending_export_explanation">This older message is too large for the editor. Save a complete text copy to a location you choose. Attachments are not included. The original stays in D-Mail unchanged.</string>
+    <string name="pending_export_action">Save text copy…</string>
+    <string name="pending_export_saved">Text copy saved. The original is unchanged.</string>
+    <string name="pending_export_failed">Could not save the text copy. The original is unchanged.</string>
 </resources>

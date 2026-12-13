@@ -702,6 +702,41 @@ class MailDb internal constructor(context: Context) :
         return out
     }
 
+    /** Export a stable user-selected row as text without materializing its oversized message. */
+    internal fun writeLegacyMailText(table: String, accountId: String, id: Long, revision: Long,
+        output: java.io.OutputStream, checkActive: () -> Unit = {}): Boolean {
+        require(table == "drafts" || table == "outbox")
+        val projection = listOf("toAddr" to "To: ", "cc" to "Cc: ", "subject" to "Subject: ",
+            "inReplyTo" to "In-Reply-To: ", "refs" to "References: ", "body" to "")
+        val source = writableDatabase
+        val where = "id=? AND accountId=? AND updatedMillis=?"
+        val key = arrayOf(id.toString(), accountId, revision.toString())
+        source.beginTransactionNonExclusive()
+        try {
+            if (!source.rawQuery("SELECT 1 FROM $table WHERE $where AND $oversizedPending", key).use { it.moveToFirst() }) return false
+            for ((column, prefix) in projection) {
+                checkActive()
+                output.write(prefix.toByteArray(Charsets.UTF_8))
+                var offset = 1L
+                do {
+                    checkActive()
+                    val chunk = source.rawQuery("SELECT substr(CAST($column AS BLOB),?,8192) FROM $table WHERE $where",
+                        arrayOf(offset.toString()) + key).use { cursor ->
+                        check(cursor.moveToFirst())
+                        cursor.getBlob(0)
+                    }
+                    output.write(chunk)
+                    offset += chunk.size
+                } while (chunk.size == 8192)
+                if (column != "body") output.write(if (column == "refs") byteArrayOf(10, 10) else byteArrayOf(10))
+            }
+            source.setTransactionSuccessful()
+            return true
+        } finally {
+            source.endTransaction()
+        }
+    }
+
     internal data class PendingLabel(val id: Long, val accountId: String, val to: String, val subject: String,
         val attempts: Int, val lastError: String, val smtpRoute: String, val tooLarge: Boolean,
         val updatedMillis: Long)
