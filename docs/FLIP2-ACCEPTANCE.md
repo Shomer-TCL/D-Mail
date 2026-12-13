@@ -157,3 +157,39 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   total count, skipped-file feedback, and that a saved pre-update draft
   with too many files keeps its files until the user removes them. Kosher
   should continue to accept no attachments.
+
+## Full-review verification before release
+
+- In Settings, set Inbox auto-refresh Off. Open and switch folders on an
+  offline phone and a connected phone; no automatic foreground refresh should
+  start. Manual Refresh works. On-open mode checks stale folders; its timer is
+  separate from the optional new-mail notifications.
+- On two test accounts, repair a login from the account editor and return to
+  the existing Inbox. Switch account/folder during a slow fetch and check that
+  only the current view updates. Start a cache fetch, remove that exact test
+  account from a second view after clearing its unsent work, and verify the
+  old responses cannot recreate private mail or attachment cache entries.
+- With the keypad, move through several cached Inbox windows, open a
+  conversation, change unread ordering, then return. After rotation or
+  process recreation, check the last focused row and scoped selection, search
+  count after clearing T9, and long subject in Reader Details. Open Contacts
+  independently, deny and grant permission, and verify unrelated mail never
+  requires it. Hold a learned key during capture/save; repeat and a canceled
+  release must do nothing, and Back from teaching must keep the saved mode.
+- With test IMAP and SMTP servers, cover missing sent folders, mixed mail/SMTP
+  providers, legacy or changed SMTP routes, interrupted sends, stale Drafts
+  metadata, changed mailbox generation, and failed remote cleanup. Verify an
+  older Compose editor keeps its own attachment until deliberately discarded.
+  A pending copy must be recoverable without sending a second message.
+- Send sparse and dense mail batches with notification details disabled and
+  enabled. Verify count-only reveals no account, only new arrivals trigger an
+  alert, and reading/removing mail redacts the affected preview. Observe
+  WorkManager with Android background restrictions; cadence is not guaranteed
+  on a sleeping or restricted phone.
+- In attachment editions, share text plus files into a signature-enabled
+  account, rotate during import, and switch between two available senders.
+  Verify skipped files are visible, private cache cleanup never removes files
+  explicitly saved in Downloads, and stale Reader actions do not open over
+  the newer view. For Pro/Max, turning images on in one message must never
+  enable them in another; compare text and HTML link settings. Do this after
+  the automated four-edition suite, before signing or publishing.
