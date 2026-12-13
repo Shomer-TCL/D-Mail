@@ -906,6 +906,7 @@ class MessageListActivity : SoftKeyActivity() {
         val request = ++pendingDraftRequest
         lifecycleScope.launch {
             val row = withContext(Dispatchers.IO) { db.pending(PendingMail.DRAFTS, id) }
+            repeat(8) { if (request == pendingDraftRequest && !hasWindowFocus()) delay(25) }
             if (request != pendingDraftRequest || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
                 isFinishing || !hasWindowFocus()) return@launch
             if (row == null || row.accountId != account.id || expectedRevision != null &&
@@ -947,7 +948,10 @@ class MessageListActivity : SoftKeyActivity() {
             return
         }
         val out = page.take(pendingPageSize)
-        val live = AccountStore.get(this, account.id)
+        val live = runCatching { AccountStore.get(this, account.id) }.getOrElse {
+            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
         val current = live?.let(SmtpRoute::from)
         val sender = live?.email ?: account.email
         val entries = ArrayList<Pair<String, () -> Unit>>()
@@ -980,7 +984,11 @@ class MessageListActivity : SoftKeyActivity() {
             pendingExport.offer(PendingMail.OUTBOX, account.id, p.id, p.updatedMillis)
             return
         }
-        val problem = routeProblem(p.smtpRoute, AccountStore.get(this, account.id)?.let(SmtpRoute::from), p.tooLarge)
+        val current = runCatching { AccountStore.get(this, account.id)?.let(SmtpRoute::from) }.getOrElse {
+            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
+        val problem = routeProblem(p.smtpRoute, current, p.tooLarge)
         val dialog = AlertDialog.Builder(this).setTitle(pendingLabel(p))
         when {
             p.attempts == OutboxState.UNCERTAIN -> dialog
@@ -1033,7 +1041,10 @@ class MessageListActivity : SoftKeyActivity() {
         Toast.makeText(this, R.string.outbox_changed, Toast.LENGTH_SHORT).show()
 
     private fun sendOutboxNow(items: List<MailDb.PendingLabel>) {
-        val current = AccountStore.get(this, account.id)?.let(SmtpRoute::from)
+        val current = runCatching { AccountStore.get(this, account.id)?.let(SmtpRoute::from) }.getOrElse {
+            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
         var scheduled = false
         items.forEach { p ->
             if (p.accountId == account.id && routeProblem(p.smtpRoute, current, p.tooLarge) == null &&
@@ -1455,6 +1466,7 @@ class MessageListActivity : SoftKeyActivity() {
     private fun cancelOwnedRequests() {
         ++composeRequest
         ++movePickerRequest
+        ++pendingDraftRequest
         val confirm = composeConfirm
         composeConfirm = null
         confirm?.dismiss()
