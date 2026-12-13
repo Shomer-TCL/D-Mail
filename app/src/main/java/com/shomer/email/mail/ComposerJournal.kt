@@ -24,8 +24,9 @@ internal class ComposerJournal(context: Context) {
     /** Only one live editor may claim this recovery token; rotations release ownership. */
     fun claim(key: String, owner: Any): Boolean {
         val path = dir(key).path
-        if (retiring.contains(path) || editors.putIfAbsent(path, owner) != null) return false
-        if (retiring.contains(path)) {
+        if (retiring.contains(path) || freezes.containsKey(path) || editors.putIfAbsent(path, owner) != null)
+            return false
+        if (retiring.contains(path) || freezes.containsKey(path)) {
             editors.remove(path, owner)
             return false
         }
@@ -45,8 +46,31 @@ internal class ComposerJournal(context: Context) {
         return result
     }
 
+    /** The non-cancellable Outbox freeze exclusively owns its recovery bytes until it resolves. */
+    fun queueFreeze(key: String): CompletableDeferred<Boolean>? = if (KEY.matches(key)) freezes[dir(key).path] else null
+
+    fun beginQueueFreeze(key: String, owner: Any): CompletableDeferred<Boolean>? {
+        val path = dir(key).path
+        if (editors[path] !== owner || retiring.contains(path)) return null
+        val result = CompletableDeferred<Boolean>()
+        return if (freezes.putIfAbsent(path, result) == null) result else null
+    }
+
+    fun finishQueueFreeze(key: String, result: CompletableDeferred<Boolean>, queued: Boolean) {
+        val path = dir(key).path
+        if (freezes[path] !== result) return
+        if (queued) scheduleRetire(key, path)
+        freezes.remove(path, result)
+        result.complete(queued)
+    }
+
     fun retire(key: String) {
         val path = dir(key).path
+        if (freezes.containsKey(path)) return
+        scheduleRetire(key, path)
+    }
+
+    private fun scheduleRetire(key: String, path: String) {
         if (!retiring.add(path)) return
         latest.remove(path)
         writes.execute {
@@ -243,6 +267,7 @@ internal class ComposerJournal(context: Context) {
         private val latest = ConcurrentHashMap<String, Edit>()
         private val editors = ConcurrentHashMap<String, Any>()
         private val retiring = ConcurrentHashMap.newKeySet<String>()
+        private val freezes = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
         private val staging = hashSetOf<String>()
         private val reservations = hashMapOf<String, Long>()
         private val pins = hashMapOf<String, Int>()

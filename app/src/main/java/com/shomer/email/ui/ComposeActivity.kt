@@ -148,6 +148,19 @@ class ComposeActivity : SoftKeyActivity() {
         super.onCreate(savedInstanceState)
         journal = ComposerJournal(this)
         val requested = savedInstanceState?.getString(EXTRA_RECOVERY_ID) ?: intent.getStringExtra(EXTRA_RECOVERY_ID)
+        val freeze = requested?.let(journal::queueFreeze)
+        if (requested != null && freeze != null) {
+            // Keep the same exact token if this activity itself rotates while waiting.
+            intent.putExtra(EXTRA_RECOVERY_ID, requested)
+            setContentView(TextView(this).apply { setText(R.string.compose_finishing_queue) })
+            lifecycleScope.launch {
+                if (freeze.await()) {
+                    Toast.makeText(this@ComposeActivity, R.string.outbox_queued, Toast.LENGTH_LONG).show()
+                    finish()
+                } else if (!isFinishing) recreate()
+            }
+            return
+        }
         val existingSave = requested?.let(ComposerDraftSave::active)
         if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
             journal.retire(requested)
@@ -743,6 +756,7 @@ class ComposeActivity : SoftKeyActivity() {
     private fun queueInOutbox() {
         val message = snapshot()
         val token = recoveryId
+        val freeze = journal.beginQueueFreeze(token, this) ?: return
         val expected = draft.takeIf { originalDraftMatches }
         val recovery = ComposerJournal.Edit(token, startState, message, sourceRevision, sharedCursor)
         val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
@@ -753,9 +767,10 @@ class ComposeActivity : SoftKeyActivity() {
         queueing = true
         controls.forEach { it.isEnabled = false }
         val ctx = applicationContext
-        lifecycleScope.launch {
+        lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val result = withContext(Dispatchers.IO + NonCancellable) {
                 val copied = mutableListOf<MailDb.PendingFile>()
+                var queued = false
                 try {
                     ComposerJournal(ctx).awaitWrites()
                     ComposerJournal(ctx).put(recovery)
@@ -770,6 +785,7 @@ class ComposeActivity : SoftKeyActivity() {
                     }
                     val record = PendingMail.queue(ctx,
                         message.copy(files = copied), token, expected, expectedRoute = SmtpRoute.from(account))
+                    queued = true
                     record.replaced?.let { old -> runCatching {
                         PendingMail.deleteFiles(ctx, old)
                         PendingMail.deleteServerDraft(ctx, old.accountId, old.serverFolder, old.serverUid, old.serverUidValidity)
@@ -778,6 +794,8 @@ class ComposeActivity : SoftKeyActivity() {
                 } catch (e: Exception) {
                     runCatching { PendingMail.deleteFiles(ctx, message.copy(files = copied)) }
                     e
+                } finally {
+                    journal.finishQueueFreeze(token, freeze, queued)
                 }
             }
             queueing = false

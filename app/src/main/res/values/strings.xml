@@ -220,6 +220,7 @@
     <string name="compose_attach">Attach</string>
     <string name="compose_attached_fmt">📎 %1$d attached: %2$s</string>
     <string name="compose_remove_title">Remove attachment</string>
+    <string name="compose_finishing_queue">Finishing this message’s Outbox save…</string>
     <string name="compose_saved_too_large">This saved draft is too large to open safely. It has not been changed.</string>
     <string name="compose_text_limit">The message or its addresses are too long. Shorten them before saving or sending.</string>
     <string name="compose_attachment_storage_full">Draft attachment storage is full. Clear unused draft attachments and try again.</string>

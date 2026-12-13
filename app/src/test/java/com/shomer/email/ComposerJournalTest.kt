@@ -108,6 +108,37 @@ class ComposerJournalTest {
         assertTrue(journal.claim(one, Any()))
     }
 
+    @Test fun rotatingOrDiscardingCannotUnlinkAnActiveOutboxFreeze() {
+        val journal = ComposerJournal(ctx)
+        val key = ComposerJournal.newKey()
+        val editor = Any()
+        assertTrue(journal.claim(key, editor))
+        val bytes = journal.stage(key).apply { writeText("freeze me") }
+        val file = MailDb.PendingFile(bytes.path, "attach.txt", "text/plain")
+        journal.put(ComposerJournal.Edit(key, "baseline", MailDb.Pending(accountId = "freeze", to = "",
+            cc = "", subject = "", body = "save me", files = listOf(file))))
+        val inProgress = checkNotNull(journal.beginQueueFreeze(key, editor))
+        assertSame(inProgress, journal.queueFreeze(key))
+        journal.release(key, editor)
+        val replacement = Any()
+        assertFalse(journal.claim(key, replacement))
+        journal.retire(key)
+        journal.awaitWrites()
+        assertEquals("freeze me", bytes.readText())
+
+        journal.finishQueueFreeze(key, inProgress, queued = false)
+        assertFalse(kotlinx.coroutines.runBlocking { inProgress.await() })
+        assertTrue(journal.claim(key, replacement))
+        assertEquals("save me", journal.get(key)?.draft?.body)
+
+        val retried = checkNotNull(journal.beginQueueFreeze(key, replacement))
+        journal.finishQueueFreeze(key, retried, queued = true)
+        journal.awaitWrites()
+        assertFalse(bytes.exists())
+        assertNull(journal.get(key))
+        journal.release(key, replacement)
+    }
+
     @Test fun copyChecksActualByteCountAndCancels() {
         val payload = ByteArray(20_000)
         val output = ByteArrayOutputStream()
