@@ -353,7 +353,10 @@ class ReadActivity : SoftKeyActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) attachmentAction.windowLost()
+        if (!hasFocus) {
+            attachmentAction.windowLost()
+            if (composeReaderOwned && composeDialog == null && composeJob?.isCompleted == false) cancelCompose()
+        }
     }
 
     override fun onResume() {
@@ -819,11 +822,21 @@ class ReadActivity : SoftKeyActivity() {
     private var composeRequest = 0L
     private var composeJob: Job? = null
     private var composeDialog: AlertDialog? = null
+    private var composeReaderOwned = false
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN && composeJob?.isCompleted == false &&
+            event.keyCode in setOf(android.view.KeyEvent.KEYCODE_BACK, android.view.KeyEvent.KEYCODE_DPAD_UP,
+                android.view.KeyEvent.KEYCODE_DPAD_DOWN, android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT)) cancelCompose()
+        return super.dispatchKeyEvent(event)
+    }
 
     private fun cancelCompose() {
         composeRequest++
         composeDialog?.dismiss()
         composeJob?.cancel()
+        composeReaderOwned = false
     }
 
     private fun loadForCompose(replying: Boolean, all: Boolean = false) {
@@ -837,6 +850,7 @@ class ReadActivity : SoftKeyActivity() {
             } == true
         if (MessageComposeActions.needsFetch(source, replying))
             Toast.makeText(this, R.string.read_prepare_compose, Toast.LENGTH_SHORT).show()
+        composeReaderOwned = hasWindowFocus()
         composeJob = lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { MessageComposeActions.loadSource(this@ReadActivity, db, account, source, replying) }
@@ -854,6 +868,7 @@ class ReadActivity : SoftKeyActivity() {
                 else MessageComposeActions.unavailable(this@ReadActivity)
                 return@launch
             }
+            composeReaderOwned = false // a successful continuation may itself take the window
             composeDialog = if (replying)
                 MessageComposeActions.reply(this@ReadActivity, account, message, all, ::valid)
             else MessageComposeActions.forward(this@ReadActivity, account, message, ::valid)

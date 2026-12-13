@@ -58,9 +58,9 @@ internal object AttachmentCache {
         }
         return try {
             if (!write(work) || work.length() > MAX_BYTES) return false
-            FileOutputStream(work, true).use { it.fd.sync() }
             synchronized(lock) {
-                if (!current()) return false
+                if (!current() || !work.isFile) return false
+                FileOutputStream(work, true).use { it.fd.sync() }
                 if (dest.isFile) {
                     dest.setLastModified(System.currentTimeMillis())
                     return true

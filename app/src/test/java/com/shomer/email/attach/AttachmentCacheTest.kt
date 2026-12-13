@@ -51,7 +51,7 @@ class AttachmentCacheTest {
         assertFalse(AttachmentCache.ensureScoped(a, removed) {
             it.writeText("pending")
             AttachmentCache.clearAccount(root, "a")
-            false
+            true
         })
         assertFalse(removed.exists())
         assertEquals("keep", other.readText())

@@ -22,11 +22,13 @@ import java.util.concurrent.TimeUnit
 internal object HttpFetcher {
     private val client by lazy {
         OkHttpClient.Builder()
-            .dns(Dns { host ->
-                val addresses = Dns.SYSTEM.lookup(host)
-                if (addresses.isEmpty() || addresses.any { !publicAddress(it) })
-                    throw UnknownHostException("Not a public image destination")
-                addresses
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    val addresses = Dns.SYSTEM.lookup(hostname)
+                    if (addresses.isEmpty() || addresses.any { !publicAddress(it) })
+                        throw UnknownHostException("Not a public image destination")
+                    return addresses
+                }
             })
             .proxy(Proxy.NO_PROXY)
             .authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
