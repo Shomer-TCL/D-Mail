@@ -30,6 +30,7 @@ import kotlinx.coroutines.isActive
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
+import com.shomer.email.mail.SmtpRoute
 import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.ConnectionFailure
 import com.shomer.email.security.AccountStore
@@ -796,138 +797,213 @@ class MessageListActivity : SoftKeyActivity() {
 
     // ---- Drafts and Outbox ----
 
-    private fun pendingLabel(p: MailDb.Pending): String {
-        val subj = p.subject.ifBlank { getString(R.string.pending_no_subject) }
-        val to = p.to.ifBlank { getString(R.string.draft_no_to) }
+    private fun pendingLabel(p: MailDb.Pending): String = pendingLabel(p.subject.take(120), p.to.take(160))
+
+    private fun pendingLabel(subject: String, recipients: String): String {
+        val subj = subject.ifBlank { getString(R.string.pending_no_subject) }
+        val to = recipients.ifBlank { getString(R.string.draft_no_to) }
         return "$subj\n$to"
     }
+
+    private val pendingPageSize = 24
+    private var pendingDraftRequest = 0L
 
     private fun recoverableDrafts(): List<ComposerJournal.Edit> =
         ComposerJournal(this).list(account.id).filter { !db.hasFinishedComposer(it.key) }
 
-    private fun draftsList() {
-        val drafts = db.pendingList(PendingMail.DRAFTS, account.id)
-        val recent = recoverableDrafts()
-        if (drafts.isEmpty() && recent.isEmpty()) {
-            Toast.makeText(this, R.string.drafts_none, Toast.LENGTH_LONG).show()
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.drafts_title)
-            .setItems((recent.map { getString(R.string.draft_recovered_fmt, pendingLabel(it.draft)) } +
-                drafts.map(::pendingLabel)).toTypedArray()) { _, which ->
-                val recovery = recent.getOrNull(which)
-                if (recovery != null) {
-                    AlertDialog.Builder(this)
-                        .setTitle(pendingLabel(recovery.draft))
-                        .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_discard))) { _, action ->
-                            if (action == 0) startActivity(Intent(this, ComposeActivity::class.java)
-                                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
-                                .putExtra(ComposeActivity.EXTRA_RECOVERY_ID, recovery.key))
-                            else AlertDialog.Builder(this).setMessage(R.string.draft_delete_confirm)
-                                .setPositiveButton(android.R.string.ok) { _, _ ->
-                                    val journal = ComposerJournal(this)
-                                    val recorded = journal.get(recovery.key)
-                                    if (com.shomer.email.mail.ComposerDraftSave.active(recovery.key) == null &&
-                                        recorded?.draft?.copy(updatedMillis = 0) == recovery.draft.copy(updatedMillis = 0)) {
-                                        journal.remove(recovery.key)
-                                    } else Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_SHORT).show()
-                                }
-                                .setNegativeButton(android.R.string.cancel, null).show()
-                        }
-                        .setNegativeButton(android.R.string.cancel, null).show()
-                    return@setItems
-                }
-                val d = drafts[which - recent.size]
-                AlertDialog.Builder(this)
-                    .setTitle(pendingLabel(d))
-                    .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_delete))) { _, w ->
-                        if (w == 0) openDraft(d.id)
-                        else AlertDialog.Builder(this)
-                            .setMessage(R.string.draft_delete_confirm)
-                            .setPositiveButton(android.R.string.ok) { _, _ ->
-                                if (!PendingMail.discardDraft(this, d)) {
-                                    Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_SHORT).show()
-                                }
-                                // Recovered edits are independent and can still be opened as new drafts.
-                            }
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .show()
-                    }
-                    .show()
+    private fun draftsList(before: Pair<Long, Long>? = null, recoveryOffset: Int = 0) {
+        val request = ++pendingDraftRequest
+        lifecycleScope.launch {
+            val (draftPage, recent) = withContext(Dispatchers.IO) {
+                val drafts = db.pendingLabels(PendingMail.DRAFTS, account.id, pendingPageSize + 1, before)
+                val recovery = if (before == null) recoverableDrafts().drop(recoveryOffset).take(pendingPageSize + 1)
+                    else emptyList()
+                drafts to recovery
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            if (request != pendingDraftRequest || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                isFinishing || !hasWindowFocus()) return@launch
+            if (draftPage.isEmpty() && recent.isEmpty()) {
+                Toast.makeText(this@MessageListActivity, R.string.drafts_none, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val entries = ArrayList<Pair<String, () -> Unit>>()
+            val recoveries = recent.take(pendingPageSize)
+            for (recovery in recoveries) {
+                entries += getString(R.string.draft_recovered_fmt, pendingLabel(recovery.draft)) to {
+                    showRecoveredDraftActions(recovery)
+                }
+            }
+            if (recent.size > pendingPageSize) entries += getString(R.string.pending_more_recovered) to {
+                draftsList(recoveryOffset = recoveryOffset + recoveries.size)
+            }
+            val drafts = draftPage.take(pendingPageSize)
+            for (draft in drafts) entries += pendingLabel(draft.subject, draft.to) to {
+                if (draft.tooLarge) Notice.showTooLarge(this@MessageListActivity) else
+                    AlertDialog.Builder(this@MessageListActivity).setTitle(pendingLabel(draft.subject, draft.to))
+                        .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_delete))) { _, w ->
+                            if (w == 0) openDraft(draft.id, draft.updatedMillis)
+                            else AlertDialog.Builder(this@MessageListActivity).setMessage(R.string.draft_delete_confirm)
+                                .setPositiveButton(android.R.string.ok) { _, _ ->
+                                    lifecycleScope.launch {
+                                        val discarded = withContext(Dispatchers.IO) {
+                                            db.pending(PendingMail.DRAFTS, draft.id)?.takeIf {
+                                                it.accountId == account.id && it.updatedMillis == draft.updatedMillis
+                                            }?.let { PendingMail.discardDraft(this@MessageListActivity, it) } == true
+                                        }
+                                        if (!discarded) draftChanged()
+                                    }
+                                }.setNegativeButton(android.R.string.cancel, null).show()
+                        }.setNegativeButton(android.R.string.cancel, null).show()
+            }
+            if (draftPage.size > pendingPageSize) entries += getString(R.string.pending_more) to {
+                drafts.last().let { draftsList(it.updatedMillis to it.id) }
+            }
+            AlertDialog.Builder(this@MessageListActivity).setTitle(R.string.drafts_title)
+                .setItems(entries.map { it.first }.toTypedArray()) { _, chosen -> entries[chosen].second() }
+                .setNegativeButton(android.R.string.cancel, null).show()
+        }
     }
 
-    private fun openDraft(id: Long) {
-        val d = db.pending(PendingMail.DRAFTS, id) ?: return
-        startActivity(
-            Intent(this, ComposeActivity::class.java)
-                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, d.accountId)
+    private fun draftChanged() {
+        Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showRecoveredDraftActions(recovery: ComposerJournal.Edit) {
+        AlertDialog.Builder(this)
+            .setTitle(pendingLabel(recovery.draft))
+            .setItems(arrayOf(getString(R.string.draft_edit), getString(R.string.draft_discard))) { _, action ->
+                if (action == 0) startActivity(Intent(this, ComposeActivity::class.java)
+                    .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
+                    .putExtra(ComposeActivity.EXTRA_RECOVERY_ID, recovery.key))
+                else AlertDialog.Builder(this).setMessage(R.string.draft_delete_confirm)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        lifecycleScope.launch {
+                            val discarded = withContext(Dispatchers.IO) {
+                                val journal = ComposerJournal(this@MessageListActivity)
+                                val recorded = journal.get(recovery.key)
+                                if (com.shomer.email.mail.ComposerDraftSave.active(recovery.key) == null &&
+                                    recorded?.draft?.copy(updatedMillis = 0) == recovery.draft.copy(updatedMillis = 0)) {
+                                    journal.remove(recovery.key)
+                                    true
+                                } else false
+                            }
+                            if (!discarded) draftChanged()
+                        }
+                    }
+                    .setNegativeButton(android.R.string.cancel, null).show()
+            }.setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    private object Notice {
+        fun showTooLarge(activity: Activity) {
+            AlertDialog.Builder(activity).setMessage(R.string.pending_mail_too_large)
+                .setPositiveButton(android.R.string.ok, null).show()
+        }
+    }
+
+    private fun openDraft(id: Long, expectedRevision: Long? = null) {
+        val request = ++pendingDraftRequest
+        lifecycleScope.launch {
+            val row = withContext(Dispatchers.IO) { db.pending(PendingMail.DRAFTS, id) }
+            if (request != pendingDraftRequest || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                isFinishing || !hasWindowFocus()) return@launch
+            if (row == null || row.accountId != account.id || expectedRevision != null &&
+                row.updatedMillis != expectedRevision) { draftChanged(); return@launch }
+            if (row.tooLarge) { Notice.showTooLarge(this@MessageListActivity); return@launch }
+            startActivity(Intent(this@MessageListActivity, ComposeActivity::class.java)
+                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, row.accountId)
                 .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)
-                .putExtra(ComposeActivity.EXTRA_NO_SIGNATURE, true)
-        )
+                .putExtra(ComposeActivity.EXTRA_NO_SIGNATURE, true))
+        }
     }
 
-    private fun outboxState(p: MailDb.Pending): String = when {
-        p.attempts == OutboxState.UNCERTAIN -> getString(R.string.outbox_uncertain)
-        p.attempts == OutboxState.ACCEPTED -> getString(R.string.outbox_accepted)
-        p.attempts < 0 -> getString(R.string.outbox_sending)
-        p.attempts >= OutboxState.LIMIT -> getString(R.string.outbox_stuck_fmt, p.lastError)
-        p.attempts > 0 -> getString(R.string.outbox_retry_status_fmt, p.lastError)
+    private fun outboxState(attempts: Int, lastError: String = "", routeProblem: Int? = null): String = when {
+        attempts == OutboxState.UNCERTAIN -> getString(R.string.outbox_uncertain)
+        attempts == OutboxState.ACCEPTED -> getString(R.string.outbox_accepted) +
+            lastError.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+        attempts < 0 -> getString(R.string.outbox_sending)
+        routeProblem != null -> getString(routeProblem)
+        attempts >= OutboxState.LIMIT -> getString(R.string.outbox_stuck_fmt, lastError)
+        attempts > 0 -> getString(R.string.outbox_retry_status_fmt, lastError)
         else -> getString(R.string.outbox_waiting)
     }
 
-    private fun outboxList() {
-        val out = db.pendingList(PendingMail.OUTBOX, account.id)
-        if (out.isEmpty()) {
+    private fun routeProblem(route: String, current: String?, tooLarge: Boolean): Int? = when {
+        tooLarge -> R.string.pending_mail_too_large
+        route.isBlank() -> R.string.outbox_error_route_legacy
+        current == null -> R.string.outbox_error_account
+        route != current -> R.string.outbox_error_route_changed
+        else -> null
+    }
+
+    private fun outboxList(before: Pair<Long, Long>? = null) {
+        val page = db.pendingLabels(PendingMail.OUTBOX, account.id, pendingPageSize + 1, before)
+        if (page.isEmpty()) {
             Toast.makeText(this, getString(R.string.outbox_none_fmt, account.email), Toast.LENGTH_LONG).show()
             return
         }
-        val sendable = out.filter { OutboxState.unsent(it.attempts) }
-        val labels = out.map {
-            val sender = AccountStore.get(this, it.accountId)?.email ?: getString(R.string.outbox_error_account)
-            pendingLabel(it) + "\n" + getString(R.string.outbox_from_fmt, sender) + "\n" + outboxState(it)
-        }.toMutableList()
-        if (sendable.isNotEmpty()) labels.add(getString(R.string.outbox_send_all_fmt, sendable.size))
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.outbox_title_fmt, account.email))
-            .setItems(labels.toTypedArray()) { _, which ->
-                if (which == out.size) sendOutboxNow(sendable)
-                else openOutboxItem(out[which].id)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        val out = page.take(pendingPageSize)
+        val live = AccountStore.get(this, account.id)
+        val current = live?.let(SmtpRoute::from)
+        val sender = live?.email ?: account.email
+        val entries = ArrayList<Pair<String, () -> Unit>>()
+        val sendable = out.filter {
+            OutboxState.unsent(it.attempts) && routeProblem(it.smtpRoute, current, it.tooLarge) == null
+        }
+        for (item in out) {
+            entries += (pendingLabel(item.subject, item.to) + "\n" +
+                getString(R.string.outbox_from_fmt, sender) + "\n" +
+                outboxState(item.attempts, item.lastError, routeProblem(item.smtpRoute, current, item.tooLarge))) to
+                { openOutboxItem(item.id) }
+        }
+        if (sendable.isNotEmpty()) {
+            val label = if (before == null && page.size <= pendingPageSize)
+                R.string.outbox_send_all_fmt else R.string.outbox_send_page_fmt
+            entries += getString(label, sendable.size) to { sendOutboxNow(sendable) }
+        }
+        if (page.size > pendingPageSize) entries += getString(R.string.pending_more) to {
+            out.last().let { outboxList(it.updatedMillis to it.id) }
+        }
+        AlertDialog.Builder(this).setTitle(getString(R.string.outbox_title_fmt, sender))
+            .setItems(entries.map { it.first }.toTypedArray()) { _, chosen -> entries[chosen].second() }
+            .setNegativeButton(android.R.string.cancel, null).show()
     }
 
     private fun openOutboxItem(id: Long) {
         val p = db.pending(PendingMail.OUTBOX, id)?.takeIf { it.accountId == account.id }
         if (p == null) { outboxChanged(); return }
+        if (p.tooLarge) { Notice.showTooLarge(this); return }
+        val problem = routeProblem(p.smtpRoute, AccountStore.get(this, account.id)?.let(SmtpRoute::from), p.tooLarge)
         val dialog = AlertDialog.Builder(this).setTitle(pendingLabel(p))
         when {
             p.attempts == OutboxState.UNCERTAIN -> dialog
                 .setMessage(R.string.outbox_uncertain_explanation)
                 .setPositiveButton(R.string.outbox_remove_record) { _, _ -> confirmOutboxRemove(id, true) }
-            !OutboxState.unsent(p.attempts) -> dialog.setMessage(outboxState(p))
+            !OutboxState.unsent(p.attempts) -> dialog.setMessage(outboxState(p.attempts, p.lastError))
+            problem != null -> dialog.setMessage(problem)
+                .setPositiveButton(R.string.outbox_edit) { _, _ -> outboxEdit(id) }
+                .setNeutralButton(R.string.outbox_delete) { _, _ -> confirmOutboxRemove(id, false) }
             else -> dialog.setItems(
                 arrayOf(getString(R.string.outbox_send_now), getString(R.string.outbox_edit), getString(R.string.outbox_delete))
             ) { _, w ->
                 when (w) {
-                    0 -> sendOutboxNow(listOf(p))
-                    1 -> {
-                        val draftId = runCatching { db.editOutbox(id) }.getOrNull()
-                        if (draftId == null) outboxChanged()
-                        else {
-                            PendingMail.mimeFile(this, id).delete()
-                            openDraft(draftId)
-                        }
-                    }
+                    0 -> sendOutboxNow(listOf(MailDb.PendingLabel(p.id, p.accountId, "", "", p.attempts,
+                        p.lastError, p.smtpRoute, p.tooLarge, p.updatedMillis)))
+                    1 -> outboxEdit(id)
                     2 -> confirmOutboxRemove(id, false)
                 }
             }
         }
         dialog.setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    private fun outboxEdit(id: Long) {
+        val draftId = runCatching { db.editOutbox(id) }.getOrNull()
+        if (draftId == null) outboxChanged()
+        else {
+            PendingMail.mimeFile(this, id).delete()
+            openDraft(draftId)
+        }
     }
 
     private fun confirmOutboxRemove(id: Long, uncertain: Boolean) {
@@ -937,24 +1013,26 @@ class MessageListActivity : SoftKeyActivity() {
                 val p = db.pending(PendingMail.OUTBOX, id)?.takeIf { it.accountId == account.id }
                 val allowed = if (uncertain) p?.attempts == OutboxState.UNCERTAIN
                     else p != null && OutboxState.unsent(p.attempts)
-                if (p == null || !allowed || !db.removeOutbox(id, p.attempts)) outboxChanged()
+                if (p == null || p.tooLarge || !allowed || !db.removeOutbox(id, p.attempts)) outboxChanged()
                 else {
                     PendingMail.mimeFile(this, id).delete()
                     runCatching { PendingMail.deleteFiles(this, p) }
                 }
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .setNegativeButton(android.R.string.cancel, null).show()
     }
 
     private fun outboxChanged() =
         Toast.makeText(this, R.string.outbox_changed, Toast.LENGTH_SHORT).show()
 
-    private fun sendOutboxNow(items: List<MailDb.Pending>) {
+    private fun sendOutboxNow(items: List<MailDb.PendingLabel>) {
+        val current = AccountStore.get(this, account.id)?.let(SmtpRoute::from)
         var scheduled = false
         items.forEach { p ->
-            if (p.accountId == account.id && OutboxState.unsent(p.attempts) && db.compareOutbox(p.id, p.attempts, 0)) {
-                if (runCatching { PendingMail.scheduleOutboxItem(this, p.id, now = true) }.isSuccess) scheduled = true
+            if (p.accountId == account.id && routeProblem(p.smtpRoute, current, p.tooLarge) == null &&
+                OutboxState.unsent(p.attempts) && db.compareOutbox(p.id, p.attempts, 0)) {
+                val result = runCatching { PendingMail.scheduleOutboxItem(this, p.id, now = true) }
+                if (result.isSuccess) scheduled = true
             }
         }
         if (!scheduled) { outboxChanged(); return }
@@ -1123,10 +1201,8 @@ class MessageListActivity : SoftKeyActivity() {
             cachedOffset = 0
             renderCache(focusFirst = true)
         })
-        val localDrafts = db.pendingList(PendingMail.DRAFTS, account.id)
-        val nDrafts = localDrafts.size + recoverableDrafts().size
         val nOut = db.pendingCount(PendingMail.OUTBOX, account.id)
-        entries.add(getString(R.string.menu_drafts_fmt, nDrafts) to { draftsList() })
+        entries.add(getString(R.string.drafts_title) to { draftsList() })
         entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })
         entries.add(getString(R.string.sent_copy_menu) to { showSentCopyStatus() })
         entries.add(getString(R.string.draft_sync_menu) to { PendingMail.showDraftSyncStatus(this, account.id) })

@@ -6,6 +6,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.PendingTextBudget
 import com.shomer.email.mail.UidPaging
 
 /**
@@ -19,7 +20,7 @@ import com.shomer.email.mail.UidPaging
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 4) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 5) {
 
     data class CachedMessage(
         val accountId: String,
@@ -73,7 +74,9 @@ class MailDb internal constructor(context: Context) :
         val attempts: Int = 0,
         val lastError: String = "",
         val updatedMillis: Long = System.currentTimeMillis(),
-        val serverUidValidity: Long = 0
+        val serverUidValidity: Long = 0,
+        val smtpRoute: String = "",
+        val tooLarge: Boolean = false
     )
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -106,6 +109,7 @@ class MailDb internal constructor(context: Context) :
         db.execSQL("CREATE INDEX idx_messages_list ON messages(accountId, folder, dateMillis DESC)")
         createPendingTables(db)
         createMailboxes(db)
+        migratePendingV5(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -146,7 +150,22 @@ class MailDb internal constructor(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion >= 4) return
+        if (oldVersion < 4) upgradeMailboxesV4(db)
+        if (oldVersion < 5) migratePendingV5(db)
+    }
+
+    private fun migratePendingV5(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS removed_mailbox_accounts(accountId TEXT PRIMARY KEY)")
+        for (table in listOf("drafts", "outbox")) {
+            ensureColumn(db, table, "smtpRoute", "TEXT NOT NULL DEFAULT ''")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_${table}_account_recent ON $table(accountId,updatedMillis DESC,id DESC)")
+        }
+        db.execSQL("""CREATE TABLE IF NOT EXISTS draft_cleanup(
+            accountId TEXT NOT NULL, folder TEXT NOT NULL, generation INTEGER NOT NULL, uid INTEGER NOT NULL,
+            messageId TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', PRIMARY KEY(accountId,folder,generation,uid,messageId))""")
+    }
+
+    private fun upgradeMailboxesV4(db: SQLiteDatabase) {
         ensureColumn(db, "messages", "attachmentsJson", "TEXT")
         listOf("messageId", "inReplyTo", "refs").forEach {
             ensureColumn(db, "messages", it, "TEXT NOT NULL DEFAULT ''")
@@ -503,7 +522,17 @@ class MailDb internal constructor(context: Context) :
         put("attempts", p.attempts)
         put("lastError", p.lastError)
         put("updatedMillis", p.updatedMillis)
+        put("smtpRoute", p.smtpRoute)
     }
+
+    private val pendingText = listOf("toAddr", "cc", "subject", "body", "inReplyTo", "refs", "files")
+    private fun pendingSize(cols: List<String>) = cols.joinToString("+", "(", ")") { "length(CAST($it AS BLOB))" }
+    private val oversizedPending = "(${pendingSize(listOf("body"))} > ${PendingTextBudget.MAX_BODY_BYTES} OR " +
+        "${pendingSize(pendingText.filterNot { it == "body" || it == "files" })} > ${PendingTextBudget.MAX_HEADER_BYTES} OR " +
+        "${pendingSize(listOf("files"))} > ${PendingTextBudget.MAX_FILE_METADATA_BYTES})"
+    private val pendingColumns = arrayOf("id","accountId","serverUid","serverFolder","serverUidValidity",
+        "attempts","lastError","updatedMillis","smtpRoute","$oversizedPending AS tooLarge") +
+        pendingText.map { "CASE WHEN $oversizedPending THEN ${if (it == "files") "'[]'" else "''"} ELSE $it END AS $it" }
 
     private fun readPending(c: Cursor) = Pending(
         id = c.getLong(c.getColumnIndexOrThrow("id")),
@@ -520,11 +549,14 @@ class MailDb internal constructor(context: Context) :
         attempts = c.getInt(c.getColumnIndexOrThrow("attempts")),
         lastError = c.getString(c.getColumnIndexOrThrow("lastError")),
         updatedMillis = c.getLong(c.getColumnIndexOrThrow("updatedMillis")),
-        serverUidValidity = c.getLong(c.getColumnIndexOrThrow("serverUidValidity"))
+        serverUidValidity = c.getLong(c.getColumnIndexOrThrow("serverUidValidity")),
+        smtpRoute = c.getString(c.getColumnIndexOrThrow("smtpRoute")),
+        tooLarge = c.getInt(c.getColumnIndexOrThrow("tooLarge")) != 0
     )
 
     /** Insert (id == 0) or update; returns the row id. table = "drafts" | "outbox". */
     fun savePending(table: String, p: Pending): Long {
+        require(PendingTextBudget.accepts(p))
         val cv = pendingValues(p)
         val db = writableDatabase
         if (p.id == 0L) return db.insert(table, null, cv)
@@ -549,6 +581,8 @@ class MailDb internal constructor(context: Context) :
         try {
             val row = pending("drafts", id) ?: return null
             if (expected != null && editorVersion(row) != editorVersion(expected)) return null
+            if (row.tooLarge) return null
+            rememberDraftCleanup(db, row)
             deletePending("drafts", id)
             db.setTransactionSuccessful()
             return row
@@ -565,19 +599,80 @@ class MailDb internal constructor(context: Context) :
     }
 
     fun pending(table: String, id: Long): Pending? =
-        readableDatabase.query(table, null, "id=?", arrayOf(id.toString()), null, null, null)
+        readableDatabase.query(table, pendingColumns, "id=?", arrayOf(id.toString()), null, null, null)
             .use { c -> if (c.moveToFirst()) readPending(c) else null }
 
     /** accountId null = every account. Newest first. */
     fun pendingList(table: String, accountId: String?): List<Pending> {
         val out = ArrayList<Pending>()
         readableDatabase.query(
-            table, null,
+            table, pendingColumns,
             if (accountId == null) null else "accountId=?",
             if (accountId == null) null else arrayOf(accountId),
             null, null, "updatedMillis DESC"
         ).use { c -> while (c.moveToNext()) out.add(readPending(c)) }
         return out
+    }
+
+    internal data class PendingLabel(val id: Long, val accountId: String, val to: String, val subject: String,
+        val attempts: Int, val lastError: String, val smtpRoute: String, val tooLarge: Boolean,
+        val updatedMillis: Long)
+
+    /** Cursor page; no mail body, recipient list, or attachment metadata is materialized. */
+    internal fun pendingLabels(table: String, accountId: String?, limit: Int,
+        before: Pair<Long, Long>? = null): List<PendingLabel> {
+        val where = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (accountId != null) { where += "accountId=?"; args += accountId }
+        if (before != null) {
+            where += "(updatedMillis<? OR (updatedMillis=? AND id<?))"
+            args += listOf(before.first.toString(), before.first.toString(), before.second.toString())
+        }
+        val cols = arrayOf("id", "accountId", "substr(toAddr,1,160) AS toAddr", "substr(subject,1,120) AS subject",
+            "attempts", "substr(lastError,1,200) AS lastError", "smtpRoute", "$oversizedPending AS tooLarge", "updatedMillis")
+        return readableDatabase.query(table, cols, where.joinToString(" AND ").takeIf { it.isNotEmpty() },
+            args.toTypedArray(), null, null, "updatedMillis DESC,id DESC", limit.coerceIn(1, 101).toString()).use { c ->
+            buildList { while (c.moveToNext()) add(PendingLabel(c.getLong(0), c.getString(1), c.getString(2),
+                c.getString(3), c.getInt(4), c.getString(5), c.getString(6), c.getInt(7) != 0, c.getLong(8))) }
+        }
+    }
+
+    internal data class DraftCleanup(val accountId: String, val folder: String, val validity: Long, val uid: Long,
+        val status: String = "", val messageId: String = "")
+
+    private fun rememberDraftCleanup(db: SQLiteDatabase, row: Pending) {
+        if (row.serverUid > 0 && row.serverUidValidity > 0 && row.serverFolder.isNotBlank())
+            rememberDraftCleanup(db, DraftCleanup(row.accountId, row.serverFolder, row.serverUidValidity, row.serverUid))
+    }
+
+    internal fun rememberDraftCleanup(item: DraftCleanup) = rememberDraftCleanup(writableDatabase, item)
+    private fun rememberDraftCleanup(db: SQLiteDatabase, item: DraftCleanup) {
+        db.insertWithOnConflict("draft_cleanup", null, ContentValues().apply {
+            put("accountId", item.accountId); put("folder", item.folder)
+            put("generation", item.validity); put("uid", item.uid); put("status", item.status); put("messageId", item.messageId)
+        }, SQLiteDatabase.CONFLICT_IGNORE).let { Unit }
+    }
+
+    internal fun draftCleanup(accountId: String?, limit: Int = 30, waitingOnly: Boolean = false): List<DraftCleanup> {
+        val where = listOfNotNull(accountId?.let { "accountId=?" }, if (waitingOnly) "status=''" else null)
+        return readableDatabase.query("draft_cleanup", arrayOf("accountId","folder","generation","uid","status","messageId"),
+            where.joinToString(" AND ").takeIf { it.isNotEmpty() }, accountId?.let { arrayOf(it) },
+            null, null, "rowid ASC", limit.coerceIn(1, 100).toString()).use { c ->
+            buildList { while (c.moveToNext()) add(DraftCleanup(c.getString(0), c.getString(1),
+                c.getLong(2), c.getLong(3), c.getString(4), c.getString(5))) }
+        }
+    }
+
+    internal fun updateDraftCleanup(item: DraftCleanup, status: String?) {
+        val where = "accountId=? AND folder=? AND generation=? AND uid=? AND messageId=?"
+        val args = arrayOf(item.accountId, item.folder, item.validity.toString(), item.uid.toString(), item.messageId)
+        if (status == null) writableDatabase.delete("draft_cleanup", where, args)
+        else writableDatabase.update("draft_cleanup", ContentValues().apply { put("status", status) }, where, args)
+    }
+
+    internal fun retryDraftCleanup(accountId: String) {
+        writableDatabase.update("draft_cleanup", ContentValues().apply { put("status", "") },
+            "accountId=?", arrayOf(accountId))
     }
 
     fun pendingCount(table: String, accountId: String? = null): Int =
@@ -643,6 +738,7 @@ class MailDb internal constructor(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
+            require(PendingTextBudget.accepts(p))
             val old = validateDraftForSend(p, expectedDraft)
             if (composerToken != null) {
                 ensureQueuedComposers(db)
@@ -651,6 +747,7 @@ class MailDb internal constructor(context: Context) :
             val id = db.insertOrThrow("outbox", null,
                 pendingValues(p.copy(id = 0, attempts = 0, lastError = "", serverUid = -1, serverFolder = "")))
             if (old != null) {
+                rememberDraftCleanup(db, old)
                 check(db.delete("drafts", "id=? AND accountId=?", arrayOf(p.id.toString(), p.accountId)) == 1)
             }
             db.setTransactionSuccessful()
@@ -674,8 +771,8 @@ class MailDb internal constructor(context: Context) :
         db.beginTransaction()
         try {
             val p = pending("outbox", id) ?: return null
-            if (p.attempts < 0 || !removeOutbox(id, p.attempts)) return null
-            val draft = db.insertOrThrow("drafts", null, pendingValues(p.copy(id = 0, attempts = 0, lastError = "")))
+            if (p.tooLarge || p.attempts < 0 || !removeOutbox(id, p.attempts)) return null
+            val draft = db.insertOrThrow("drafts", null, pendingValues(p.copy(id = 0, attempts = 0, lastError = "", smtpRoute = "")))
             db.setTransactionSuccessful()
             return draft
         } finally {

@@ -4,9 +4,15 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -124,21 +130,38 @@ object PendingMail {
         return saved
     }
 
-    fun scheduleOutboxItem(ctx: Context, id: Long, now: Boolean = false) {
+    fun scheduleOutboxItem(ctx: Context, id: Long, now: Boolean = false): androidx.work.Operation {
         val req = OneTimeWorkRequestBuilder<OutboxWorker>()
             .setConstraints(online)
             .setInputData(workDataOf("outboxId" to id))
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
             .build()
-        WorkManager.getInstance(ctx).enqueueUniqueWork(
+        return WorkManager.getInstance(ctx).enqueueUniqueWork(
             if (now) "outbox_now_$id" else "outbox_$id", ExistingWorkPolicy.KEEP, req
         )
     }
 
     /** Reopen or run an old pre-upgrade worker to repair lost scheduling. */
     fun kickOutbox(ctx: Context, accountId: String? = null) {
-        MailDb.get(ctx).pendingList(OUTBOX, accountId).filter { OutboxState.schedule(it.attempts) }
-            .forEach { scheduleOutboxItem(ctx, it.id) }
+        val db = MailDb.get(ctx)
+        var before: Pair<Long, Long>? = null
+        do {
+            val page = db.pendingLabels(OUTBOX, accountId, 50, before)
+            for (row in page) if (OutboxState.schedule(row.attempts)) {
+                if (accountId != null) scheduleOutboxItem(ctx, row.id)
+                else scheduleOutboxItem(ctx, row.id).result.get(20, TimeUnit.SECONDS)
+            }
+            before = page.lastOrNull()?.let { it.updatedMillis to it.id }
+        } while (before != null && page.size == 50)
+    }
+
+    /** The database is the source of truth if a process stops between commit and enqueue. */
+    fun startRepair(ctx: Context) {
+        val work = WorkManager.getInstance(ctx)
+        work.enqueueUniquePeriodicWork("dmail-outbox-repair-periodic", ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<OutboxRepairWorker>(15, TimeUnit.MINUTES).setConstraints(online).build())
+        work.enqueueUniqueWork("dmail-outbox-repair-startup", ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<OutboxRepairWorker>().setConstraints(online).build())
     }
 
     /** Copy a saved draft to the server's Drafts folder (best effort). */
@@ -151,52 +174,109 @@ object PendingMail {
         WorkManager.getInstance(ctx).enqueueUniqueWork("draft_$id", ExistingWorkPolicy.REPLACE, req)
     }
 
-    fun showDraftSyncStatus(ctx: Context, accountId: String) {
-        val journal = DraftMirrorJournal(ctx)
-        val drafts = MailDb.get(ctx).pendingList(DRAFTS, accountId)
-        if (drafts.isEmpty()) {
-            android.widget.Toast.makeText(ctx, R.string.drafts_none, android.widget.Toast.LENGTH_SHORT).show()
-            return
-        }
-        val labels = drafts.map { draft ->
-            val entry = runCatching { journal.get(draft.id) }.getOrNull()
-            val status = when (entry?.status) {
-                DraftMirrorJournal.SYNCED -> if (entry.version == DraftMirrorJournal.version(draft))
-                    R.string.draft_sync_synced else R.string.draft_sync_pending
-                DraftMirrorJournal.UNCONFIRMED -> R.string.draft_sync_unconfirmed
-                DraftMirrorJournal.NO_FOLDER -> R.string.draft_sync_no_folder
-                DraftMirrorJournal.NO_SAFE_DELETE -> R.string.draft_sync_unsafe_delete
-                DraftMirrorJournal.ACCOUNT -> R.string.draft_sync_sign_in
-                DraftMirrorJournal.FAILED -> R.string.draft_sync_failed
-                else -> if (entry?.staged == true) R.string.draft_sync_unconfirmed else R.string.draft_sync_pending
+    fun showDraftSyncStatus(ctx: androidx.appcompat.app.AppCompatActivity, accountId: String,
+        before: Pair<Long, Long>? = null) {
+        ctx.lifecycleScope.launch {
+            val db = MailDb.get(ctx)
+            val (drafts, cleanup) = withContext(Dispatchers.IO) {
+                db.pendingLabels(DRAFTS, accountId, 25, before) to
+                    (before == null && db.draftCleanup(accountId, 1).isNotEmpty())
             }
-            draft.subject.ifBlank { ctx.getString(R.string.draft_sync_no_subject) } to status
-        }
-        AlertDialog.Builder(ctx).setTitle(R.string.draft_sync_menu)
-            .setItems(labels.map { (s, status) -> "$s\n${ctx.getString(status)}" }.toTypedArray()) { _, i ->
-                val (subject, status) = labels[i]
-                val detail = AlertDialog.Builder(ctx).setTitle(subject).setMessage(status)
-                    .setNegativeButton(android.R.string.cancel, null)
-                if (status != R.string.draft_sync_synced) {
-                    detail.setPositiveButton(R.string.draft_sync_retry) { _, _ ->
-                        runCatching { syncDraft(ctx, drafts[i].id) }.onFailure {
-                            android.widget.Toast.makeText(ctx, R.string.draft_sync_failed,
-                                android.widget.Toast.LENGTH_LONG).show()
+            if (ctx.isFinishing || !ctx.hasWindowFocus() ||
+                !ctx.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
+            if (drafts.isEmpty() && !cleanup) {
+                android.widget.Toast.makeText(ctx, R.string.drafts_none, android.widget.Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val labels = ArrayList<Pair<String, () -> Unit>>()
+            if (cleanup) labels += ctx.getString(R.string.draft_cleanup_title) to {
+                showDraftCleanup(ctx, accountId)
+            }
+            val page = drafts.take(24)
+            for (draft in page) {
+                val subject = draft.subject.ifBlank { ctx.getString(R.string.draft_sync_no_subject) }
+                labels += subject to {
+                    ctx.lifecycleScope.launch {
+                        val state = withContext(Dispatchers.IO) {
+                            val p = db.pending(DRAFTS, draft.id)
+                            val entry = runCatching { DraftMirrorJournal(ctx).get(draft.id) }.getOrNull()
+                            when {
+                                p == null || p.accountId != accountId -> R.string.draft_changed_refresh
+                                p.tooLarge -> R.string.pending_mail_too_large
+                                entry?.status == DraftMirrorJournal.SYNCED &&
+                                    entry.version == DraftMirrorJournal.version(p) -> R.string.draft_sync_synced
+                                entry?.status == DraftMirrorJournal.NO_FOLDER -> R.string.draft_sync_no_folder
+                                entry?.status == DraftMirrorJournal.NO_SAFE_DELETE -> R.string.draft_sync_unsafe_delete
+                                entry?.status == DraftMirrorJournal.ACCOUNT -> R.string.draft_sync_sign_in
+                                entry?.status == DraftMirrorJournal.FAILED -> R.string.draft_sync_failed
+                                entry?.staged == true -> R.string.draft_sync_unconfirmed
+                                else -> R.string.draft_sync_pending
+                            }
                         }
+                        if (ctx.isFinishing || !ctx.hasWindowFocus() ||
+                            !ctx.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
+                        val detail = AlertDialog.Builder(ctx).setTitle(subject).setMessage(state)
+                            .setNegativeButton(android.R.string.cancel, null)
+                        if (state !in setOf(R.string.draft_sync_synced, R.string.draft_changed_refresh,
+                            R.string.pending_mail_too_large)) {
+                            detail.setPositiveButton(R.string.draft_sync_retry) { _, _ ->
+                                runCatching { syncDraft(ctx, draft.id) }.onFailure {
+                                    android.widget.Toast.makeText(ctx, R.string.draft_sync_failed,
+                                        android.widget.Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                        detail.show()
                     }
                 }
-                detail.show()
-            }.setNegativeButton(android.R.string.cancel, null).show()
+            }
+            if (drafts.size > 24) labels += ctx.getString(R.string.pending_more) to {
+                page.last().let { showDraftSyncStatus(ctx, accountId, it.updatedMillis to it.id) }
+            }
+            AlertDialog.Builder(ctx).setTitle(R.string.draft_sync_menu)
+                .setItems(labels.map { it.first }.toTypedArray()) { _, i -> labels[i].second() }
+                .setNegativeButton(android.R.string.cancel, null).show()
+        }
     }
 
-    /** Remove our server copy of a draft (after it was sent or thrown away). */
+    private fun showDraftCleanup(ctx: androidx.appcompat.app.AppCompatActivity, accountId: String) {
+        ctx.lifecycleScope.launch {
+            val rows = withContext(Dispatchers.IO) { MailDb.get(ctx).draftCleanup(accountId, 30) }
+            if (ctx.isFinishing || !ctx.hasWindowFocus() ||
+                !ctx.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
+            val details = rows.map { item ->
+                val status = when (item.status) {
+                    DraftMirrorJournal.GENERATION_CHANGED -> R.string.draft_cleanup_generation
+                    DraftMirrorJournal.UNCONFIRMED -> R.string.draft_cleanup_unconfirmed
+                    DraftMirrorJournal.NO_SAFE_DELETE -> R.string.draft_sync_unsafe_delete
+                    DraftMirrorJournal.ACCOUNT -> R.string.draft_sync_sign_in
+                    DraftMirrorJournal.FAILED -> R.string.draft_sync_failed
+                    else -> R.string.draft_cleanup_waiting
+                }
+                "${item.folder.take(80)}: ${ctx.getString(status)}"
+            }.distinct().joinToString("\n")
+            AlertDialog.Builder(ctx).setTitle(R.string.draft_cleanup_title)
+                .setMessage(ctx.getString(R.string.draft_cleanup_detail) + "\n\n" + details)
+                .setPositiveButton(R.string.draft_cleanup_retry) { _, _ ->
+                    ctx.lifecycleScope.launch(Dispatchers.IO) {
+                        MailDb.get(ctx).retryDraftCleanup(accountId)
+                        runCatching { scheduleDraftCleanup(ctx) }
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+        }
+    }
+
+    /** Save the exact old target even if enqueue fails. No UID is used across generations. */
     fun deleteServerDraft(ctx: Context, accountId: String, folder: String, uid: Long, uidValidity: Long) {
         if (uid <= 0 || uidValidity <= 0 || folder.isBlank()) return
-        val req = OneTimeWorkRequestBuilder<DraftSyncWorker>()
-            .setConstraints(online)
-            .setInputData(workDataOf("deleteAccount" to accountId, "deleteFolder" to folder, "deleteUid" to uid, "deleteUidValidity" to uidValidity))
-            .build()
-        WorkManager.getInstance(ctx).enqueue(req)
+        MailDb.get(ctx).rememberDraftCleanup(MailDb.DraftCleanup(accountId, folder, uidValidity, uid))
+        scheduleDraftCleanup(ctx)
+    }
+
+    internal fun scheduleDraftCleanup(ctx: Context) {
+        WorkManager.getInstance(ctx).enqueueUniqueWork("dmail-draft-cleanup", ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<DraftCleanupWorker>().setConstraints(online).build())
     }
 
     /** Throw a draft away: row, files and server copy. */
@@ -207,6 +287,17 @@ object PendingMail {
         runCatching { syncDraft(ctx, current.id) }
         return true
     }
+}
+
+class OutboxRepairWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result = try {
+        PendingMail.kickOutbox(applicationContext)
+        if (MailDb.get(applicationContext).draftCleanup(null, 1, waitingOnly = true).isNotEmpty()) {
+            PendingMail.scheduleDraftCleanup(applicationContext)
+        }
+        if (SentCopy.hasWaiting(applicationContext)) SentCopy.kick(applicationContext)
+        Result.success()
+    } catch (_: Exception) { Result.retry() }
 }
 
 class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
@@ -236,10 +327,18 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
         val claim = OutboxState.claim(p.attempts)
         val handoff = OutboxState.handoff(p.attempts)
         if (!db.compareOutbox(id, p.attempts, claim)) return Result.success()
-        if (account == null) {
-            db.compareOutbox(id, claim, OutboxState.LIMIT, ctx.getString(R.string.outbox_error_account))
+        val blocked = when {
+            p.tooLarge -> R.string.pending_mail_too_large
+            account == null -> R.string.outbox_error_account
+            p.smtpRoute.isBlank() -> R.string.outbox_error_route_legacy
+            p.smtpRoute != SmtpRoute.from(account) -> R.string.outbox_error_route_changed
+            else -> null
+        }
+        if (blocked != null) {
+            db.compareOutbox(id, claim, OutboxState.LIMIT, ctx.getString(blocked))
             return Result.success()
         }
+        checkNotNull(account)
         val raw = try {
             PendingMail.stageMime(ctx, id, account, p)
         } catch (_: Exception) {
@@ -249,11 +348,15 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
         var started = false
         try {
             val sent = SmtpService(account).submit(raw) {
-                (!isStopped && db.compareOutbox(id, claim, handoff)).also { started = it }
+                val live = AccountStore.get(ctx, p.accountId)
+                (!isStopped && live != null && SmtpRoute.from(live) == p.smtpRoute &&
+                    db.compareOutbox(id, claim, handoff)).also { started = it }
             }
             if (!sent) {
-                db.compareOutbox(id, claim, p.attempts)
-                return Result.retry()
+                val changed = AccountStore.get(ctx, p.accountId)?.let(SmtpRoute::from) != p.smtpRoute
+                db.compareOutbox(id, claim, if (changed) OutboxState.LIMIT else p.attempts,
+                    if (changed) ctx.getString(R.string.outbox_error_route_changed) else "")
+                return if (changed) Result.success() else Result.retry()
             }
         } catch (error: Exception) {
             val rejection = if (started) SmtpService.rejection(error) else null
@@ -280,7 +383,13 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
     private fun keepSent(db: MailDb, p: MailDb.Pending, account: MailAccount?): Result {
         val ctx = applicationContext
         val raw = PendingMail.mimeFile(ctx, p.id)
-        if (account != null && !SentCopy.stageOutbox(ctx, account, p.id, raw)) return Result.retry()
+        // Even accepted rows can encounter missing credentials or files after a crash.
+        // Never convert this recovery problem to deletion or another SMTP submission.
+        if (!SentCopy.stageOutbox(ctx, p.accountId, p.id, raw, p.smtpRoute)) {
+            db.compareOutbox(p.id, OutboxState.ACCEPTED, OutboxState.ACCEPTED,
+                ctx.getString(if (account == null) R.string.outbox_error_account else R.string.outbox_error_content))
+            return if (runAttemptCount < 3) Result.retry() else Result.success()
+        }
         if (db.removeOutbox(p.id, OutboxState.ACCEPTED)) {
             raw.delete()
             runCatching { PendingMail.deleteFiles(ctx, p) }
@@ -290,29 +399,58 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
     }
 }
 
+class DraftCleanupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result = synchronized(draftWorkerLock) {
+        val ctx = applicationContext
+        val db = MailDb.get(ctx)
+        val page = db.draftCleanup(null, 20, waitingOnly = true)
+        var retry = false
+        for (item in page) {
+            if (isStopped) return@synchronized Result.retry()
+            val account = AccountStore.get(ctx, item.accountId)
+            if (account == null) {
+                db.updateDraftCleanup(item, DraftMirrorJournal.ACCOUNT)
+                continue
+            }
+            val status = try {
+                val imap = ImapService(account, item.folder, item.validity)
+                val uid = if (item.uid > 0L) item.uid else
+                    imap.findDraftCopy(item.messageId)?.uid ?: throw ImapService.DraftCopyUnconfirmed()
+                imap.removeDraftCopy(uid)
+                null
+            } catch (_: ImapService.MailboxChanged) {
+                DraftMirrorJournal.GENERATION_CHANGED
+            } catch (_: ImapService.SafeDeleteUnavailable) {
+                DraftMirrorJournal.NO_SAFE_DELETE
+            } catch (_: AuthenticationFailedException) {
+                DraftMirrorJournal.ACCOUNT
+            } catch (_: Exception) {
+                if (runAttemptCount < 3) { retry = true; continue }
+                DraftMirrorJournal.FAILED
+            }
+            db.updateDraftCleanup(item, status)
+        }
+        if (retry || db.draftCleanup(null, 1, waitingOnly = true).isNotEmpty()) Result.retry() else Result.success()
+    }
+}
+
+private val draftWorkerLock = Any()
+
 class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    companion object { private val syncLock = Any() }
-    override fun doWork(): Result = synchronized(syncLock) { sync() }
+    override fun doWork(): Result = synchronized(draftWorkerLock) { sync() }
 
     private fun sync(): Result {
         if (isStopped) return Result.success()
         val ctx = applicationContext
         val delUid = inputData.getLong("deleteUid", -1)
         if (delUid > 0) {
-            val account = AccountStore.get(ctx, inputData.getString("deleteAccount")) ?: return Result.success()
+            val accountId = inputData.getString("deleteAccount") ?: return Result.success()
             val folder = inputData.getString("deleteFolder") ?: return Result.success()
             val validity = inputData.getLong("deleteUidValidity", 0)
-            if (validity <= 0L) return Result.success()
             return try {
-                ImapService(account, folder, validity).removeDraftCopy(delUid)
+                PendingMail.deleteServerDraft(ctx, accountId, folder, delUid, validity)
                 Result.success()
-            } catch (_: ImapService.MailboxChanged) {
-                Result.success()
-            } catch (_: ImapService.SafeDeleteUnavailable) {
-                Result.success()
-            } catch (e: Exception) {
-                if (runAttemptCount < 3) Result.retry() else Result.success()
-            }
+            } catch (_: Exception) { Result.retry() }
         }
         val db = MailDb.get(ctx)
         val id = inputData.getLong("id", 0)
@@ -321,6 +459,7 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
         val p = db.pending(PendingMail.DRAFTS, id)
         var entry = journal.get(id)
         val accountId = p?.accountId ?: entry?.account ?: return Result.success()
+        if (p?.tooLarge == true) return Result.success()
         val version = p?.let { DraftMirrorJournal.version(it) } ?: entry?.version.orEmpty()
         fun status(value: String) {
             val old = entry ?: DraftMirrorJournal.Entry(accountId, version)
@@ -344,8 +483,9 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
                 entry?.staged != true) return Result.success()
 
             val staged = entry?.takeIf { it.staged }
-            val folder = staged?.folder ?: p?.serverFolder?.takeIf { it.isNotBlank() }
-                ?: ImapService(account).findDraftsFolder()
+            // For a new APPEND re-discover only a dedicated Drafts folder. A legacy fuzzy
+            // path may be used only to resolve an already-started operation, never new mail.
+            val folder = staged?.folder ?: ImapService(account).findDraftsFolder()
             if (folder == null) {
                 status(DraftMirrorJournal.NO_FOLDER)
                 return Result.success()
@@ -357,6 +497,8 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
                 val found = if (staged.uid > 0) target.knownDraftCopy(staged.uid)
                     else target.findDraftCopy(staged.messageId)
                 if (p == null && found == null) {
+                    db.rememberDraftCleanup(MailDb.DraftCleanup(account.id, folder, staged.validity,
+                        staged.uid, DraftMirrorJournal.UNCONFIRMED, staged.messageId))
                     journal.clear(id)
                     return Result.success()
                 }
@@ -366,7 +508,10 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
                 val msg = PendingMail.toMessage(account, p)
                 val token = DraftMirrorJournal.token()
                 ImapService(account, folder).appendDraftCopy(msg, token, old) { validity ->
-                    check(!isStopped) { "Draft sync stopped" }
+                    check(!isStopped && AccountStore.get(ctx, account.id) == account &&
+                        db.pending(PendingMail.DRAFTS, id)?.let { DraftMirrorJournal.version(it) } == version) {
+                        "Draft sync interrupted"
+                    }
                     val operation = DraftMirrorJournal.Entry(account.id, version, folder, token, validity)
                     journal.put(id, operation)
                     entry = operation
@@ -376,18 +521,21 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
             journal.put(id, confirmed)
             entry = confirmed
 
-            // Keep the previous exact UID in MailDb until cleanup succeeds. The journal
-            // already holds the replacement, so a retry never appends it again.
-            if (old != null && old != copy && old.uidValidity == copy.uidValidity) {
-                ImapService(account, folder, old.uidValidity).removeDraftCopy(old.uid)
+            // Hand old/removed copies to an exact persistent cleanup record before
+            // advancing the journal. A failure in cleanup cannot strand a new revision.
+            if (p != null && p.serverUid > 0 && p.serverUidValidity > 0 && p.serverFolder.isNotBlank() &&
+                (p.serverFolder != folder || p.serverUid != copy.uid || p.serverUidValidity != copy.uidValidity)) {
+                db.rememberDraftCleanup(MailDb.DraftCleanup(account.id, p.serverFolder, p.serverUidValidity, p.serverUid))
             }
+            // If Send/Delete already handed off a copy, retain a cleanup record for this append as well.
             if (p == null || !db.updateDraftCopy(id, folder, copy)) {
-                ImapService(account, folder, copy.uidValidity).removeDraftCopy(copy.uid)
+                db.rememberDraftCleanup(MailDb.DraftCleanup(account.id, folder, copy.uidValidity, copy.uid))
                 journal.clear(id)
             } else {
                 journal.put(id, DraftMirrorJournal.Entry(account.id, confirmed.version,
                     status = DraftMirrorJournal.SYNCED))
             }
+            runCatching { PendingMail.scheduleDraftCleanup(ctx) }
             val latest = db.pending(PendingMail.DRAFTS, id)
             if (latest != null && DraftMirrorJournal.version(latest) != confirmed.version) Result.retry()
             else Result.success()
@@ -398,9 +546,18 @@ class DraftSyncWorker(context: Context, params: WorkerParameters) : Worker(conte
             status(DraftMirrorJournal.ACCOUNT)
             Result.success()
         } catch (_: ImapService.MailboxChanged) {
-            if (p == null && entry?.staged == true) journal.clear(id)
-            else status(if (entry?.staged == true) DraftMirrorJournal.UNCONFIRMED else DraftMirrorJournal.FAILED)
-            Result.success()
+            val prior = entry?.takeIf { it.staged }
+            if (prior != null) {
+                // Stale UIDs are unusable. Park the old operation for inspection and
+                // allow the next run to re-discover the current Drafts generation.
+                db.rememberDraftCleanup(MailDb.DraftCleanup(account.id, prior.folder, prior.validity,
+                    prior.uid, DraftMirrorJournal.GENERATION_CHANGED, prior.messageId))
+                journal.clear(id)
+                if (p != null) Result.retry() else Result.success()
+            } else {
+                status(DraftMirrorJournal.FAILED)
+                Result.success()
+            }
         } catch (_: Exception) {
             status(if (entry?.staged == true && entry?.uid == 0L)
                 DraftMirrorJournal.UNCONFIRMED else DraftMirrorJournal.FAILED)

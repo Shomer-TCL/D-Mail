@@ -478,11 +478,10 @@ class ImapService(
     fun findDraftsFolder(): String? = withStore { store ->
         val all = store.defaultFolder.list("*")
             .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
-        val marked = all.firstOrNull { f ->
+        val marked = all.filter { f ->
             (f as? IMAPFolder)?.attributes?.any { it.equals("\\Drafts", true) } == true
-        }
-        (marked ?: all.firstOrNull { it.name.equals("Drafts", true) || it.name.equals("Draft", true) }
-            ?: all.firstOrNull { it.name.contains("draft", true) })?.fullName
+        }.map { it.fullName }
+        chooseDraftFolder(marked, all.map { it.fullName })
     }
 
     data class DraftCopy(val uid: Long, val uidValidity: Long)
@@ -491,12 +490,25 @@ class ImapService(
 
     /** Confirm exact identity, not merely IMAP SEARCH's substring match. */
     private fun exactDraftUid(folder: IMAPFolder, messageId: String): Long? {
-        val matches = folder.search(javax.mail.search.HeaderTerm("Message-ID", messageId))
-            .filter { m -> m.getHeader("Message-ID")?.singleOrNull()?.trim() == messageId &&
-                m.isSet(Flags.Flag.DRAFT) && !m.isSet(Flags.Flag.DELETED) }
+        val search = folder.doCommand {
+            ServerSearch.run(it, javax.mail.search.HeaderTerm("Message-ID", messageId), UidPaging.MAX_SEARCH_HITS)
+        } as ServerSearch.Result
+        val hits = if (search.newest.isEmpty()) emptyArray()
+            else folder.getMessagesByUID(search.newest).filterNotNull().toTypedArray()
+        if (search.truncated || hits.map { folder.getUID(it) }.toSet() != search.newest.toSet())
+            throw DraftCopyUnconfirmed()
+        if (hits.isNotEmpty()) folder.fetch(hits, FetchProfile().apply {
+            add(UIDFolder.FetchProfileItem.UID)
+            add(FetchProfile.Item.FLAGS)
+            add("Message-ID")
+        })
+        val matches = hits.filter { m ->
+            val headers = m.getHeader("Message-ID") ?: throw DraftCopyUnconfirmed()
+            if (headers.size != 1) throw DraftCopyUnconfirmed()
+            headers.single().trim() == messageId && m.isSet(Flags.Flag.DRAFT) && !m.isSet(Flags.Flag.DELETED)
+        }
         if (matches.size > 1) throw DraftCopyUnconfirmed()
-        return matches.singleOrNull()?.let { folder.getUID(it).takeIf { uid -> uid > 0 }
-            ?: throw DraftCopyUnconfirmed() }
+        return matches.singleOrNull()?.let { folder.getUID(it).takeIf { uid -> uid > 0 } ?: throw DraftCopyUnconfirmed() }
     }
 
     /** No automatic second APPEND after an ambiguous handoff. */
@@ -531,32 +543,35 @@ class ImapService(
         else null
     }
 
-    /** Already missing is success; never delete across mailbox generations. */
+    /** Already missing is success only after an authoritative exact UID query. */
     fun removeDraftCopy(uid: Long) = withFolder(readWrite = true, uidTarget = true) { folder ->
-        if (folder.getMessageByUID(uid) != null) {
-            folder.doCommand { protocol -> deleteExact(protocol, listOf(uid)); null }
+        require(uid in 1..UidPaging.MAX_UID)
+        folder.doCommand { protocol ->
+            val reply = protocol.command("UID SEARCH", Argument().apply {
+                writeAtom("UID")
+                writeAtom(uid.toString())
+            })
+            val hits = try { ServerSearch.collect(reply, 1) } finally { protocol.notifyResponseHandlers(reply) }
+            if (hits.truncated || hits.newest.any { it != uid }) throw DraftCopyUnconfirmed()
+            if (hits.newest.any()) deleteExact(protocol, listOf(uid))
+            null
         }
+        Unit
     }
 
     /** What [appendSent] did. */
-    enum class SentCopy { SAVED, ALREADY_THERE, GMAIL_SKIPPED, NO_SENT_FOLDER }
+    enum class SentCopy { SAVED, ALREADY_THERE, WAIT_FOR_AUTOFILING, NO_SENT_FOLDER }
 
     /**
-     * Put a copy of a mail we just sent by SMTP into the account's Sent
-     * folder. Skipped for Gmail and Google Workspace (they file sent mail
-     * themselves; a second copy would show twice in the thread). Gmail is
-     * known by the host name, or by the server announcing X-GM-EXT-1 (which
-     * also catches Workspace accounts on their own domain). Before appending,
-     * the Sent folder is searched for the mail's Message-ID. Retire the
-     * staged local copy only after APPEND succeeds or the exact header of a
-     * live Sent message is confirmed. An ambiguous lookup stays recoverable.
+     * Verify exact filing, never infer success from IMAP provider alone. For mail actually
+     * submitted through Google SMTP, do not auto-append into a Google mailbox if the
+     * provider's automatic filing cannot yet be verified; retain the staged copy.
      */
     fun appendSent(raw: ByteArray): SentCopy = appendSent(raw.inputStream())
 
-    fun appendSent(raw: java.io.InputStream): SentCopy = withStore { store ->
-        if (isGmailHost(account.imapHost) ||
-            (store as? com.sun.mail.imap.IMAPStore)?.hasCapability("X-GM-EXT-1") == true
-        ) return@withStore SentCopy.GMAIL_SKIPPED
+    fun appendSent(raw: java.io.InputStream, googleSmtp: Boolean = false): SentCopy = withStore { store ->
+        val expectedAutoFile = googleSmtp && (isGmailHost(account.imapHost) ||
+            (store as? com.sun.mail.imap.IMAPStore)?.hasCapability("X-GM-EXT-1") == true)
         val name = findSentFolder(store) ?: return@withStore SentCopy.NO_SENT_FOLDER
         val msg = javax.mail.internet.MimeMessage(session(), raw)
         val folder = store.getFolder(name) as IMAPFolder
@@ -582,7 +597,7 @@ class ImapService(
             }
             when (SentMessageIdentity.check(mid, search.newest, search.truncated, candidates)) {
                 SentMessageIdentity.Result.PRESENT -> return@withStore SentCopy.ALREADY_THERE
-                SentMessageIdentity.Result.ABSENT -> Unit
+                SentMessageIdentity.Result.ABSENT -> if (expectedAutoFile) return@withStore SentCopy.WAIT_FOR_AUTOFILING else Unit
                 SentMessageIdentity.Result.UNVERIFIED -> throw java.io.IOException("Could not verify a Sent copy")
             }
             msg.setFlag(Flags.Flag.SEEN, true)
@@ -611,6 +626,14 @@ class ImapService(
             (folder as? IMAPFolder)?.attributes?.any { it.equals("\\Trash", true) } == true
         } ?: all.firstOrNull { it.name.equals("Trash", true) || it.name.equals("Deleted Items", true) })?.fullName
     }
+}
+
+/** No fallback to a fuzzy basename or an unknown shared hierarchy. */
+internal fun chooseDraftFolder(specialUse: List<String>, names: List<String>): String? {
+    val special = specialUse.distinct()
+    if (special.isNotEmpty()) return special.singleOrNull()
+    val exact = setOf("drafts", "draft", "inbox.drafts", "inbox/drafts", "[gmail]/drafts", "[google mail]/drafts")
+    return names.distinct().filter { it.lowercase(java.util.Locale.ROOT) in exact }.singleOrNull()
 }
 
 /** Gmail / Googlemail IMAP host (Workspace on a custom domain is caught by X-GM-EXT-1). */

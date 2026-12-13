@@ -40,45 +40,27 @@ object SentCopy {
     fun dir(ctx: Context): File = File(ctx.filesDir, "sentcopy").apply { mkdirs() }
 
     /** Durable handoff of the exact, accepted MIME. This never submits to SMTP. */
-    fun stageOutbox(ctx: Context, account: MailAccount, id: Long, raw: File): Boolean = try {
-        if (isGmailHost(account.imapHost)) true
+    fun stageOutbox(ctx: Context, accountId: String, id: Long, raw: File, reviewedRoute: String): Boolean = try {
+        val directory = dir(ctx)
+        // The accepted record keeps its original SMTP provenance after account edits.
+        val marker = if (SmtpRoute.likelyGoogleAutoFiles(reviewedRoute)) "outbox-google-" else "outbox-"
+        val dest = File(directory, "${accountId}__${marker}$id.eml")
+        // Also recognize a handoff made by an older version before an interrupted row removal.
+        val legacy = File(directory, "${accountId}__outbox-$id.eml")
+        if (dest.isFile && dest.length() > 0L || legacy.isFile && legacy.length() > 0L) true
         else {
-            val directory = dir(ctx)
-            val dest = File(directory, "${account.id}__outbox-$id.eml")
-            if (dest.isFile && dest.length() > 0L) true
-            else {
-                val tmp = File.createTempFile("sent-", ".tmp", directory)
-                try {
-                    raw.inputStream().use { input ->
-                        java.io.FileOutputStream(tmp).use { out ->
-                            input.copyTo(out)
-                            out.fd.sync()
-                        }
+            val tmp = File.createTempFile("sent-", ".tmp", directory)
+            try {
+                raw.inputStream().use { input ->
+                    java.io.FileOutputStream(tmp).use { out ->
+                        input.copyTo(out)
+                        out.fd.sync()
                     }
-                    tmp.length() > 0L && tmp.renameTo(dest)
-                } finally { tmp.delete() }
-            }
+                }
+                tmp.length() > 0L && tmp.renameTo(dest)
+            } finally { tmp.delete() }
         }
     } catch (_: Exception) { false }
-
-    /** Call right after a successful SMTP send. Never throws. */
-    fun queue(ctx: Context, account: MailAccount, msg: MimeMessage) {
-        try {
-            // Gmail by host: nothing to do (Workspace is caught by CAPABILITY in the worker).
-            if (isGmailHost(account.imapHost)) return
-            val d = dir(ctx)
-            val tmp = File(d, "${account.id}__${System.nanoTime()}.tmp")
-            try {
-                tmp.outputStream().use { msg.writeTo(it); it.fd.sync() }
-                check(tmp.renameTo(File(d, tmp.name.removeSuffix(".tmp") + ".eml")))
-                kick(ctx)
-            } finally {
-                tmp.delete()
-            }
-        } catch (_: Exception) {
-            Log.w(TAG, "Could not stage the Sent copy")
-        }
-    }
 
     data class Status(val pending: Int, val failed: Int, val missingFolder: Int)
 
@@ -164,7 +146,7 @@ object SentCopy {
             // An accepted Outbox item is still transferring ownership of this
             // file; do not discard/recreate it in that window.
             val queueId = file.name.substringAfter("__").removeSuffix(".eml")
-                .takeIf { it.startsWith("outbox-") }?.removePrefix("outbox-")?.toLongOrNull()
+                .takeIf { it.startsWith("outbox-") }?.removePrefix("outbox-")?.removePrefix("google-")?.toLongOrNull()
             if (queueId != null && MailDb.get(ctx).pending("outbox", queueId)?.accountId == accountId)
                 return Discard.BUSY
             remove(file)
@@ -205,7 +187,8 @@ object SentCopy {
         stopped: () -> Boolean,
         accountLookup: (String) -> MailAccount? = { AccountStore.get(ctx, it) },
         append: (MailAccount, File) -> ImapService.SentCopy = { account, file ->
-            SharedFileInputStream(file).use { ImapService(account).appendSent(it) }
+            val googleSmtp = file.name.substringAfter("__").startsWith("outbox-google-")
+            SharedFileInputStream(file).use { ImapService(account).appendSent(it, googleSmtp) }
         }
     ): Boolean = appendLock.withLock {
         var retry = false
@@ -229,6 +212,9 @@ object SentCopy {
             }
             if (result == ImapService.SentCopy.NO_SENT_FOLDER) {
                 if (runCatching { writeAttempts(file, NO_SENT_FOLDER) }.isFailure) retry = true
+            } else if (result == ImapService.SentCopy.WAIT_FOR_AUTOFILING) {
+                val next = previous + 1
+                if (runCatching { writeAttempts(file, next) }.isFailure || next < MAX_RUNS) retry = true
             } else {
                 remove(file)
                 if (file.exists()) retry = true

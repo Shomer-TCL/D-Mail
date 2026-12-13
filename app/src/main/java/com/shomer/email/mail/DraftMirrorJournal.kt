@@ -37,6 +37,7 @@ internal class DraftMirrorJournal(ctx: Context) {
         const val NO_SAFE_DELETE = "no_safe_delete"
         const val ACCOUNT = "account"
         const val FAILED = "failed"
+        const val GENERATION_CHANGED = "generation_changed"
 
         fun reconcile(entry: Entry, found: ImapService.DraftCopy?): ImapService.DraftCopy {
             check(entry.staged)

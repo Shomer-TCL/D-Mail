@@ -10,6 +10,7 @@ import com.shomer.email.input.SoftKeys
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
+import com.shomer.email.mail.SmtpRoute
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.MessageListActivity
 import org.junit.Assert.assertEquals
@@ -66,7 +67,7 @@ class InboxOutboxScopeTest {
     private fun add(account: String, subject: String, state: Int = OutboxState.LIMIT): Long =
         db.savePending(PendingMail.OUTBOX, MailDb.Pending(
             accountId = account, to = "recipient@example.test", cc = "", subject = subject,
-            body = "Test message", attempts = state
+            body = "Test message", attempts = state, smtpRoute = SmtpRoute.from(testAccount(account))
         )).also { assertTrue(it > 0) }
 
     private fun more(activity: MessageListActivity): ListView {
@@ -82,6 +83,9 @@ class InboxOutboxScopeTest {
         assertTrue(list.performItemClick(adapter.getView(row, null, list), row, adapter.getItemId(row)))
     }
 
+    private fun testAccount(id: String) = MailAccount(id, id, "$id@example.test", "x",
+        "127.0.0.1", 993, true, "127.0.0.1", 465, true)
+
     private fun inbox(first: String, second: String): org.robolectric.android.controller.ActivityController<MessageListActivity> {
         shadowOf(ctx).grantPermissions(Manifest.permission.READ_CONTACTS)
         val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
@@ -90,8 +94,7 @@ class InboxOutboxScopeTest {
         Settings.setAutoRefreshMinutes(ctx, -1)
         SoftKeys.setMode(ctx, "off")
         for (id in listOf(first, second)) {
-            AccountStore.save(ctx, MailAccount(id, id, "$id@example.test", "x",
-                "127.0.0.1", 993, true, "127.0.0.1", 465, true))
+            AccountStore.save(ctx, testAccount(id))
             Settings.setLastRefresh(ctx, id, "INBOX")
         }
         return Robolectric.buildActivity(MessageListActivity::class.java,
