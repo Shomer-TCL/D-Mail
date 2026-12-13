@@ -2,41 +2,26 @@
 
 (Developer notes.)
 
-## CI
+## Verify an exact candidate
 
-When GitHub Actions is enabled, `.github/workflows/build.yml` first runs a
-mandatory four-edition `EditionPrivacyTest` matrix. If any edition fails, no
-APK job, signing step, or release upload runs.
+GitHub Actions is intentionally disabled. The supplied workflow, if deliberately
+enabled later, is manual and read-only. It runs the full four-edition test suite
+and builds debug and unsigned review APKs. It accepts no signing secrets,
+does not trigger on a push or tag, and cannot publish a release.
 
-- After the gate passes: **debug APKs** for all four flavors, as an Actions artifact.
-- With signing secrets configured: signed **release APKs** for all four.
-- Pushing a tag starting with `v` (e.g. `v0.7.1`) publishes a GitHub Release
-  with `D-Mail-Kosher-…`, `D-Mail-Plus-…`, `D-Mail-Pro-…`, and
-  `D-Mail-Max-…` APKs attached automatically.
-
-Signing secrets (repo Settings → Secrets and variables → **Actions**):
-
-| Secret | Value |
-| --- | --- |
-| `KEYSTORE_BASE64` | `base64 -w0 your.keystore` |
-| `KEYSTORE_PASSWORD` | keystore password |
-| `KEY_ALIAS` | key alias |
-| `KEY_PASSWORD` | key password |
-
-## Local build
-
-`gradle assembleDebug` with JDK 17, the Android SDK (compileSdk 34) and Gradle 8.9
-(there is no Gradle wrapper in this repo).
-Per-flavor: `gradle assembleKosherDebug`, `assembleProRelease`, etc.
-
-The same gate can be run locally with Gradle 8.9 before building:
+For local verification use JDK 17, Android platform 34, Android Build Tools
+34.0.0, and checksum-verified Gradle 8.7. There is no Gradle wrapper in this repo.
 
 ```sh
-DMAIL_EXPECTED_EDITION=kosher gradle :app:testKosherDebugUnitTest --tests '*EditionPrivacyTest'
-DMAIL_EXPECTED_EDITION=plus gradle :app:testPlusDebugUnitTest --tests '*EditionPrivacyTest'
-DMAIL_EXPECTED_EDITION=pro gradle :app:testProDebugUnitTest --tests '*EditionPrivacyTest'
-DMAIL_EXPECTED_EDITION=gefilte gradle :app:testGefilteDebugUnitTest --tests '*EditionPrivacyTest'
+unset KEYSTORE_FILE KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD
+gradle --no-daemon :app:testKosherDebugUnitTest :app:testPlusDebugUnitTest \
+  :app:testProDebugUnitTest :app:testGefilteDebugUnitTest :app:assembleDebug :app:assembleRelease
 ```
+
+Check the APK package IDs and file hashes for that exact tree. Use the
+Flip 2 acceptance checklist before any production signing. Signing and
+distribution remain separate choices. Do not automate those steps from this
+review workflow.
 
 ## Flavors
 

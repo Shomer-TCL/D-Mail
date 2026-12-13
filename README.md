@@ -35,10 +35,10 @@ CI builds and releases; see [BUILDING.md](BUILDING.md).
 - Folders, move between folders, offline cache of lists and bodies, paging
 - Optional new-mail check in the background (envelope data only)
 - Softkey labels, text size, themes, reading colors and fonts
-- Added for Shomer: T9 search on the message list, search of all mail (server IMAP
+- Added for Shomer: T9 search on the message list, search within the selected folder (server IMAP
   search plus the offline cache), per-account signature, To/Cc picker from the phone's
   contacts with a T9 filter, conversation view, mark all read and multi-select actions,
-  Drafts and Outbox, a copy of each sent mail saved in the IMAP Sent folder, and (in the
+  Drafts and Outbox, a recoverable copy of sent mail pending verified filing in IMAP Sent, and (in the
   attachment editions only) hold OK in the message body to record a voice note
 
 **Sending and recovery.** Send puts the message in the Outbox. If D-Mail
@@ -50,8 +50,8 @@ See [Flip 2 acceptance](docs/FLIP2-ACCEPTANCE.md).
 
 ## Building
 
-Needs JDK 17, the Android SDK (compileSdk 34) and Gradle 8.9 (the repo has no Gradle
-wrapper; CI uses `gradle-version: '8.9'`).
+Needs JDK 17, the Android SDK (compileSdk 34) and Gradle 8.7 (the repo has no Gradle
+wrapper).
 
 ```
 gradle assembleKosherRelease    # app/build/outputs/apk/kosher/release/app-kosher-release(-unsigned).apk
