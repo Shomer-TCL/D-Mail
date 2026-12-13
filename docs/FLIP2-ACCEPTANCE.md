@@ -134,3 +134,26 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
 - Start a slow contact search in To, then move to Cc, open Send review, or
   leave the composer. Only the latest request in the active Compose window
   may open a picker or change the intended recipient field.
+
+## Account-scoped Outbox, compose launch, notification membership, and Move
+
+- Open More → Outbox on account A with queued messages on accounts A and B.
+  The menu count, rows, sender, and Send all count should refer to A. A tap
+  on Send all must not reschedule B. Previously queued jobs for B follow
+  their own state; this is not a pause for B's Outbox.
+- Reply to and forward a large, line-heavy synthetic message, including
+  Unicode. If a shorter quote is required, Keep editing/Cancel should be
+  available before a new composer opens. Verify the recipient and subject
+  are not silently shortened and Back leaves the original open.
+- With a synthetic IMAP test service, validate sparse UID ranges, messages
+  removed during a check, and incomplete envelope results. A partial
+  response must not mark that range as checked or silently skip unread mail.
+- On a server without native MOVE, verify the normal copy/remove path and
+  interrupt it after the copy. Return to the Inbox and retry after an app
+  restart. Verify the destination contains no extra copy and ambiguous
+  state is disclosed. Confirm behavior on servers with native MOVE too.
+- In attachment editions, add multiple batches of very small files using
+  the system picker, including a voice note at the boundary. Check the
+  total count, skipped-file feedback, and that a saved pre-update draft
+  with too many files keeps its files until the user removes them. Kosher
+  should continue to accept no attachments.
