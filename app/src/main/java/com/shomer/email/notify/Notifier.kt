@@ -13,6 +13,7 @@ import android.os.Build
 import android.net.Uri
 import com.shomer.email.db.MailDb
 import com.shomer.email.notify.MailCheckStatus.success
+import com.shomer.email.notify.MailCheckStatus.failedWrite
 import com.shomer.email.security.AccountStore
 import java.util.concurrent.Executors
 import androidx.core.app.NotificationCompat
@@ -141,6 +142,7 @@ object Notifier {
 
     internal fun acceptBatch(
         context: Context, account: MailAccount, ticket: Ticket, batch: ImapService.NotificationBatch,
+        persist: (android.content.SharedPreferences.Editor) -> Boolean = { it.commit() },
         current: () -> Boolean
     ): Boolean = synchronized(lock) {
         val id = account.id
@@ -161,13 +163,20 @@ object Notifier {
         }
         val prefs = MailCheckStatus.state(context)
         val now = System.currentTimeMillis()
+        val beforeNotice = prefs.getString(pendingKey(id), null)
+        val beforeStatus = MailCheckStatus.read(context, id)
         // Persist discovery and the cursor together before involving Android's
         // notification service. A failed post can retry without double-counting.
-        val committed = prefs.edit().putString(pendingKey(id), next.encode())
+        val staged = prefs.edit().putString(pendingKey(id), next.encode())
             .putLong("uidValidity_$id", batch.uidValidity).putLong("lastUid_$id", batch.through)
-            .success(id, now, outcome).commit()
-        if (!committed) {
-            MailCheckStatus.failed(context, id, now, MailCheckStatus.Outcome.LOCAL)
+            .success(id, now, outcome)
+        if (!persist(staged)) {
+            // Android may already have applied a failed disk commit in memory.
+            // Restore the previous logical cursor and count before any later check.
+            val rollback = prefs.edit().putString(pendingKey(id), beforeNotice)
+            if (prior == null) rollback.remove("uidValidity_$id").remove("lastUid_$id")
+            else rollback.putLong("uidValidity_$id", prior.validity).putLong("lastUid_$id", prior.through)
+            rollback.failedWrite(id, now, beforeStatus.lastSuccess).commit()
             return false
         }
         if (generationChanged) {

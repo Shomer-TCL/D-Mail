@@ -104,6 +104,22 @@ class PendingMailNoticeTest {
         assertEquals(1L, notice().count)
     }
 
+    @Test fun failedDiskCommitDoesNotAdvanceInMemoryCursorOrDropArrivals() {
+        start()
+        assertTrue(accept(batch(75, 9, emptyList())))
+        val before = Notifier.begin(ctx, account.id)
+        val priorSuccess = MailCheckStatus.read(ctx, account.id).lastSuccess
+        assertFalse(Notifier.acceptBatch(ctx, account, before, batch(75, 10, listOf(10)),
+            persist = { editor -> editor.commit(); false }) { true })
+        assertEquals(before.cursor, Notifier.begin(ctx, account.id).cursor)
+        assertEquals(0L, notice().count)
+        assertNull(active())
+        assertEquals(priorSuccess, MailCheckStatus.read(ctx, account.id).lastSuccess)
+        assertEquals(MailCheckStatus.Outcome.LOCAL, MailCheckStatus.read(ctx, account.id).outcome)
+        assertTrue(accept(batch(75, 10, listOf(10))))
+        assertEquals(1L, notice().count)
+    }
+
     @Test fun countOnlyIsDefaultAndNeitherAccountNorHeadersLeak() {
         start()
         assertFalse(Settings.notifyShowHeader(ctx))

@@ -40,6 +40,11 @@ internal object MailCheckStatus {
     fun SharedPreferences.Editor.success(id: String, now: Long, outcome: Outcome): SharedPreferences.Editor =
         putLong(successKey(id), now).putLong(attemptKey(id), now).putString(outcomeKey(id), outcome.name)
 
+    fun SharedPreferences.Editor.failedWrite(id: String, now: Long, previousSuccess: Long): SharedPreferences.Editor {
+        if (previousSuccess > 0) putLong(successKey(id), previousSuccess) else remove(successKey(id))
+        return putLong(attemptKey(id), now).putString(outcomeKey(id), Outcome.LOCAL.name)
+    }
+
     fun failed(ctx: Context, id: String, now: Long, outcome: Outcome) {
         state(ctx).edit().putLong(attemptKey(id), now).putString(outcomeKey(id), outcome.name).commit()
     }
