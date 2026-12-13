@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.provider.ContactsContract
 import android.util.LruCache
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 /** Sender avatar thumbnails come ONLY from local contacts. */
@@ -18,6 +19,7 @@ object ContactPhotos {
     private const val EDGE = 128
     private const val CACHE_BYTES = 512 * 1024
     private const val CACHE_ENTRIES = 128
+    private const val MAX_ENCODED_PHOTO_BYTES = 256 * 1024
     private const val PHOTO_TTL_MS = 5 * 60_000L
     private data class Entry(val photo: Bitmap?, val checkedAt: Long)
 
@@ -59,11 +61,21 @@ object ContactPhotos {
         val id = resolver.query(uri, arrayOf(ContactsContract.CommonDataKinds.Email.CONTACT_ID), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getLong(0) else null } ?: return null
         val contact = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, id)
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        ContactsContract.Contacts.openContactPhotoInputStream(resolver, contact)?.use {
-            BitmapFactory.decodeStream(it, null, bounds)
-            Unit
+        // One provider stream: dimensions and pixels must come from the
+        // same bounded bytes even if Contacts changes the photo mid-lookup.
+        val bytes = ContactsContract.Contacts.openContactPhotoInputStream(resolver, contact)?.use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(4 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (count == 0 || output.size() + count > MAX_ENCODED_PHOTO_BYTES) return null
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
         } ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val w = bounds.outWidth
         val h = bounds.outHeight
         if (w !in 1..16_384 || h !in 1..16_384) return null
@@ -71,10 +83,8 @@ object ContactPhotos {
             inSampleSize = sampleSize(w, h)
             inScaled = false
         }
-        return ContactsContract.Contacts.openContactPhotoInputStream(resolver, contact)?.use {
-            BitmapFactory.decodeStream(it, null, opts)
-                ?.takeIf { bitmap -> bitmap.width <= EDGE && bitmap.height <= EDGE }
-        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            ?.takeIf { bitmap -> bitmap.width <= EDGE && bitmap.height <= EDGE }
     }
 
     internal fun sampleSize(width: Int, height: Int): Int {

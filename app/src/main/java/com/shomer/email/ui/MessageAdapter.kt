@@ -36,6 +36,7 @@ class MessageAdapter(
     private var keys = emptyList<MessageKey>()
     private val ids = mutableMapOf<MessageKey, Long>()
     private var nextId = 0L
+    private val avatarDispatcher = Dispatchers.IO.limitedParallelism(2)
 
     init { setHasStableIds(true) }
 
@@ -132,7 +133,7 @@ class MessageAdapter(
         val boundId = getItemId(position)
         holder.photoJob?.cancel()
         holder.photoJob = scope.launch {
-            val bmp = withContext(Dispatchers.IO) { ContactPhotos.lookup(ctx, email) }
+            val bmp = withContext(avatarDispatcher) { ContactPhotos.lookup(ctx, email) }
             if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION &&
                 holder.itemId == boundId && holder.avatar.tag == email && bmp != null) {
                 holder.avatar.setImageBitmap(bmp)
