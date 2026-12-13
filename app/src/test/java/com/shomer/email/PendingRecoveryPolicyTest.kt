@@ -93,7 +93,7 @@ class PendingRecoveryPolicyTest {
     }
 
     @Test fun oversizedLegacyContentIsHeldIntactAndDoesNotFillCursorWindow() {
-        val id = db.savePending(PendingMail.DRAFTS, draft())
+        val id = db.savePending(PendingMail.DRAFTS, draft(account("legacy-body-only")))
         val body = "x".repeat(PendingTextBudget.MAX_BODY_BYTES + 10)
         db.writableDatabase.execSQL("UPDATE drafts SET body=? WHERE id=?", arrayOf(body, id))
         val row = requireNotNull(db.pending(PendingMail.DRAFTS, id))
@@ -109,7 +109,7 @@ class PendingRecoveryPolicyTest {
     }
 
     @Test fun legacyExportKeepsAllUtf8BytesAndRejectsDifferentAccountOrRevision() {
-        val value = draft().copy(subject = "Saved Subject", files = listOf(
+        val value = draft(account("legacy-export-only")).copy(subject = "Saved Subject", files = listOf(
             MailDb.PendingFile("/private/no-export", "private", "image/png")))
         val id = db.savePending(PendingMail.DRAFTS, value)
         // UTF-8 sequences deliberately cross multiple 8 KiB boundaries.

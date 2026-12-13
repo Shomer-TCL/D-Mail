@@ -72,7 +72,8 @@ class ReaderLimitsTest {
 
     @Test fun messageProvidedInlineDataAndFileUrisAreNotImageSources() {
         assertTrue(ReaderImages.allowedReference("cid:abc@example.test"))
-        assertTrue(ReaderImages.allowedReference("https://example.test/image.png"))
+        assertTrue(ReaderImages.allowedReference("https://example.com/image.png"))
+        assertFalse(ReaderImages.allowedReference("https://example.test/image.png"))
         assertFalse(ReaderImages.allowedReference("file:///sdcard/private.png"))
         assertFalse(ReaderImages.allowedReference("data:image/png;base64,abc"))
         assertFalse(ReaderImages.allowedReference("https://example.test/" + "a".repeat(2048)))

@@ -720,10 +720,15 @@ class MailDb internal constructor(context: Context) :
                 var offset = 1L
                 do {
                     checkActive()
-                    val chunk = source.rawQuery("SELECT substr(CAST($column AS BLOB),?,8192) FROM $table WHERE $where",
-                        arrayOf(offset.toString()) + key).use { cursor ->
-                        check(cursor.moveToFirst())
-                        cursor.getBlob(0)
+                    // Hex keeps chunks byte-exact across UTF-8 boundaries and
+                    // avoids CursorWindow/SQLite's null representation of an empty BLOB.
+                    val encoded = source.rawQuery(
+                        "SELECT hex(substr(CAST($column AS BLOB),CAST(? AS INTEGER),8192)) FROM $table WHERE $where",
+                        arrayOf(offset.toString()) + key
+                    ).use { cursor -> check(cursor.moveToFirst()); cursor.getString(0).orEmpty() }
+                    check(encoded.length % 2 == 0 && encoded.length <= 16_384)
+                    val chunk = ByteArray(encoded.length / 2) { i ->
+                        ((encoded[2 * i].digitToInt(16) shl 4) or encoded[2 * i + 1].digitToInt(16)).toByte()
                     }
                     output.write(chunk)
                     offset += chunk.size

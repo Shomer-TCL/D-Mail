@@ -29,7 +29,7 @@ class MailboxStorageTest {
             assertEquals("<other>", row.refs)
             assertTrue(row.hasReplyHeaders)
             assertEquals("reply@example.test", row.replyToAddresses)
-            assertEquals(4, db.readableDatabase.version)
+            assertEquals(5, db.readableDatabase.version)
         }
     }
 
