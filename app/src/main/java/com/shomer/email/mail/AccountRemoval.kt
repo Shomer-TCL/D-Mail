@@ -14,8 +14,9 @@ internal object AccountRemoval {
         data object Failed : Result
         data object CleanupPending : Result
         data class Blocked(val drafts: Int, val outbox: Int, val recovered: Int, val openComposers: Int,
-            val sentCopies: Int = 0) : Result {
-            val hasWork get() = drafts != 0 || outbox != 0 || recovered != 0 || openComposers != 0 || sentCopies != 0
+            val sentCopies: Int = 0, val draftCleanups: Int = 0) : Result {
+            val hasWork get() = drafts != 0 || outbox != 0 || recovered != 0 || openComposers != 0 ||
+                sentCopies != 0 || draftCleanups != 0
         }
     }
 
@@ -67,7 +68,7 @@ internal object AccountRemoval {
         val openComposers = composers.values.count { it == id }
         val blockers = Result.Blocked(drafts, outbox, recovered,
             if (openComposers == 0 && ComposerDraftSave.hasActiveSave(id)) 1 else openComposers,
-            SentCopy.count(context, id))
+            SentCopy.count(context, id), db.draftCleanupCount(id))
         if (blockers.hasWork) blockers
         else {
             LegacyMoveJournal.withoutActiveAccountMutation(id) { AccountStore.remove(context, id) }

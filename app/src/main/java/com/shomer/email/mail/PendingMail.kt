@@ -242,11 +242,15 @@ object PendingMail {
         }
     }
 
-    private fun showDraftCleanup(ctx: androidx.appcompat.app.AppCompatActivity, accountId: String) {
+    internal fun showDraftCleanup(ctx: androidx.appcompat.app.AppCompatActivity, accountId: String) {
         ctx.lifecycleScope.launch {
             val rows = withContext(Dispatchers.IO) { MailDb.get(ctx).draftCleanup(accountId, 30) }
             if (ctx.isFinishing || !ctx.hasWindowFocus() ||
                 !ctx.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
+            if (rows.isEmpty()) {
+                android.widget.Toast.makeText(ctx, R.string.draft_cleanup_none, android.widget.Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             val details = rows.map { item ->
                 val status = when (item.status) {
                     DraftMirrorJournal.GENERATION_CHANGED -> R.string.draft_cleanup_generation
@@ -264,6 +268,29 @@ object PendingMail {
                     ctx.lifecycleScope.launch(Dispatchers.IO) {
                         MailDb.get(ctx).retryDraftCleanup(accountId)
                         runCatching { scheduleDraftCleanup(ctx) }
+                    }
+                }
+                .apply {
+                    if (rows.isNotEmpty()) setNeutralButton(R.string.draft_cleanup_forget) { _, _ ->
+                        val confirm = AlertDialog.Builder(ctx).setTitle(R.string.draft_cleanup_forget)
+                            .setMessage(R.string.draft_cleanup_forget_confirm)
+                            .setPositiveButton(R.string.draft_cleanup_forget) { _, _ ->
+                                ctx.lifecycleScope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        runCatching { synchronized(draftWorkerLock) {
+                                            MailDb.get(ctx).dismissDraftCleanup(rows)
+                                        } }
+                                    }
+                                    if (result.isSuccess) showDraftCleanup(ctx, accountId)
+                                    else android.widget.Toast.makeText(ctx, R.string.action_failed,
+                                        android.widget.Toast.LENGTH_LONG).show()
+                                }
+                            }
+                            .setNegativeButton(android.R.string.cancel, null).show()
+                        confirm.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
+                            isFocusableInTouchMode = true
+                            requestFocus()
+                        }
                     }
                 }
                 .setNegativeButton(android.R.string.cancel, null).show()

@@ -16,4 +16,7 @@
     <string name="pending_export_action">Save text copy…</string>
     <string name="pending_export_saved">Text copy saved. The original is unchanged.</string>
     <string name="pending_export_failed">Could not save the text copy. The original is unchanged.</string>
+    <string name="draft_cleanup_forget">Forget listed records</string>
+    <string name="draft_cleanup_forget_confirm">Forget these cleanup records only after checking Drafts in webmail, or if you accept that old copies may remain there. This does not delete anything on the server.</string>
+    <string name="draft_cleanup_none">No server draft cleanup records remain.</string>
 </resources>

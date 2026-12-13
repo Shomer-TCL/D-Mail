@@ -803,6 +803,24 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
+    internal fun draftCleanupCount(accountId: String): Int =
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM draft_cleanup WHERE accountId=?", arrayOf(accountId))
+            .use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+    internal fun dismissDraftCleanup(items: List<DraftCleanup>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (item in items) {
+                db.delete("draft_cleanup",
+                    "accountId=? AND folder=? AND generation=? AND uid=? AND messageId=? AND status=?",
+                    arrayOf(item.accountId, item.folder, item.validity.toString(), item.uid.toString(),
+                        item.messageId, item.status))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
     internal fun updateDraftCleanup(item: DraftCleanup, status: String?) {
         val where = "accountId=? AND folder=? AND generation=? AND uid=? AND messageId=?"
         val args = arrayOf(item.accountId, item.folder, item.validity.toString(), item.uid.toString(), item.messageId)

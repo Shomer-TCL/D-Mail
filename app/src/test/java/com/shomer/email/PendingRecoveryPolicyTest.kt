@@ -73,6 +73,25 @@ class PendingRecoveryPolicyTest {
         assertNull(db.pending(PendingMail.DRAFTS, id))
     }
 
+    @Test fun accountRemovalWaitsForKnownRemoteCopyAndOnlyAcknowledgesTheReviewedRecord() {
+        val first = account("cleanup-removal")
+        AccountStore.save(ctx, first)
+        val known = MailDb.DraftCleanup(first.id, "Drafts", 9L, 12L, DraftMirrorJournal.GENERATION_CHANGED)
+        db.rememberDraftCleanup(known)
+        assertEquals(1, (com.shomer.email.mail.AccountRemoval.tryRemove(ctx, first.id)
+            as com.shomer.email.mail.AccountRemoval.Result.Blocked).draftCleanups)
+        db.updateDraftCleanup(known, DraftMirrorJournal.UNCONFIRMED)
+        db.dismissDraftCleanup(listOf(known))
+        assertEquals(1, db.draftCleanupCount(first.id))
+        val reviewed = db.draftCleanup(first.id).single()
+        db.dismissDraftCleanup(listOf(reviewed))
+        assertEquals(0, db.draftCleanupCount(first.id))
+        assertNotNull(AccountStore.get(ctx, first.id))
+        assertTrue(com.shomer.email.mail.AccountRemoval.tryRemove(ctx, first.id)
+            !is com.shomer.email.mail.AccountRemoval.Result.Blocked)
+        assertNull(AccountStore.get(ctx, first.id))
+    }
+
     @Test fun oversizedLegacyContentIsHeldIntactAndDoesNotFillCursorWindow() {
         val id = db.savePending(PendingMail.DRAFTS, draft())
         val body = "x".repeat(PendingTextBudget.MAX_BODY_BYTES + 10)

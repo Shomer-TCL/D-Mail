@@ -249,10 +249,14 @@ class AccountsActivity : SoftKeyActivity() {
                     val detail = AlertDialog.Builder(this@AccountsActivity)
                         .setTitle(R.string.remove_account_blocked)
                         .setMessage(getString(R.string.remove_account_unsent_counts, result.drafts,
-                            result.outbox, result.recovered, result.openComposers, result.sentCopies))
+                            result.outbox, result.recovered, result.openComposers, result.sentCopies,
+                            result.draftCleanups))
                         .setPositiveButton(android.R.string.ok, null)
                     if (result.sentCopies > 0) detail.setNeutralButton(R.string.sent_manage_copies) { _, _ ->
                         SentCopyRecovery.show(this@AccountsActivity, id)
+                    }
+                    if (result.draftCleanups > 0) detail.setNegativeButton(R.string.draft_cleanup_title) { _, _ ->
+                        com.shomer.email.mail.PendingMail.showDraftCleanup(this@AccountsActivity, id)
                     }
                     detail.show()
                 }
