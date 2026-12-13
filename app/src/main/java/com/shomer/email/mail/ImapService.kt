@@ -437,7 +437,7 @@ class ImapService(
                 val verified = folder.doCommand {
                     ServerSearch.scoped(it, ids.sorted().joinToString(","), responseKey, MarkMailboxRead.WINDOW_SIZE)
                 } as ServerSearch.Result
-                !verified.truncated && verified.newest.toSet() == ids.toSet()
+                return@all !verified.truncated && verified.newest.toSet() == ids.toSet()
             }
         }
 
