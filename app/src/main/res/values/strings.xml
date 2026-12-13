@@ -161,6 +161,7 @@
     <!-- Notifications -->
     <string name="notify_channel_name">New mail</string>
     <string name="settings_notifications">New mail notifications</string>
+    <string name="notify_start_note">Alerts start after the first successful check.</string>
     <string name="settings_notify_off">Off</string>
     <string name="settings_notify_all">All accounts</string>
     <string name="settings_notify_selected">Selected accounts…</string>

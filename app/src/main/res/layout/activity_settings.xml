@@ -114,6 +114,11 @@
             android:focusable="true" android:background="@drawable/focus_bg"
             android:minHeight="48dp" />
 
+        <TextView
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/notify_start_note"
+            android:textSize="11sp" android:alpha="0.7" />
+
         <Button android:id="@+id/notifyAccountsButton"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:visibility="gone" android:text="@string/notify_pick_title" />

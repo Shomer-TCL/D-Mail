@@ -107,6 +107,8 @@ object Notifier {
         return true
     }
 
+    // Callers holding AccountRemoval's local commit gate may acquire this lock.
+    // Do not enter that gate from this lock or do network I/O here.
     private val lock = Any()
     private var selectionRevision = 0L
     private val headerRevisions = mutableMapOf<String, Long>()
