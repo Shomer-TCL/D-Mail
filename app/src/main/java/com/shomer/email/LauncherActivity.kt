@@ -2,6 +2,13 @@ package com.shomer.email
 
 import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
+import com.shomer.email.mail.AccountRemoval
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.shomer.email.ui.ScaledActivity
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.AccountsActivity
@@ -11,14 +18,30 @@ import com.shomer.email.ui.SetupActivity
 class LauncherActivity : ScaledActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val accounts = AccountStore.list(this)
-        val intent = when {
-            accounts.isEmpty() -> Intent(this, SetupActivity::class.java)
-            accounts.size == 1 -> Intent(this, MessageListActivity::class.java)
-                .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, accounts[0].id)
-            else -> Intent(this, AccountsActivity::class.java)
+        lifecycleScope.launch {
+            val state = withContext(Dispatchers.IO) {
+                runCatching {
+                    val accounts = AccountStore.list(applicationContext)
+                    accounts to AccountRemoval.retryCleanup(applicationContext)
+                }
+            }
+            if (isFinishing) return@launch
+            val (accounts, cleaned) = state.getOrElse {
+                AlertDialog.Builder(this@LauncherActivity).setMessage(R.string.account_store_unavailable)
+                    .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
+                    .setOnCancelListener { finish() }.show()
+                return@launch
+            }
+            if (!cleaned) Toast.makeText(this@LauncherActivity, R.string.remove_account_cleanup_pending,
+                Toast.LENGTH_LONG).show()
+            val intent = when {
+                accounts.isEmpty() -> Intent(this@LauncherActivity, SetupActivity::class.java)
+                accounts.size == 1 -> Intent(this@LauncherActivity, MessageListActivity::class.java)
+                    .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, accounts[0].id)
+                else -> Intent(this@LauncherActivity, AccountsActivity::class.java)
+            }
+            startActivity(intent)
+            finish()
         }
-        startActivity(intent)
-        finish()
     }
 }

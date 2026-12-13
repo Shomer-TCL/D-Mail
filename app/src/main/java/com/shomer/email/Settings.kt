@@ -83,6 +83,17 @@ object Settings {
     fun setLastRefresh(ctx: Context, accountId: String, folder: String) =
         p(ctx).edit().putLong("lastRefresh_${accountId}_$folder", System.currentTimeMillis()).apply()
 
+    /** Remove only state owned by this immutable account ID. Call off main. */
+    internal fun clearAccount(ctx: Context, id: String) {
+        val prefs = p(ctx)
+        val editor = prefs.edit().remove("signature_$id")
+        val refreshPrefix = "lastRefresh_${id}_"
+        prefs.all.keys.filter { it.startsWith(refreshPrefix) }.forEach(editor::remove)
+        val selected = prefs.getStringSet("notifyAccounts", emptySet()).orEmpty().filterNot { it == id }.toSet()
+        editor.putStringSet("notifyAccounts", selected)
+        check(editor.commit())
+    }
+
     /** true = email addresses & phone numbers in messages are tappable (copy dialog). */
     fun tapContacts(ctx: Context): Boolean = p(ctx).getBoolean("tapContacts", true)
     fun setTapContacts(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("tapContacts", v).apply()

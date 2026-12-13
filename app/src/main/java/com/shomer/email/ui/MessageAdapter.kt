@@ -12,6 +12,7 @@ import com.shomer.email.contacts.ContactPhotos
 import com.shomer.email.db.MailDb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -61,6 +62,7 @@ class MessageAdapter(
 
     class Holder(v: View) : RecyclerView.ViewHolder(v) {
         val unreadDot: View = v.findViewById(R.id.unreadDot)
+        var photoJob: Job? = null
         val avatar: ImageView = v.findViewById(R.id.avatar)
         val monogram: TextView = v.findViewById(R.id.monogram)
         val from: TextView = v.findViewById(R.id.fromText)
@@ -74,6 +76,14 @@ class MessageAdapter(
         val v = LayoutInflater.from(parent.context)
             .inflate(R.layout.item_message, parent, false)
         return Holder(v)
+    }
+
+    override fun onViewRecycled(holder: Holder) {
+        holder.photoJob?.cancel()
+        holder.photoJob = null
+        holder.avatar.tag = null
+        holder.avatar.setImageBitmap(null)
+        super.onViewRecycled(holder)
     }
 
     override fun getItemCount(): Int = items.size
@@ -120,7 +130,8 @@ class MessageAdapter(
         holder.avatar.tag = email
         val ctx = holder.itemView.context.applicationContext
         val boundId = getItemId(position)
-        scope.launch {
+        holder.photoJob?.cancel()
+        holder.photoJob = scope.launch {
             val bmp = withContext(Dispatchers.IO) { ContactPhotos.lookup(ctx, email) }
             if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION &&
                 holder.itemId == boundId && holder.avatar.tag == email && bmp != null) {

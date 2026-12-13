@@ -82,8 +82,50 @@ class AccountRemovalTest {
         val queued = AccountRemoval.enqueue(ctx, message(target.id), key)
         MailDb.get(ctx).deletePending(PendingMail.OUTBOX, queued.id)
         assertEquals(AccountRemoval.Result.Removed, AccountRemoval.tryRemove(ctx, target.id))
-        assertNotNull(ComposerJournal(ctx).get(key)) // no broad file deletion
+        assertNull(ComposerJournal(ctx).get(key)) // only this transactionally completed recovery
     }
+    @Test fun staleCredentialsAndRemovedIdRejectLateCacheCommits() {
+        val target = account("late")
+        AccountStore.save(ctx, target)
+        val edited = target.copy(password = "updated-fixture-password")
+        assertTrue(AccountRemoval.saveValidatedAccount(ctx, edited, target))
+        assertNull(AccountRemoval.withCurrentAccount(ctx, target) { error("Stale credentials committed") })
+        assertEquals(7, AccountRemoval.withCurrentAccount(ctx, edited) { 7 })
+        assertEquals(AccountRemoval.Result.Removed, AccountRemoval.tryRemove(ctx, edited.id))
+        assertNull(AccountRemoval.withCurrentAccount(ctx, edited) { error("Removed account committed") })
+        assertFalse(MailDb.get(ctx).observeMailbox(edited.id, "INBOX", 77L, 1L))
+    }
+
+    @Test fun retriesExactInterruptedCleanupWithoutRemovingNeighborState() {
+        val old = account("old")
+        val other = account("other")
+        AccountStore.save(ctx, old)
+        AccountStore.save(ctx, other)
+        val db = MailDb.get(ctx)
+        assertTrue(db.observeMailbox(old.id, "INBOX", 9L, 1L))
+        assertTrue(db.observeMailbox(other.id, "INBOX", 10L, 1L))
+        Settings.setSignature(ctx, old.id, "Old signature")
+        Settings.setSignature(ctx, other.id, "Keep signature")
+        Settings.setNotifyAccountIds(ctx, setOf(old.id, other.id))
+        Settings.setLastRefresh(ctx, old.id, "INBOX")
+        val folderPrefs = ctx.getSharedPreferences("imap_folder_choices", 0)
+        assertTrue(folderPrefs.edit().putString(old.id, "old").putString(other.id, "keep").commit())
+        // Simulated process interruption after the credential removal commit.
+        AccountStore.remove(ctx, old.id)
+        assertEquals(setOf(old.id), AccountStore.pendingRemovals(ctx))
+        assertEquals(9L, db.mailboxUidValidity(old.id, "INBOX"))
+        assertTrue(AccountRemoval.retryCleanup(ctx))
+        assertTrue(AccountStore.pendingRemovals(ctx).isEmpty())
+        assertEquals(0L, db.mailboxUidValidity(old.id, "INBOX"))
+        assertEquals(10L, db.mailboxUidValidity(other.id, "INBOX"))
+        assertEquals("", Settings.signature(ctx, old.id))
+        assertEquals("Keep signature", Settings.signature(ctx, other.id))
+        assertEquals(setOf(other.id), Settings.notifyAccountIds(ctx))
+        assertEquals(0L, Settings.lastRefresh(ctx, old.id, "INBOX"))
+        assertNull(folderPrefs.getString(old.id, null))
+        assertEquals("keep", folderPrefs.getString(other.id, null))
+    }
+
     @Test fun filingKeepsAccountUntilSuccessfulServerResultAndPreventsSimultaneousDiscard() {
         val target = account("filing")
         AccountStore.save(ctx, target)

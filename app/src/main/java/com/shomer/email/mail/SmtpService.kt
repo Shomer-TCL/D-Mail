@@ -37,13 +37,13 @@ class SmtpService(private val account: MailAccount) {
         props["mail.smtp.timeout"] = "30000"
         return Session.getInstance(props, object : Authenticator() {
             override fun getPasswordAuthentication() =
-                PasswordAuthentication(account.email, account.password)
+                PasswordAuthentication(account.smtpUsername, account.password)
         })
     }
 
     fun testConnection() {
         val t = session().getTransport("smtp")
-        t.connect(account.smtpHost, account.email, account.password)
+        t.connect(account.smtpHost, account.smtpUsername, account.password)
         t.close()
     }
 
@@ -58,7 +58,7 @@ class SmtpService(private val account: MailAccount) {
             require(!recipients.isNullOrEmpty())
             val transport = session.getTransport("smtp")
             try {
-                transport.connect(account.smtpHost, account.email, account.password)
+                transport.connect(account.smtpHost, account.smtpUsername, account.password)
                 if (!beforeSubmit()) return@use false
                 transport.sendMessage(message, recipients)
                 true

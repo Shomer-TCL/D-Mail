@@ -241,9 +241,14 @@ class SettingsActivity : SoftKeyActivity() {
         findViewById<android.widget.Button>(R.id.signatureButton).setOnClickListener { pickSignatureAccount() }
     }
 
+    private fun accountListOrWarn() = runCatching { AccountStore.list(this) }.getOrElse {
+        Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+        null
+    }
+
     /** Signatures: choose the account (if more than one), then edit its text. */
     private fun pickSignatureAccount() {
-        val accounts = AccountStore.list(this)
+        val accounts = accountListOrWarn() ?: return
         when (accounts.size) {
             0 -> Toast.makeText(this, R.string.signature_no_account, Toast.LENGTH_SHORT).show()
             1 -> editSignature(accounts[0].id, accounts[0].email)
@@ -284,7 +289,7 @@ class SettingsActivity : SoftKeyActivity() {
     }
 
     private fun showMailCheckStatus() {
-        val accounts = AccountStore.list(this)
+        val accounts = accountListOrWarn() ?: return
         val available = Notifier.canPost(this)
         val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
         val rows = accounts.map { account ->
@@ -332,7 +337,7 @@ class SettingsActivity : SoftKeyActivity() {
 
     /** Multi-choice picker for which accounts should notify. */
     private fun pickNotifyAccounts() {
-        val accounts = AccountStore.list(this)
+        val accounts = accountListOrWarn() ?: return
         if (accounts.isEmpty()) return
         val names = accounts.map { it.email }.toTypedArray()
         val selected = Settings.notifyAccountIds(this).toMutableSet()

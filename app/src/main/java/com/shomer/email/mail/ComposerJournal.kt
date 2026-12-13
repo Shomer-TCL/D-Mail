@@ -65,6 +65,14 @@ internal class ComposerJournal(context: Context) {
 
     fun remove(key: String) { dir(key).deleteRecursively() }
 
+    /** Account removal never deletes a non-completed or another account's recovery. */
+    fun clearCompletedAccount(accountId: String, finished: (String) -> Boolean) {
+        list(accountId).filter { finished(it.key) }.forEach {
+            val target = dir(it.key)
+            check(!target.exists() || target.deleteRecursively())
+        }
+    }
+
     class TooLarge : IOException()
 
     companion object {

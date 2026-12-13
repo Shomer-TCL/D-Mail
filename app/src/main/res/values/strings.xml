@@ -114,7 +114,7 @@
     <string name="setup_provider">Email provider</string>
     <string name="provider_custom">Custom (enter servers manually)</string>
     <string name="hint_provider_gmail">Gmail needs an app password (your normal password won\'t work): Google Account → Security → 2-Step Verification → App passwords.</string>
-    <string name="hint_provider_outlook">Outlook usually needs an app password: account.microsoft.com → Security → Advanced security options → App passwords.</string>
+    <string name="hint_provider_outlook">This preset needs Microsoft modern sign-in, which D-Mail does not support. An Outlook app password cannot enable IMAP here.</string>
     <string name="hint_provider_yahoo">Yahoo needs an app password: Yahoo Account → Security → Generate app password.</string>
     <string name="hint_provider_icloud">iCloud needs an app-specific password: appleid.apple.com → Sign-In and Security → App-Specific Passwords.</string>
     <string name="hint_provider_aol">AOL needs an app password: AOL Account → Security → Generate app password.</string>
@@ -450,4 +450,12 @@
     <string name="mail_sync_server">Couldn’t sync mail. Try refreshing.</string>
     <string name="list_cached_failure_fmt">%1$s Showing saved mail.</string>
     <string name="search_cached_failure_fmt">%1$s Found %2$d in saved mail.</string>
+    <string name="account_store_unavailable">Could not open your saved accounts. Your settings were not replaced. Reopen D-Mail to try again.</string>
+    <string name="setup_invalid_email">Enter one valid email address for this account.</string>
+    <string name="setup_custom_auth_note">Leave either login blank to use the email address. Both servers use the same password. Modern (OAuth) sign-in is not available.</string>
+    <string name="hint_imap_username">Incoming login (optional)</string>
+    <string name="hint_smtp_username">Outgoing login (optional)</string>
+    <string name="setup_saving">Saving account…</string>
+    <string name="remove_account_cleanup_pending">The account was removed, but some local data could not be cleared yet. D-Mail will retry when it next opens.</string>
+    <string name="account_order_failed">Could not save the account order. Try again.</string>
 </resources>

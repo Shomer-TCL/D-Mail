@@ -2,12 +2,15 @@ package com.shomer.email
 
 import android.content.Intent
 import android.os.Looper
+import android.os.Parcelable
+import android.util.SparseArray
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Spinner
 import android.widget.TextView
 import com.shomer.email.input.SoftKeys
 import com.shomer.email.mail.ConnectionFailure
+import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.SetupActivity
@@ -93,9 +96,63 @@ class SetupValidationTest {
         assertEquals(custom, AccountStore.get(ctx, custom.id))
     }
 
+    @Test fun passwordNeverEntersViewHierarchyState() {
+        val activity = setup().get()
+        val hierarchy = SparseArray<Parcelable>()
+        activity.window.decorView.saveHierarchyState(hierarchy)
+        assertFalse(activity.findViewById<EditText>(R.id.password).isSaveEnabled)
+        assertNull(hierarchy[R.id.password])
+    }
+
+    @Test fun outlookPresetClearlyRefusesPasswordOnlyAndDoesNotContactServer() {
+        val activity = setup().get()
+        activity.findViewById<Spinner>(R.id.providerSpinner).setSelection(1)
+        activity.connectionCheck = { error("Outlook password-only must not reach the server") }
+        activity.findViewById<Button>(R.id.saveButton).performClick()
+        idle()
+        assertEquals(ctx.getString(R.string.hint_provider_outlook), status(activity))
+        assertTrue(AccountStore.list(ctx).isEmpty())
+    }
+
+    @Test fun customLoginsAreValidatedAndStoredSeparatelyFromVisibleAddress() {
+        val activity = setup().get()
+        val provider = activity.findViewById<Spinner>(R.id.providerSpinner)
+        provider.setSelection(provider.count - 1)
+        activity.findViewById<EditText>(R.id.imapHost).setText("imap.example.test")
+        activity.findViewById<EditText>(R.id.smtpHost).setText("smtp.example.test")
+        activity.findViewById<EditText>(R.id.imapUsername).setText("incoming-alias")
+        activity.findViewById<EditText>(R.id.smtpUsername).setText("tenant/outgoing-alias")
+        var checked: MailAccount? = null
+        activity.connectionCheck = { checked = it; null }
+        activity.findViewById<Button>(R.id.saveButton).performClick()
+        idle()
+        assertNotNull(checked)
+        assertEquals("test@example.test", checked!!.email)
+        assertEquals("incoming-alias", checked!!.imapUsername)
+        assertEquals("tenant/outgoing-alias", checked!!.smtpUsername)
+        assertEquals(checked, AccountStore.list(ctx).single())
+    }
+
+    @Test fun editCannotSilentlyChangeIncomingMailboxIdentity() {
+        val a = MailAccount("custom", "", "test@example.test", "test-password", "imap.example.test",
+            993, true, "smtp.example.test", 465, true, "mailbox-name", "outgoing-name")
+        AccountStore.save(ctx, a)
+        SoftKeys.setMode(ctx, "off")
+        val activity = Robolectric.buildActivity(SetupActivity::class.java, Intent(ctx, SetupActivity::class.java)
+            .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, a.id)).setup().get()
+        activity.findViewById<EditText>(R.id.imapUsername).setText("different-mailbox")
+        activity.connectionCheck = { error("Changing mailbox identity requires a separate account") }
+        activity.findViewById<Button>(R.id.saveButton).performClick()
+        idle()
+        assertEquals(ctx.getString(R.string.setup_new_account_for_changed_mailbox), status(activity))
+        assertEquals(a, AccountStore.get(ctx, a.id))
+    }
+
     private fun setup() = Robolectric.buildActivity(SetupActivity::class.java).apply {
         SoftKeys.setMode(ctx, "off")
     }.setup().also { c ->
+        // The IO handoff needs no real concurrency in this UI contract fixture.
+        c.get().commitAccount = { account, prior -> AccountRemoval.saveValidatedAccount(ctx, account, prior) }
         c.get().findViewById<Spinner>(R.id.providerSpinner).setSelection(0)
         c.get().findViewById<EditText>(R.id.email).setText("test@example.test")
         c.get().findViewById<EditText>(R.id.password).setText("fixture-secret")

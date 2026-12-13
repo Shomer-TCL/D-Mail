@@ -97,7 +97,7 @@ class ImapService(
 
     private fun <T> withStore(block: (javax.mail.Store) -> T): T {
         val store = session().getStore("imap")
-        store.connect(account.imapHost, account.email, account.password)
+        store.connect(account.imapHost, account.imapUsername, account.password)
         try {
             return block(store)
         } finally {
@@ -489,7 +489,7 @@ class ImapService(
         val current = com.shomer.email.security.AccountStore.get(context, account.id) ?: throw MailboxChanged()
         if (current.email != account.email || current.password != account.password ||
             current.imapHost != account.imapHost || current.imapPort != account.imapPort ||
-            current.imapSsl != account.imapSsl) throw MailboxChanged()
+            current.imapSsl != account.imapSsl || current.imapUsername != account.imapUsername) throw MailboxChanged()
     }
 
     private fun deleteExact(protocol: IMAPProtocol, uids: Collection<Long>) {

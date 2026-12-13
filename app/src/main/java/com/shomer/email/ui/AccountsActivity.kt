@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.doOnNextLayout
 import androidx.lifecycle.Lifecycle
@@ -112,7 +113,12 @@ class AccountsActivity : SoftKeyActivity() {
         val revision = ++reloadVersion
         counters?.cancel()
         val keyboard = navigationVersion
-        val accounts = AccountStore.list(this)
+        val accounts = runCatching { AccountStore.list(this) }.getOrElse {
+            rows.clear()
+            adapter.notifyDataSetChanged()
+            showUnavailable()
+            return
+        }
         if (accounts.isEmpty()) {
             startActivity(Intent(this, SetupActivity::class.java))
             finish()
@@ -153,7 +159,14 @@ class AccountsActivity : SoftKeyActivity() {
     }
 
     private fun open(account: MailAccount) {
-        if (AccountStore.get(this, account.id) == null) return
+        val live = runCatching { AccountStore.get(this, account.id) }.getOrElse {
+            showUnavailable()
+            return
+        }
+        if (live == null) {
+            reload()
+            return
+        }
         lastAccountFocus = account.id
         startActivity(
             Intent(this, MessageListActivity::class.java)
@@ -173,8 +186,8 @@ class AccountsActivity : SoftKeyActivity() {
             .setTitle(account.email)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> { AccountStore.move(this, account.id, -1); reload(account.id) }
-                    1 -> { AccountStore.move(this, account.id, +1); reload(account.id) }
+                    0 -> reorder(account.id, -1)
+                    1 -> reorder(account.id, +1)
                     2 -> startActivity(
                         Intent(this, SetupActivity::class.java)
                             .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, account.id)
@@ -185,15 +198,35 @@ class AccountsActivity : SoftKeyActivity() {
             .show()
     }
 
+    private fun showUnavailable() {
+        if (!isFinishing) Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+    }
+
+    private fun reorder(accountId: String, delta: Int) {
+        lifecycleScope.launch {
+            val reordered = withContext(Dispatchers.IO) {
+                runCatching { AccountStore.move(applicationContext, accountId, delta) }
+            }
+            if (!isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                if (reordered.isSuccess) reload(accountId)
+                else Toast.makeText(this@AccountsActivity, R.string.account_order_failed, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private var removalInProgress = false
 
     private fun requestRemoval(account: MailAccount) {
         if (removalInProgress) return
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setMessage(getString(R.string.confirm_remove_account, account.email))
             .setPositiveButton(R.string.remove_account_confirm) { _, _ -> removeIfNoUnsent(account.id) }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
     }
 
     private fun removeIfNoUnsent(id: String) {
@@ -202,8 +235,13 @@ class AccountsActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) { AccountRemoval.tryRemove(applicationContext, id) }
             removalInProgress = false
+            if (isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
             when (result) {
                 AccountRemoval.Result.Removed -> reload()
+                AccountRemoval.Result.CleanupPending -> {
+                    Toast.makeText(this@AccountsActivity, R.string.remove_account_cleanup_pending, Toast.LENGTH_LONG).show()
+                    reload()
+                }
                 AccountRemoval.Result.Failed -> AlertDialog.Builder(this@AccountsActivity)
                     .setMessage(R.string.remove_account_failed)
                     .setPositiveButton(android.R.string.ok, null).show()
