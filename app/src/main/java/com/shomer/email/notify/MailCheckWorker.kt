@@ -64,7 +64,7 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
                 return@withCurrentAccount false
             }
             fun current() = enabled(ctx, account) && db.mailboxUidValidity(account.id, "INBOX") == batch.uidValidity
-            Notifier.acceptBatch(ctx, account, ticket, batch, ::current) && batch.hasMore
+            Notifier.acceptBatch(ctx, account, ticket, batch, current = ::current) && batch.hasMore
         } == true
     }
 
