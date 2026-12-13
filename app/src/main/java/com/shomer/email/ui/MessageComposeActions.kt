@@ -19,14 +19,15 @@ internal object MessageComposeActions {
     fun needsFetch(source: MailDb.CachedMessage, replying: Boolean): Boolean =
         !source.bodyFetched || (replying && !source.hasReplyHeaders)
 
-    fun loadSource(context: Context, db: MailDb, account: MailAccount, source: MailDb.CachedMessage, replying: Boolean): MailDb.CachedMessage? {
+    fun loadSource(context: Context, db: MailDb, account: MailAccount, source: MailDb.CachedMessage,
+                   replying: Boolean, preferHeaders: Boolean = false): MailDb.CachedMessage? {
         if (source.accountId != account.id || source.uidValidity <= 0) return null
         if (db.mailboxUidValidity(account.id, source.folder) != source.uidValidity) return null
         val cached = db.message(account.id, source.folder, source.uid, source.uidValidity) ?: return null
         if (!cached.bodyTooLarge && !needsFetch(cached, replying)) return prepare(cached)
         val service = ImapService(account, source.folder, source.uidValidity)
         fun current() = db.message(account.id, source.folder, source.uid, source.uidValidity)
-        if (!cached.bodyTooLarge) {
+        if (!cached.bodyTooLarge && !preferHeaders) {
             try {
                 val full = service.fetchMessage(source.uid, markSeen = false) ?: return null
                 if (full.envelope.uid != source.uid || full.envelope.uidValidity != source.uidValidity) return null

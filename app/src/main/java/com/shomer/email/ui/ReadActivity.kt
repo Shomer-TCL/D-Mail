@@ -848,12 +848,13 @@ class ReadActivity : SoftKeyActivity() {
             lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && current()?.let {
                 it.uid == source.uid && it.uidValidity == source.uidValidity && it.folder == source.folder
             } == true
-        if (MessageComposeActions.needsFetch(source, replying))
+        val headersOnly = replying && bodyFailure == ReaderBodyFailure.TOO_LARGE
+        if (MessageComposeActions.needsFetch(source, replying) || headersOnly)
             Toast.makeText(this, R.string.read_prepare_compose, Toast.LENGTH_SHORT).show()
         composeReaderOwned = hasWindowFocus()
         composeJob = lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { MessageComposeActions.loadSource(this@ReadActivity, db, account, source, replying) }
+                runCatching { MessageComposeActions.loadSource(this@ReadActivity, db, account, source, replying, headersOnly) }
             }
             // The Reader Actions dialog may be relinquishing the window.
             val foreground = withTimeoutOrNull(750L) {

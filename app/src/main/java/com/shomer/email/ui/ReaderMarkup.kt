@@ -1,7 +1,7 @@
 package com.shomer.email.ui
 
 import com.shomer.email.mail.MailtoLink
-import org.jsoup.Jsoup
+import com.shomer.email.mail.MailText
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
@@ -92,7 +92,7 @@ internal object ReaderMarkup {
         if (!markup) {
             text(truncated, linkify = true)
         } else {
-            val root = Jsoup.parseBodyFragment(truncated).body()
+            val root = MailText.parsedBody(truncated)
             data class Frame(val node: Node, val insideAnchor: Boolean, val close: String? = null)
             val stack = ArrayDeque<Frame>()
             root.childNodes().asReversed().forEach { stack.addLast(Frame(it, false)) }
