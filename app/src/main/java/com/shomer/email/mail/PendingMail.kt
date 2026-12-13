@@ -116,6 +116,7 @@ object PendingMail {
 
     fun queue(ctx: Context, p: MailDb.Pending, composerToken: String?,
         expectedDraft: MailDb.Pending? = null): MailDb.Enqueued {
+        MailPartLimits.requireOutgoingCount(p.files.size)
         val saved = AccountRemoval.enqueue(ctx, p, composerToken, expectedDraft)
         // Scheduling is recoverable and must not turn a committed queue into a UI failure.
         runCatching { scheduleOutboxItem(ctx, saved.id) }

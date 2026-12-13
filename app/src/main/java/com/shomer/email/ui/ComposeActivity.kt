@@ -1,5 +1,6 @@
 package com.shomer.email.ui
 
+import android.content.ClipData
 import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
@@ -30,6 +31,7 @@ import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.ComposerDraftSave
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.MailPartLimits
 import com.shomer.email.mail.SmtpService
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.CoroutineStart
@@ -58,6 +60,7 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_NO_SIGNATURE = "noSignature"
         /** Reopen a saved draft (MailDb "drafts" row id). */
         const val EXTRA_DRAFT_ID = "draftId"
+        internal const val EXTRA_SHARE_FILES_SKIPPED = "shareFilesSkipped"
         internal const val EXTRA_RECOVERY_ID = "composerRecoveryId"
         private const val MAX_TOTAL_BYTES = ComposerDraftSave.MAX_BYTES
     }
@@ -120,8 +123,7 @@ class ComposeActivity : SoftKeyActivity() {
     ) { result ->
         val data = result.data ?: return@registerForActivityResult
         val clip = data.clipData
-        importUris(if (clip == null) listOfNotNull(data.data)
-            else (0 until minOf(clip.itemCount, 32)).mapNotNull { clip.getItemAt(it).uri })
+        if (clip == null) importUris(listOfNotNull(data.data)) else importClip(clip)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -405,6 +407,11 @@ class ComposeActivity : SoftKeyActivity() {
             Toast.makeText(this, R.string.compose_importing, Toast.LENGTH_SHORT).show()
             return false
         }
+        if (attached.size > MailPartLimits.MAX_DRAFT_ATTACHMENTS) {
+            Toast.makeText(this, getString(R.string.compose_remove_excess_attachments_fmt,
+                MailPartLimits.MAX_DRAFT_ATTACHMENTS), Toast.LENGTH_LONG).show()
+            return false
+        }
         if (attached.any { !it.file.isFile || !it.file.canRead() || it.file.length() != it.size }) {
             Toast.makeText(this, R.string.compose_missing_attachment, Toast.LENGTH_LONG).show()
             return false
@@ -423,6 +430,11 @@ class ComposeActivity : SoftKeyActivity() {
 
     private fun attachRecording(file: File, mime: String, name: String) {
         if (closed || editorBusy || importJob?.isActive == true) { file.delete(); return }
+        if (!MailPartLimits.canAddAttachment(attached.size)) {
+            file.delete()
+            reportSkippedAttachments(1)
+            return
+        }
         val size = file.length()
         if (attached.sumOf { it.size } + size > MAX_TOTAL_BYTES) {
             file.delete()
@@ -542,6 +554,7 @@ class ComposeActivity : SoftKeyActivity() {
                 try {
                     ComposerJournal(ctx).put(recovery)
                     MailDb.get(ctx).validateDraftForSend(message, expected)
+                    MailPartLimits.requireOutgoingCount(message.files.size)
                     var bytes = 0L
                     for (entry in message.files) {
                         val file = PendingMail.freezeAttachment(ctx, File(entry.path))
@@ -704,15 +717,42 @@ class ComposeActivity : SoftKeyActivity() {
         intent.getStringExtra(Intent.EXTRA_TEXT)?.let { shared ->
             if (bodyField.text.isNullOrBlank()) bodyField.setText(shared)
         }
-        val clip = intent.clipData ?: return
-        importUris((0 until minOf(clip.itemCount, 32)).mapNotNull { clip.getItemAt(it).uri })
+        val skipped = intent.getIntExtra(EXTRA_SHARE_FILES_SKIPPED, 0).coerceAtLeast(0)
+        val clip = intent.clipData
+        if (clip == null) reportSkippedAttachments(skipped) else importClip(clip, skipped)
     }
 
-    private fun importUris(uris: List<Uri>) {
-        if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || uris.isEmpty() || importJob?.isActive == true) return
-        val safe = uris.distinct().filter { it.scheme == "content" }.take(32)
+    private fun importClip(clip: ClipData, skipped: Int = 0) {
+        val inspect = minOf(clip.itemCount, MailPartLimits.MAX_FILES_PER_PICK)
+        importUris((0 until inspect).mapNotNull { clip.getItemAt(it).uri },
+            skipped + (clip.itemCount - inspect))
+    }
+
+    private fun reportSkippedAttachments(skipped: Int) {
+        if (skipped <= 0 || closed || isFinishing) return
+        val message = resources.getQuantityString(R.plurals.compose_files_skipped, skipped, skipped,
+            MailPartLimits.MAX_FILES_PER_PICK, MailPartLimits.MAX_DRAFT_ATTACHMENTS)
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun importUris(uris: List<Uri>, alreadySkipped: Int = 0) {
+        if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true) return
+        val candidates = uris.distinct().filter { it.scheme == "content" }
+        val safe = candidates.take(MailPartLimits.MAX_FILES_PER_PICK)
+        var skipped = alreadySkipped + (candidates.size - safe.size)
+        if (safe.isEmpty()) { reportSkippedAttachments(skipped); return }
+        if (!MailPartLimits.canAddAttachment(attached.size)) {
+            reportSkippedAttachments(skipped + safe.size)
+            return
+        }
         importJob = lifecycleScope.launch {
-            for (uri in safe) {
+            for ((index, uri) in safe.withIndex()) {
+                // Import and voice completion are serialized on the main thread; only
+                // successful copies consume a slot. No reads once the draft is full.
+                if (!MailPartLimits.canAddAttachment(attached.size)) {
+                    skipped += safe.size - index
+                    break
+                }
                 val budget = MAX_TOTAL_BYTES - attached.sumOf { it.size }
                 try {
                     val imported = withContext(Dispatchers.IO) {
@@ -746,12 +786,18 @@ class ComposeActivity : SoftKeyActivity() {
                     Toast.makeText(this@ComposeActivity, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show()
                 }
             }
+            reportSkippedAttachments(skipped)
         }
     }
 
     /** Pick where to pick from: the system picker, or any installed file app. */
     private fun attachSourceDialog() {
         if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true) return
+        if (!MailPartLimits.canAddAttachment(attached.size)) {
+            Toast.makeText(this, getString(R.string.compose_attachment_limit_fmt,
+                MailPartLimits.MAX_DRAFT_ATTACHMENTS), Toast.LENGTH_LONG).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.attach_source_title)
             .setItems(

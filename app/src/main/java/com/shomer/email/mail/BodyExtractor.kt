@@ -27,7 +27,6 @@ object BodyExtractor {
     // Keep both alternatives together well below SQLite's CursorWindow and avoid
     // reading an entire decoded part into JavaMail's text content handler.
     const val MAX_BODY_BYTES = 256 * 1024
-    private const val MAX_PARTS = 128
     private const val MAX_DEPTH = 12
     class LimitExceeded : IOException("Message exceeds the reader limit")
 
@@ -114,7 +113,7 @@ object BodyExtractor {
      * Blocked-part numbering is identical in every mode by construction.
      */
     private fun traverse(part: Part, out: Extracted?, seekIndex: Int, seekCid: String?, walk: Walk, depth: Int): Part? {
-        if (depth > MAX_DEPTH || ++walk.visited > MAX_PARTS) throw LimitExceeded()
+        if (depth > MAX_DEPTH || ++walk.visited > MailPartLimits.MAX_READER_PARTS) throw LimitExceeded()
         val disposition = part.disposition
         val filename = part.fileName
         // Some senders omit Content-Disposition and set only a filename.

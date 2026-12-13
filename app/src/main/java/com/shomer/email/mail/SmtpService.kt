@@ -111,6 +111,7 @@ class SmtpService(private val account: MailAccount) {
         inReplyTo: String = "",
         references: String = ""
     ): MimeMessage {
+        MailPartLimits.requireOutgoingCount(attachments.size)
         val msg = MimeMessage(session())
         // The account's display name is for the APP's UI only. Outgoing mail
         // uses the bare address: a From name that doesn't match the provider's
