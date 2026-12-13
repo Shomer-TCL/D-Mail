@@ -153,7 +153,7 @@ class MessageListActivity : SoftKeyActivity() {
         if (loaded == null) {
             if (intent.hasExtra(EXTRA_ACCOUNT_ID)) {
                 Toast.makeText(this, R.string.inbox_account_removed, Toast.LENGTH_LONG).show()
-                explicitAccount?.let { com.shomer.email.notify.Notifier.cancelAccount(this, it) }
+                explicitAccount?.let { runCatching { Notifier.cancelAccount(this, it) } }
             } else startActivity(Intent(this, SetupActivity::class.java))
             finish()
             return
