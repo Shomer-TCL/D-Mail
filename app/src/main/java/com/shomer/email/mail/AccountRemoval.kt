@@ -64,7 +64,7 @@ internal object AccountRemoval {
         val db = MailDb.get(context)
         val (drafts, outbox) = db.unsentCounts(id)
         // A transactionally finished journal record is only a stale recovery copy.
-        val recovered = ComposerJournal(context).list(id).count { !db.hasFinishedComposer(it.key) }
+        val recovered = ComposerJournal(context).entries(id).count { !db.hasFinishedComposer(it.key) }
         val openComposers = composers.values.count { it == id }
         val blockers = Result.Blocked(drafts, outbox, recovered,
             if (openComposers == 0 && ComposerDraftSave.hasActiveSave(id)) 1 else openComposers,

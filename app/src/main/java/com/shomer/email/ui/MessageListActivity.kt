@@ -816,20 +816,20 @@ class MessageListActivity : SoftKeyActivity() {
         if (::account.isInitialized) account.id else null
     }
 
-    private fun recoverableDrafts(): List<ComposerJournal.Edit> =
-        ComposerJournal(this).list(account.id).filter { !db.hasFinishedComposer(it.key) }
-
     private fun draftsList(before: Pair<Long, Long>? = null, recoveryOffset: Int = 0) {
+        val activeAccount = account
         val request = ++pendingDraftRequest
         lifecycleScope.launch {
             val (draftPage, recent) = withContext(Dispatchers.IO) {
-                val drafts = db.pendingLabels(PendingMail.DRAFTS, account.id, pendingPageSize + 1, before)
-                val recovery = if (before == null) recoverableDrafts().drop(recoveryOffset).take(pendingPageSize + 1)
+                val drafts = db.pendingLabels(PendingMail.DRAFTS, activeAccount.id, pendingPageSize + 1, before)
+                val recovery = if (before == null) ComposerJournal(this@MessageListActivity).entries(activeAccount.id)
+                    .filterNot { db.hasFinishedComposer(it.key) }.drop(recoveryOffset).take(pendingPageSize + 1).toList()
                     else emptyList()
                 drafts to recovery
             }
-            if (request != pendingDraftRequest || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-                isFinishing || !hasWindowFocus()) return@launch
+            repeat(8) { if (request == pendingDraftRequest && !hasWindowFocus()) delay(25) }
+            if (request != pendingDraftRequest || account != activeAccount ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing || !hasWindowFocus()) return@launch
             if (draftPage.isEmpty() && recent.isEmpty()) {
                 Toast.makeText(this@MessageListActivity, R.string.drafts_none, Toast.LENGTH_LONG).show()
                 return@launch

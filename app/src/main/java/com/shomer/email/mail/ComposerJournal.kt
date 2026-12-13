@@ -155,9 +155,11 @@ internal class ComposerJournal(context: Context) {
             f.optInt("sharedCursor", 0).coerceIn(0, MailPartLimits.MAX_FILES_PER_PICK))
     }.getOrNull()
 
-    fun list(accountId: String): List<Edit> = root.listFiles().orEmpty()
-        .sortedByDescending { File(it, "draft.json").lastModified() }
+    fun entries(accountId: String): Sequence<Edit> = root.listFiles().orEmpty()
+        .sortedByDescending { File(it, "draft.json").lastModified() }.asSequence()
         .mapNotNull { get(it.name) }.filter { it.draft.accountId == accountId }
+
+    fun list(accountId: String): List<Edit> = entries(accountId).toList()
 
     fun stage(key: String): File {
         val target = dir(key)
