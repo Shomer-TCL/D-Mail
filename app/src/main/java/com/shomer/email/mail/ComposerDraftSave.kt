@@ -51,6 +51,7 @@ internal object ComposerDraftSave {
         try {
             if (MailDb.get(ctx).hasFinishedComposer(edit.key)) return Outcome.Failed
             // Persist text and references before reading possibly large attachments.
+            journal.awaitWrites()
             journal.put(edit)
             val source = edit.draft
             val prefix = "draft-save-${edit.key}-"

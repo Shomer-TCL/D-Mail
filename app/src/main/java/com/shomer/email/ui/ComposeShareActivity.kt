@@ -26,9 +26,28 @@ class ComposeShareActivity : AppCompatActivity() {
             }
         }.getOrNull()
         if (handoff == null) { finish(); return }
-        val accounts = AccountStore.list(this)
+        fun reportAccountFailure() {
+            android.widget.Toast.makeText(this, R.string.account_store_unavailable,
+                android.widget.Toast.LENGTH_LONG).show()
+            finish()
+        }
+        val accounts = try { AccountStore.list(this) } catch (_: AccountStore.Unavailable) {
+            reportAccountFailure()
+            return
+        }
         fun open(id: String) {
-            if (isFinishing || AccountStore.get(this, id) == null) { finish(); return }
+            if (isFinishing) return
+            try {
+                if (AccountStore.get(this, id) == null) {
+                    android.widget.Toast.makeText(this, R.string.compose_account_unavailable,
+                        android.widget.Toast.LENGTH_LONG).show()
+                    finish()
+                    return
+                }
+            } catch (_: AccountStore.Unavailable) {
+                reportAccountFailure()
+                return
+            }
             runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }
             finish()
         }

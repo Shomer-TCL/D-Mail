@@ -55,7 +55,7 @@ object PendingMail {
         val d = dir(ctx).canonicalPath
         p.files.forEach { pf ->
             val f = File(pf.path)
-            if (f.parentFile?.canonicalPath == d) f.delete()
+            if (f.parentFile?.canonicalPath == d) ComposerJournal.deletePendingFile(f)
         }
     }
 

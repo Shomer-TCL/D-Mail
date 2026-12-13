@@ -4,6 +4,10 @@ import android.content.Context
 import android.util.AtomicFile
 import com.shomer.email.db.MailDb
 import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -14,13 +18,61 @@ import org.json.JSONObject
 /** Private restart recovery; never mutates the already-saved IMAP draft. */
 internal class ComposerJournal(context: Context) {
     private val root = File(context.filesDir, "composer-journal")
-    data class Edit(val key: String, val baseline: String, val draft: MailDb.Pending, val sourceRevision: Long? = null)
+    data class Edit(val key: String, val baseline: String, val draft: MailDb.Pending, val sourceRevision: Long? = null,
+        val sharedCursor: Int = 0)
+
+    /** Only one live editor may claim this recovery token; rotations release ownership. */
+    fun claim(key: String, owner: Any): Boolean = editors.putIfAbsent(dir(key).path, owner) == null
+    fun release(key: String, owner: Any) { editors.remove(dir(key).path, owner) }
+
+    fun enqueue(edit: Edit, strict: Boolean = false): CompletableDeferred<Boolean> {
+        val key = dir(edit.key).path
+        latest[key] = edit
+        val result = CompletableDeferred<Boolean>()
+        writes.execute {
+            val committed = !strict && latest[key] !== edit || runCatching { put(edit) }.isSuccess
+            latest.remove(key, edit)
+            result.complete(committed)
+        }
+        return result
+    }
+
+    fun retire(key: String) {
+        val path = dir(key).path
+        latest.remove(path)
+        writes.execute { remove(key) }
+    }
+
+    fun awaitWrites() = writes.submit {}.get()
+
+    /** Pin only while an editor is making its own immutable recovery copies. */
+    class PendingLease internal constructor(internal val paths: List<String>) : AutoCloseable {
+        private var closed = false
+        override fun close() = synchronized(pins) {
+            if (closed) return@synchronized
+            closed = true
+            for (path in paths) {
+                val n = (pins[path] ?: 1) - 1
+                if (n == 0) {
+                    pins.remove(path)
+                    if (deferredDeletes.remove(path)) runCatching { File(path).delete() }
+                } else pins[path] = n
+            }
+        }
+    }
+
+    fun pinPending(files: List<MailDb.PendingFile>): PendingLease = synchronized(pins) {
+        val paths = files.mapNotNull { runCatching { File(it.path).canonicalPath }.getOrNull() }.distinct()
+        for (path in paths) pins[path] = (pins[path] ?: 0) + 1
+        PendingLease(paths)
+    }
+
     private fun dir(key: String): File {
         require(KEY.matches(key))
         return File(root, key)
     }
 
-    fun put(edit: Edit) {
+    fun put(edit: Edit) = synchronized(diskLock) {
         val target = AtomicFile(File(dir(edit.key), "draft.json"))
         val p = edit.draft
         val files = JSONArray().apply {
@@ -29,18 +81,26 @@ internal class ComposerJournal(context: Context) {
         val raw = JSONObject().put("id", p.id).put("account", p.accountId).put("baseline", edit.baseline)
             .put("to", p.to).put("cc", p.cc).put("subject", p.subject).put("body", p.body)
             .put("inReplyTo", p.inReplyTo).put("refs", p.refs).put("files", files)
+            .put("sharedCursor", edit.sharedCursor)
         edit.sourceRevision?.let { raw.put("sourceRevision", it) }
         val stream = target.startWrite()
         try {
             stream.write(raw.toString().toByteArray(Charsets.UTF_8))
             target.finishWrite(stream)
+            runCatching { collectUnreferenced(edit.key, edit.draft.files) }
         } catch (e: Exception) {
             target.failWrite(stream)
             throw e
         }
     }
 
-    fun get(key: String): Edit? = runCatching {
+    fun get(key: String): Edit? {
+        if (!KEY.matches(key)) return null
+        val path = dir(key).path
+        return latest[path] ?: synchronized(diskLock) { latest[path] ?: read(key) }
+    }
+
+    private fun read(key: String): Edit? = runCatching {
         val f = JSONObject(AtomicFile(File(dir(key), "draft.json")).readFully().toString(Charsets.UTF_8))
         val a = f.getJSONArray("files")
         Edit(key, f.getString("baseline"), MailDb.Pending(
@@ -50,7 +110,8 @@ internal class ComposerJournal(context: Context) {
             files = (0 until a.length()).map {
                 val row = a.getJSONObject(it)
                 MailDb.PendingFile(row.getString("path"), row.getString("name"), row.getString("mime"))
-            }), f.optLong("sourceRevision", -1L).takeIf { it > 0L })
+            }), f.optLong("sourceRevision", -1L).takeIf { it > 0L },
+            f.optInt("sharedCursor", 0).coerceIn(0, MailPartLimits.MAX_FILES_PER_PICK))
     }.getOrNull()
 
     fun list(accountId: String): List<Edit> = root.listFiles().orEmpty()
@@ -63,7 +124,79 @@ internal class ComposerJournal(context: Context) {
         return File.createTempFile("attachment-", ".part", target)
     }
 
-    fun remove(key: String) { dir(key).deleteRecursively() }
+    fun owns(key: String, file: File): Boolean = runCatching {
+        file.canonicalFile.parentFile == dir(key).canonicalFile && file.name.startsWith("attachment-") &&
+            file.name.endsWith(".part")
+    }.getOrDefault(false)
+
+    /**
+     * Keep only durable references and in-flight files. On process start, every unreferenced
+     * private stage in a valid journal is reclaimable; do not touch unreadable or unknown data.
+     */
+    private fun collectUnreferenced(key: String, files: List<MailDb.PendingFile>) {
+        val keep = files.mapTo(hashSetOf()) { File(it.path).absolutePath }
+        dir(key).listFiles().orEmpty().filter { owns(key, it) && it.absolutePath !in keep &&
+            it.absolutePath !in staging }.forEach { runCatching { it.delete() } }
+    }
+
+    fun copyAttachment(key: String, budget: Long, input: () -> InputStream, checkActive: () -> Unit): File =
+        synchronized(spoolLock) {
+            val allowed = synchronized(diskLock) {
+                root.listFiles().orEmpty().filter { KEY.matches(it.name) }.forEach { candidate ->
+                    val record = read(candidate.name)
+                    if (record != null) {
+                        collectUnreferenced(candidate.name, record.draft.files)
+                    } else if (candidate.listFiles().orEmpty().none { it.name.startsWith("draft.json") } &&
+                        candidate.lastModified() < System.currentTimeMillis() - ORPHAN_AGE_MS) {
+                        candidate.listFiles().orEmpty().filter { owns(candidate.name, it) &&
+                            it.absolutePath !in staging }.forEach { runCatching { it.delete() } }
+                    }
+                }
+                var stored = 0L
+                var count = 0
+                root.listFiles().orEmpty().filter { KEY.matches(it.name) }.forEach { candidate ->
+                    candidate.listFiles().orEmpty().filter { owns(candidate.name, it) }.forEach {
+                        stored += it.length()
+                        ++count
+                    }
+                }
+                if (count >= MAX_SPOOL_FILES || stored >= MAX_SPOOL_BYTES) throw StorageFull()
+                if (budget < 0) throw TooLarge()
+                minOf(budget, MAX_SPOOL_BYTES - stored)
+            }
+            checkActive()
+            val target = synchronized(diskLock) {
+                stage(key).also { staging.add(it.absolutePath) }
+            }
+            try {
+                input().use { stream ->
+                    FileOutputStream(target).use { output ->
+                        copy(stream, output, allowed, checkActive)
+                        checkActive()
+                        output.fd.sync()
+                    }
+                }
+                target
+            } catch (e: Throwable) {
+                finishStage(key, target)
+                if (e is TooLarge && allowed < budget) throw StorageFull()
+                throw e
+            }
+        }
+
+    fun finishStage(key: String, file: File) = synchronized(diskLock) {
+        staging.remove(file.absolutePath)
+        val record = read(key)
+        val definitelyUnreferenced = if (record != null) record.draft.files.none { it.path == file.path }
+            else dir(key).listFiles().orEmpty().none { it.name.startsWith("draft.json") }
+        if (owns(key, file) && definitelyUnreferenced) file.delete()
+        Unit
+    }
+
+    fun remove(key: String) = synchronized(diskLock) {
+        dir(key).deleteRecursively()
+        Unit
+    }
 
     /** Account removal never deletes a non-completed or another account's recovery. */
     fun clearCompletedAccount(accountId: String, finished: (String) -> Boolean) {
@@ -74,9 +207,31 @@ internal class ComposerJournal(context: Context) {
     }
 
     class TooLarge : IOException()
+    class StorageFull : IOException()
 
     companion object {
         private val KEY = Regex("[a-f0-9-]{36}")
+        private const val MAX_SPOOL_FILES = 1024
+        private const val MAX_SPOOL_BYTES = 128L * 1024 * 1024
+        private const val ORPHAN_AGE_MS = 24L * 60 * 60 * 1000
+        private val writes = Executors.newSingleThreadExecutor { command ->
+            Thread(command, "DMail-composer-journal").apply { isDaemon = true }
+        }
+        private val diskLock = Any()
+        private val spoolLock = Any()
+        private val latest = ConcurrentHashMap<String, Edit>()
+        private val editors = ConcurrentHashMap<String, Any>()
+        private val staging = hashSetOf<String>()
+        private val pins = hashMapOf<String, Int>()
+        private val deferredDeletes = hashSetOf<String>()
+
+        fun <T> withPendingFiles(block: () -> T): T = synchronized(pins) { block() }
+
+        fun deletePendingFile(file: File) = synchronized(pins) {
+            val path = file.canonicalPath
+            if ((pins[path] ?: 0) > 0) deferredDeletes.add(path) else file.delete()
+            Unit
+        }
         fun newKey(): String = UUID.randomUUID().toString()
 
         /** Bound actual bytes, rather than trusting a provider's reported size. */

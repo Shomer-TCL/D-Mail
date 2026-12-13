@@ -43,6 +43,7 @@ class ComposerJournalTest {
         body.setText("Recover this text")
         body.setSelection(4)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+        ComposerJournal(ctx).awaitWrites()
         assertEquals("Recover this text", ComposerJournal(ctx).list(acct.id).single().draft.body)
         assertTrue(MailDb.get(ctx).pendingList(PendingMail.DRAFTS, acct.id).isEmpty())
         val saved = Bundle()
@@ -68,6 +69,43 @@ class ComposerJournalTest {
         assertNull(journal.get(key))
         assertFalse(staged.exists())
         assertEquals("old attachment", real.readText())
+    }
+
+    @Test fun competingEditorsOwnIndependentCopiesAndOnlyDurablyDetachedStagesAreReclaimed() {
+        val journal = ComposerJournal(ctx)
+        val real = File(PendingMail.dir(ctx), "shared.txt").apply { writeText("the saved bytes") }
+        val source = MailDb.PendingFile(real.path, real.name, "text/plain")
+        val one = ComposerJournal.newKey()
+        val two = ComposerJournal.newKey()
+        val firstOwner = Any()
+        assertTrue(journal.claim(one, firstOwner))
+        assertFalse(journal.claim(one, Any()))
+        val a = journal.pinPending(listOf(source))
+        val b = journal.pinPending(listOf(source))
+        ComposerJournal.deletePendingFile(real)
+        a.close()
+        assertTrue(real.isFile)
+        fun make(key: String): Pair<File, ComposerJournal.Edit> {
+            val copy = journal.copyAttachment(key, 1024, { real.inputStream() }) {}
+            val pending = MailDb.Pending(accountId = "two-editors", to = "", cc = "", subject = "", body = "",
+                files = listOf(source.copy(path = copy.path)))
+            val edit = ComposerJournal.Edit(key, "base", pending)
+            journal.put(edit)
+            journal.finishStage(key, copy)
+            return copy to edit
+        }
+        val (first, firstRecord) = make(one)
+        val (second, _) = make(two)
+        b.close()
+        assertFalse(real.exists())
+        assertNotEquals(first.path, second.path)
+        assertEquals("the saved bytes", first.readText())
+        assertEquals("the saved bytes", second.readText())
+        journal.put(firstRecord.copy(draft = firstRecord.draft.copy(files = emptyList())))
+        assertFalse(first.exists())
+        assertEquals("the saved bytes", second.readText())
+        journal.release(one, firstOwner)
+        assertTrue(journal.claim(one, Any()))
     }
 
     @Test fun copyChecksActualByteCountAndCancels() {
@@ -101,6 +139,25 @@ class ComposerJournalTest {
         assertTrue(db.pendingList(PendingMail.OUTBOX, acct.id).isEmpty())
         assertNotNull(db.pending(PendingMail.DRAFTS, id))
         editor.pause().stop().destroy()
+    }
+
+    @Test fun sharedBodyAndAccountSignatureAppearTogetherAfterRecreation() {
+        assumeTrue(FlavorConfig.ATTACHMENTS)
+        val acct = MailAccount("share-signature", "", "share@example.test", "unset",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        AccountStore.save(ctx, acct)
+        Settings.setSignature(ctx, acct.id, "Chosen sender's signature")
+        val incoming = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, "Shared text")
+        val intent = checkNotNull(ComposeShareActivity.sanitise(ctx, incoming) { false })
+            .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, acct.id)
+        val first = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+        val expected = "Shared text\n\n-- \nChosen sender's signature"
+        assertEquals(expected, first.get().findViewById<EditText>(R.id.composeBody).text.toString())
+        val state = Bundle()
+        first.pause().saveInstanceState(state).stop().destroy()
+        val second = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(state)
+        assertEquals(expected, second.get().findViewById<EditText>(R.id.composeBody).text.toString())
+        second.destroy()
     }
 
     @Test fun externalShareOnlyPassesExplicitTextAndVerifiedReadGrants() {

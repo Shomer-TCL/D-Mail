@@ -219,6 +219,11 @@
     <string name="compose_attach">Attach</string>
     <string name="compose_attached_fmt">📎 %1$d attached: %2$s</string>
     <string name="compose_remove_title">Remove attachment</string>
+    <string name="compose_saved_too_large">This saved draft is too large to open safely. It has not been changed.</string>
+    <string name="compose_text_limit">The message or its addresses are too long. Shorten them before saving or sending.</string>
+    <string name="compose_attachment_storage_full">Draft attachment storage is full. Clear unused draft attachments and try again.</string>
+    <string name="compose_recovery_already_open">This recovered draft is already open.</string>
+    <string name="compose_attachment_copy_failed">Could not make private working copies of the draft files. Free space and try reopening it.</string>
     <string name="compose_share_account">Choose the sending account</string>
     <string name="compose_share_text_truncated">Shared text was shortened. Review it before sending.</string>
     <plurals name="compose_files_skipped">
