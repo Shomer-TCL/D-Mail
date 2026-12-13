@@ -8,6 +8,7 @@ import com.shomer.email.mail.PendingTextBudget
 import com.shomer.email.mail.SentCopy
 import com.shomer.email.mail.SmtpRoute
 import com.shomer.email.mail.chooseDraftFolder
+import com.shomer.email.mail.chooseSentFolder
 import com.shomer.email.security.AccountStore
 import org.junit.Assert.*
 import org.junit.Test
@@ -114,5 +115,13 @@ class PendingRecoveryPolicyTest {
         assertNull(chooseDraftFolder(emptyList(), listOf("Drafts", "INBOX/Drafts")))
         assertNull(chooseDraftFolder(listOf("Drafts", "Alternate"), listOf("Drafts")))
         assertEquals("Mailbox/Drafts", chooseDraftFolder(listOf("Mailbox/Drafts"), listOf("Drafts")))
+    }
+
+    @Test fun sendCopyCannotSelectAnAmbiguousOrSharedFolderByBasename() {
+        assertNull(chooseSentFolder(emptyList(), listOf("Shared/Sent", "Team Sent")))
+        assertNull(chooseSentFolder(emptyList(), listOf("Sent", "INBOX.Sent")))
+        assertNull(chooseSentFolder(listOf("Sent", "Another/Sent"), listOf("Sent")))
+        assertEquals("Sent Items", chooseSentFolder(emptyList(), listOf("Shared/Sent", "Sent Items")))
+        assertEquals("Localized Sent", chooseSentFolder(listOf("Localized Sent"), listOf("Shared/Sent")))
     }
 }

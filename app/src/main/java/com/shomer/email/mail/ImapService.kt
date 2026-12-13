@@ -712,15 +712,13 @@ class ImapService(
     }
 
     private fun findSentFolder(store: javax.mail.Store): String? {
-        val all = store.defaultFolder.list("*")
-            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
-        all.firstOrNull { f ->
+        val all = store.defaultFolder.list("*").asSequence()
+            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 && it.fullName.length in 1..512 }
+            .toList()
+        val marked = all.filter { f ->
             (f as? IMAPFolder)?.attributes?.any { it.equals("\\Sent", true) } == true
-        }?.let { return it.fullName }
-        val known = listOf("Sent", "Sent Items", "Sent Mail", "[Gmail]/Sent Mail", "INBOX.Sent", "INBOX/Sent", "Sent Messages")
-        for (k in known) all.firstOrNull { it.fullName.equals(k, true) }?.let { return it.fullName }
-        for (k in known) all.firstOrNull { it.name.equals(k, true) }?.let { return it.fullName }
-        return null
+        }.map { it.fullName }
+        return chooseSentFolder(marked, all.map { it.fullName })
     }
 
     fun findTrashFolder(): String? = withStore { store ->
@@ -736,6 +734,15 @@ internal fun chooseDraftFolder(specialUse: List<String>, names: List<String>): S
     val special = specialUse.distinct()
     if (special.isNotEmpty()) return special.singleOrNull()
     val exact = setOf("drafts", "draft", "inbox.drafts", "inbox/drafts", "[gmail]/drafts", "[google mail]/drafts")
+    return names.distinct().filter { it.lowercase(java.util.Locale.ROOT) in exact }.singleOrNull()
+}
+
+/** A local Sent copy must not be filed into an inferred shared mailbox. */
+internal fun chooseSentFolder(specialUse: List<String>, names: List<String>): String? {
+    val special = specialUse.distinct()
+    if (special.isNotEmpty()) return special.singleOrNull()
+    val exact = setOf("sent", "sent items", "sent mail", "[gmail]/sent mail", "[google mail]/sent mail",
+        "inbox.sent", "inbox/sent", "sent messages")
     return names.distinct().filter { it.lowercase(java.util.Locale.ROOT) in exact }.singleOrNull()
 }
 
