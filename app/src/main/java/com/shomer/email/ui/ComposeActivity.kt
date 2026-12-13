@@ -102,6 +102,15 @@ class ComposeActivity : SoftKeyActivity() {
     private class ContactRequest(val field: EditText, val text: String)
     private var contactRequest: ContactRequest? = null
     private var contactLookupJob: Job? = null
+    private data class ContactPermissionRequest(val fieldId: Int, val fieldState: String, val title: String)
+    private var permissionContact: ContactPermissionRequest? = null
+    private var permissionContactResult: Boolean? = null
+    private val contactPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (permissionContact != null) {
+            permissionContactResult = granted
+            continueContactPermission()
+        }
+    }
     private var contactDialog: AlertDialog? = null
     internal var loadContactEmails: suspend () -> List<ContactEmails.Entry> = {
         withContext(Dispatchers.IO) { ContactEmails.all(this@ComposeActivity) }
@@ -251,7 +260,17 @@ class ComposeActivity : SoftKeyActivity() {
             }
             handleShareIntent()
         }
-        savedInstanceState?.let(::restoreSelection)
+        savedInstanceState?.let { state ->
+            restoreSelection(state)
+            val fieldId = state.getInt("contactPermissionField", View.NO_ID)
+            val digest = state.getString("contactPermissionState")
+            val title = state.getString("contactPermissionTitle")
+            if (fieldId in setOf(R.id.composeTo, R.id.composeCc) && digest != null && title != null) {
+                permissionContact = ContactPermissionRequest(fieldId, digest, title)
+                if (state.containsKey("contactPermissionResult"))
+                    permissionContactResult = state.getBoolean("contactPermissionResult")
+            }
+        }
 
         window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
             if (old !== new) cancelContactLookup()
@@ -341,6 +360,12 @@ class ComposeActivity : SoftKeyActivity() {
         // The picker itself takes window focus, so only cancel lookups here.
         if (!hasFocus) cancelContactLookup()
         if (!hasFocus && FlavorConfig.ATTACHMENTS) holdToRecord.cancel()
+        if (hasFocus) continueContactPermission()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        continueContactPermission()
     }
 
     override fun onPause() {
@@ -369,6 +394,12 @@ class ComposeActivity : SoftKeyActivity() {
             outState.putString(EXTRA_RECOVERY_ID, recoveryId)
             outState.putInt("focus", currentFocus?.id ?: View.NO_ID)
             fields.forEach { outState.putIntArray("selection:${it.id}", intArrayOf(it.selectionStart, it.selectionEnd)) }
+            permissionContact?.let {
+                outState.putInt("contactPermissionField", it.fieldId)
+                outState.putString("contactPermissionState", it.fieldState)
+                outState.putString("contactPermissionTitle", it.title)
+                permissionContactResult?.let { granted -> outState.putBoolean("contactPermissionResult", granted) }
+            }
         }
         super.onSaveInstanceState(outState)
     }
@@ -658,13 +689,42 @@ class ComposeActivity : SoftKeyActivity() {
         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
         !editorBusy && sendConfirmation == null && draftSaveDialog == null && importJob?.isActive != true
 
+    private fun continueContactPermission() {
+        val pending = permissionContact ?: return
+        val granted = permissionContactResult ?: return
+        if (!hasWindowFocus() || !::bodyField.isInitialized || !canUseContactPicker()) return
+        permissionContact = null
+        permissionContactResult = null
+        val field = findViewById<EditText>(pending.fieldId) ?: return
+        if (!field.isEnabled || editorFingerprint(listOf(field.text.toString())) != pending.fieldState) return
+        if (granted && ContactEmails.hasPermission(this)) {
+            pickContact(field, pending.title)
+        } else if (shouldShowRequestPermissionRationale(android.Manifest.permission.READ_CONTACTS)) {
+            Toast.makeText(this, R.string.contacts_need_permission, Toast.LENGTH_LONG).show()
+        } else {
+            val dialog = AlertDialog.Builder(this)
+                .setMessage(R.string.contacts_permission_settings)
+                .setPositiveButton(R.string.contacts_permission_open_settings) { _, _ ->
+                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null))) }
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+            dialog.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                isFocusableInTouchMode = true
+                requestFocus()
+            }
+        }
+    }
+
     /** The exact field and unedited recipient list are bound to this request. */
     private fun pickContact(field: EditText, title: String) {
         if (!canUseContactPicker() || contactDialog != null || !hasWindowFocus()) return
         cancelContactLookup()
         if (!ContactEmails.hasPermission(this)) {
-            requestPermissions(arrayOf(android.Manifest.permission.READ_CONTACTS), 73)
-            Toast.makeText(this, R.string.contacts_need_permission, Toast.LENGTH_LONG).show()
+            if (permissionContact != null) return
+            permissionContact = ContactPermissionRequest(field.id, editorFingerprint(listOf(field.text.toString())), title)
+            permissionContactResult = null
+            contactPermission.launch(android.Manifest.permission.READ_CONTACTS)
             return
         }
         val request = ContactRequest(field, field.text.toString())
