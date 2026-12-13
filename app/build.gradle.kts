@@ -105,6 +105,11 @@ dependencies {
     implementation("com.sun.mail:android-mail:1.6.7")
     implementation("com.sun.mail:android-activation:1.6.7")
 
+    // Parse reader HTML without loading network resources, then emit only our own markup.
+    implementation("org.jsoup:jsoup:1.18.3")
+    // Route remote raster fetching through a DNS policy applied to the actual connection.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.13")
 }

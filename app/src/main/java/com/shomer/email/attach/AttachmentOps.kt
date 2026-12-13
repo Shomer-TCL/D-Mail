@@ -10,6 +10,8 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.shomer.email.FlavorConfig
 import com.shomer.email.mail.BodyExtractor
+import com.shomer.email.mail.AttachmentMetadata
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -46,14 +48,16 @@ object AttachmentOps {
         }.getOrDefault(emptyList())
     }
 
-    fun sanitize(name: String): String =
-        name.replace(Regex("""[/\\:*?"<>|]"""), "_").take(120).ifBlank { "attachment" }
+    fun sanitize(name: String): String = AttachmentMetadata.name(name)
+
+    fun clearAccountCache(context: Context, account: String) = AttachmentCache.clearAccount(context.cacheDir, account)
 
     fun cacheFile(
         context: Context, account: String, folder: String, validity: Long, uid: Long, part: Int, name: String
     ): File {
+        val key = AttachmentCache.accountKey(account)
         val identity = AttachmentCache.identity(account, folder, validity, uid, part)
-        return File(context.cacheDir, "attachments/v2/$identity/${sanitize(name)}")
+        return File(context.cacheDir, "attachments/v3/$key/$identity/${sanitize(name)}")
     }
 
     fun sizeLabel(bytes: Int): String = when {
@@ -67,9 +71,10 @@ object AttachmentOps {
     fun open(context: Context, file: File, mime: String): Boolean {
         require(FlavorConfig.ATTACHMENTS)
         return runCatching {
+            check(file.isFile && file.canRead())
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
+                setDataAndType(uri, AttachmentMetadata.type(mime))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(intent, file.name))
@@ -78,14 +83,16 @@ object AttachmentOps {
     }
 
     /** Copy to the device Downloads collection. Returns a human-readable location, or null. */
-    fun saveToDownloads(context: Context, file: File, name: String, mime: String): String? {
+    fun saveToDownloads(context: Context, file: File, name: String, mime: String,
+                        checkActive: () -> Unit = {}): String? {
         require(FlavorConfig.ATTACHMENTS)
         val clean = sanitize(name)
-        return runCatching {
+        return try {
+            checkActive()
             if (Build.VERSION.SDK_INT >= 29) {
                 val cv = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, clean)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.MIME_TYPE, AttachmentMetadata.type(mime))
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = context.contentResolver.insert(
@@ -94,7 +101,8 @@ object AttachmentOps {
                 var complete = false
                 try {
                     val out = context.contentResolver.openOutputStream(uri) ?: return null
-                    out.use { target -> file.inputStream().use { it.copyTo(target) } }
+                    out.use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
+                    checkActive()
                     val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     if (context.contentResolver.update(uri, ready, null, null) != 1) return null
                     complete = true
@@ -111,7 +119,8 @@ object AttachmentOps {
                 if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return null
                 val temp = File.createTempFile(".save-", ".tmp", dir)
                 try {
-                    file.copyTo(temp, overwrite = true)
+                    temp.outputStream().use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
+                    checkActive()
                     val dest = reserveDownloadName(dir, clean) ?: return null
                     if (!temp.renameTo(dest)) {
                         dest.delete()
@@ -122,7 +131,22 @@ object AttachmentOps {
                     temp.delete()
                 }
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun copyActive(input: java.io.InputStream, output: java.io.OutputStream, checkActive: () -> Unit) {
+        val bytes = ByteArray(16 * 1024)
+        while (true) {
+            checkActive()
+            val n = input.read(bytes)
+            if (n < 0) break
+            if (n == 0) continue
+            output.write(bytes, 0, n)
+        }
     }
 
     internal fun reserveDownloadName(dir: File, clean: String): File? {

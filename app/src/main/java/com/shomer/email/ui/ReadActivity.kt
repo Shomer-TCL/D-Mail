@@ -20,12 +20,14 @@ import com.shomer.email.attach.AttachmentCache
 import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.MailtoLink
+import com.shomer.email.mail.AccountRemoval
+import com.shomer.email.mail.MailboxLimits
 import com.shomer.email.mail.BodyExtractor
 import com.shomer.email.mail.HttpFetcher
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
-import com.shomer.email.mail.MailText
 import com.shomer.email.security.AccountStore
+import com.shomer.email.notify.Notifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -66,7 +68,6 @@ class ReadActivity : SoftKeyActivity() {
 
     // ---- Pro view state (unused when FlavorConfig.IMAGES is false) ----
     private var viewMode: SafeWebView.RenderMode = SafeWebView.RenderMode.TEXT
-    private var lastNonHtmlMode: SafeWebView.RenderMode = SafeWebView.RenderMode.TEXT_IMG
     private var imageSources = ReaderImages.Sources()
     private val loadedImages = linkedMapOf<String, ReaderImages.Raster>()
     private val blockedImages = hashSetOf<String>()
@@ -74,23 +75,27 @@ class ReadActivity : SoftKeyActivity() {
     private var imageLoadRevision = 0L
     private var readerInForeground = false
     private val messageScope = ReadMessageScope()
-    private var autoTextImagesAttempted = false
-    private var autoHtmlImagesAttempted = false
+    private var renderJob: Job? = null
+    private var imageConsentDialog: AlertDialog? = null
     private var bodyFailure: ReaderBodyFailure? = null
     private var bodyAwaiting = false
     private val bodyLane = ReaderBodyLane()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val loaded = AccountStore.get(this, intent.getStringExtra(EXTRA_ACCOUNT_ID))
+        val loaded = try {
+            AccountStore.get(this, intent.getStringExtra(EXTRA_ACCOUNT_ID))
+        } catch (_: AccountStore.Unavailable) {
+            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         if (loaded == null) { finish(); return }
         account = loaded
         folder = intent.getStringExtra(EXTRA_FOLDER) ?: "INBOX"
         db = MailDb.get(this)
         mailboxUidValidity = intent.getLongExtra(EXTRA_UID_VALIDITY, db.mailboxUidValidity(account.id, folder))
         viewMode = if (FlavorConfig.IMAGES) defaultViewMode() else SafeWebView.RenderMode.TEXT
-        lastNonHtmlMode =
-            if (viewMode == SafeWebView.RenderMode.HTML) SafeWebView.RenderMode.TEXT_IMG else viewMode
 
         setContentView(R.layout.activity_read)
         web = findViewById(R.id.bodyView)
@@ -100,7 +105,13 @@ class ReadActivity : SoftKeyActivity() {
         attachmentsLine = findViewById(R.id.readAttachments)
         imagesLine = findViewById(R.id.readImages)
 
-        web.onLinkClicked = { url -> onTapped(url) }
+        web.onActionClicked = { action ->
+            if (readerInForeground && hasWindowFocus()) when (action) {
+                is ReaderMarkup.Action.Link -> onTapped(action.url)
+                is ReaderMarkup.Action.Image -> if (action.source in imageSources.urls && canLoadImage(action.source))
+                    requestImages(listOf(action.source))
+            }
+        }
         val progress = findViewById<ProgressBar>(R.id.readProgress)
         web.onScrollPercent = { pct -> progress.progress = pct }
 
@@ -114,7 +125,7 @@ class ReadActivity : SoftKeyActivity() {
         findViewById<Button>(R.id.nextButton).setOnClickListener { move(+1) }
 
         attachmentsLine.setOnClickListener { attachmentDialog() }
-        imagesLine.setOnClickListener { onImagesLine() }
+        imagesLine.setOnClickListener { requestImages(imageSources.urls.filter(::canLoadImage)) }
         if (FlavorConfig.IMAGES) {
             metaText.setOnClickListener { cycleViewMode() }
         }
@@ -129,19 +140,6 @@ class ReadActivity : SoftKeyActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(EXTRA_INDEX, index)
-    }
-
-    private fun sender(msg: MailDb.CachedMessage?): String =
-        msg?.fromEmail?.trim()?.lowercase() ?: ""
-
-    /** Per-sender view rule (Pro/Max), else the global default. Runs once per
-     *  message open — mode changes by hand are never overridden mid-message. */
-    private fun applyMessageDefaults(msg: MailDb.CachedMessage) {
-        if (!FlavorConfig.IMAGES) return
-        viewMode = if (sender(msg).isNotBlank() && Settings.htmlSenders(this).contains(sender(msg)))
-            SafeWebView.RenderMode.HTML else defaultViewMode()
-        lastNonHtmlMode =
-            if (viewMode == SafeWebView.RenderMode.HTML) SafeWebView.RenderMode.TEXT_IMG else viewMode
     }
 
     private fun defaultViewMode(): SafeWebView.RenderMode = when (Settings.viewMode(this)) {
@@ -160,8 +158,9 @@ class ReadActivity : SoftKeyActivity() {
         bodyAwaiting = false
         if (index !in uids.indices) { finish(); return }
         bodyFailure = null
-        autoTextImagesAttempted = false
-        autoHtmlImagesAttempted = false
+        renderJob?.cancel()
+        cancelCompose()
+        attachmentAction.pause()
         cancelImages()
         imageSources = ReaderImages.Sources()
         loadedImages.clear()
@@ -194,7 +193,7 @@ class ReadActivity : SoftKeyActivity() {
             return
         }
         if (cached != null && cached.bodyFetched) {
-            applyMessageDefaults(cached)
+            viewMode = defaultViewMode()
             show(cached)
             if (!cached.seen) markSeen(uid)
             return
@@ -243,10 +242,13 @@ class ReadActivity : SoftKeyActivity() {
             .fetchMessage(uid, markSeen = false) ?: return@runCatching ReaderBodyFailure.MISSING
         if (full.envelope.uid != uid || full.envelope.uidValidity != mailboxUidValidity)
             return@runCatching ReaderBodyFailure.MAILBOX_CHANGED
-        db.upsertEnvelope(account.id, folder, full.envelope)
-        db.saveBody(account.id, folder, uid, full.body.plain, full.body.html, full.body.blockedParts,
-            AttachmentOps.metasToJson(full.body.attachments), mailboxUidValidity)
-        null
+        val kept = AccountRemoval.withCurrentAccount(this, account) {
+            db.upsertEnvelope(account.id, folder, full.envelope)
+            db.saveBody(account.id, folder, uid, full.body.plain, full.body.html, full.body.blockedParts,
+                AttachmentOps.metasToJson(full.body.attachments), mailboxUidValidity)
+            true
+        } == true
+        if (kept) null else ReaderBodyFailure.MISSING
     }
 
     private fun deliverBody(uid: Long, result: Result<ReaderBodyFailure?>) {
@@ -272,7 +274,7 @@ class ReadActivity : SoftKeyActivity() {
             web.showPlaceholder(hint)
             updateSoftKeys()
         } else {
-            applyMessageDefaults(msg)
+            viewMode = defaultViewMode()
             show(msg)
             if (!msg.seen) markSeen(uid)
         }
@@ -308,34 +310,27 @@ class ReadActivity : SoftKeyActivity() {
         metaText.isFocusable = active
     }
 
-    private fun render(msg: MailDb.CachedMessage) {
-        imageSources = web.showEmail(
-            msg.bodyPlain, msg.bodyHtml, Settings.showLinks(this),
-            mode = viewMode,
-            loadedImages = loadedImages
-        )
-        updateImagesLine()
-        autoLoadIfWanted(msg)
-    }
-
-    /** "Always load" (global or this sender) kicks in right after render. */
-    private fun autoLoadIfWanted(msg: MailDb.CachedMessage) {
-        val from = sender(msg)
-        val auto = ReadPrivacyPolicy.mayAutoLoadImages(
-            globalOptIn = Settings.imagesAuto(this) == "always",
-            senderOptIn = from.isNotBlank() && Settings.imagesSenders(this).contains(from)
-        )
-        if (!auto || !readerInForeground || imageJob != null || imageSources.urls.none(::canLoadImage)) return
-        when (viewMode) {
-            SafeWebView.RenderMode.TEXT_IMG -> if (!autoTextImagesAttempted) {
-                autoTextImagesAttempted = true
-                loadAllImages(silent = true)
+    private fun render(msg: MailDb.CachedMessage, reset: Boolean = true) {
+        val mode = if (ReadPrivacyPolicy.mayRenderImages(viewMode != SafeWebView.RenderMode.TEXT)) viewMode
+            else SafeWebView.RenderMode.TEXT
+        val token = messageScope.token
+        val showLinks = Settings.showLinks(this)
+        val contacts = Settings.tapContacts(this)
+        val raster = loadedImages.toMap()
+        renderJob?.cancel()
+        if (reset) {
+            imageSources = ReaderImages.Sources()
+            updateImagesLine()
+            web.showPlaceholder(getString(R.string.read_loading))
+        }
+        renderJob = lifecycleScope.launch {
+            val prepared = withContext(Dispatchers.Default) {
+                ReaderMarkup.prepare(msg.bodyPlain, msg.bodyHtml, mode, showLinks, contacts, raster) { ensureActive() }
             }
-            SafeWebView.RenderMode.HTML -> if (!autoHtmlImagesAttempted) {
-                autoHtmlImagesAttempted = true
-                loadAllImages(silent = true)
-            }
-            else -> {}
+            if (!messageScope.isCurrent(token) || isFinishing) return@launch
+            imageSources = prepared.sources
+            web.showEmail(prepared, getString(R.string.read_render_limited))
+            updateImagesLine()
         }
     }
 
@@ -376,18 +371,25 @@ class ReadActivity : SoftKeyActivity() {
                         startBodyFetch()
                     }
                 }
-            } else {
-                cached?.takeIf { it.bodyFetched && !it.bodyTooLarge }?.let(::autoLoadIfWanted)
             }
         }
     }
 
     override fun onPause() {
         readerInForeground = false
+        cancelCompose()
         bodyLane.clear()
         cancelImages()
         attachmentAction.pause()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (::web.isInitialized) {
+            (web.parent as? android.view.ViewGroup)?.removeView(web)
+            web.destroy()
+        }
+        super.onDestroy()
     }
 
     private fun attachmentBusy() {
@@ -403,7 +405,8 @@ class ReadActivity : SoftKeyActivity() {
         if (metas.isEmpty()) return
         val names = metas.map { m ->
             val size = AttachmentOps.sizeLabel(m.sizeBytes)
-            if (size.isBlank()) m.name else "${m.name} ($size)"
+            val name = AttachmentOps.sanitize(m.name)
+            if (size.isBlank()) name else "$name ($size)"
         }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.read_attachments_title)
@@ -415,7 +418,7 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun attachmentActions(origin: MailDb.CachedMessage, token: Long, meta: BodyExtractor.AttachmentMeta) {
-        AlertDialog.Builder(this).setTitle(meta.name)
+        AlertDialog.Builder(this).setTitle(AttachmentOps.sanitize(meta.name))
             .setItems(arrayOf(getString(R.string.att_open), getString(R.string.att_save))) { _, which ->
                 withAttachmentFile(origin, token, meta, save = which == 1)
             }
@@ -457,7 +460,10 @@ class ReadActivity : SoftKeyActivity() {
                 if (!dest.isFile) Toast.makeText(this@ReadActivity, R.string.att_downloading, Toast.LENGTH_SHORT).show()
                 val ok = withContext(Dispatchers.IO) {
                     runCatching {
-                        AttachmentCache.ensure(dest) { temp ->
+                        val lease = AccountRemoval.withCurrentAccount(this@ReadActivity, account) {
+                            AttachmentCache.lease(cacheDir, account.id)
+                        } ?: return@runCatching false
+                        AttachmentCache.ensureScoped(lease, dest) { temp ->
                             ImapService(account, origin.folder, origin.uidValidity)
                                 .fetchAttachmentTo(origin.uid, meta.index, temp)
                         }
@@ -471,7 +477,10 @@ class ReadActivity : SoftKeyActivity() {
                     Toast.makeText(this@ReadActivity, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
                 } else if (save) {
                     val where = withContext(Dispatchers.IO) {
-                        AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime)
+                        AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime) {
+                            ensureActive()
+                            if (action.invalidated) throw kotlinx.coroutines.CancellationException()
+                        }
                     }
                     if (active()) Toast.makeText(this@ReadActivity,
                         if (where != null) getString(R.string.att_saved_fmt, where) else getString(R.string.att_save_failed),
@@ -499,16 +508,11 @@ class ReadActivity : SoftKeyActivity() {
         SafeWebView.RenderMode.HTML -> SafeWebView.RenderMode.TEXT
     })
 
-    private fun toggleHtml() = chooseViewMode(
-        if (viewMode == SafeWebView.RenderMode.HTML) lastNonHtmlMode else SafeWebView.RenderMode.HTML
-    )
-
     private fun chooseViewMode(mode: SafeWebView.RenderMode) {
         if (!FlavorConfig.IMAGES) return
         val message = current()?.takeIf { it.bodyFetched && !it.bodyTooLarge } ?: return
         if (viewMode != mode) cancelImages()
         viewMode = mode
-        if (mode != SafeWebView.RenderMode.HTML) lastNonHtmlMode = mode
         show(message) // Keep the top mode label and rendered body in sync; never move focus.
     }
 
@@ -531,74 +535,47 @@ class ReadActivity : SoftKeyActivity() {
         }
     }
 
-    private fun onImagesLine() {
-        if (!FlavorConfig.IMAGES) return
-        val msg = current() ?: return
-        val who = sender(msg)
-        val items = ArrayList<Pair<String, () -> Unit>>()
+    private fun requestImages(todo: List<String>) {
+        if (!FlavorConfig.IMAGES || !readerInForeground || todo.isEmpty() || index !in uids.indices ||
+            viewMode == SafeWebView.RenderMode.TEXT || imageConsentDialog != null) return
+        val origin = current() ?: return
         val token = messageScope.token
         val mode = viewMode
-        fun active() = messageScope.isCurrent(token) && mode == viewMode
-        val unloaded = viewMode != SafeWebView.RenderMode.TEXT && imageSources.urls.any(::canLoadImage)
-        if (unloaded) items.add(getString(R.string.img_load_now) to { if (active()) loadAllImages() })
-        if (who.isNotBlank()) {
-            items.add(getString(R.string.img_always_sender, who) to {
-                if (active()) {
-                    Settings.addImagesSender(this, who)
-                    loadAllImages(silent = true)
-                }
-            })
+        val requests = todo.distinct().take(ReaderImages.MAX_IMAGES)
+        if (requests.all { it.startsWith("cid:", true) }) {
+            loadImages(requests)
+            return
         }
-        // "Always load from everyone" lives in Settings (Auto-load images),
-        // not here. The full-HTML sender rule is a Max-only offering.
-        if (FlavorConfig.WEBVIEW_IMAGES && who.isNotBlank() &&
-            !Settings.htmlSenders(this).contains(who)
-        ) {
-            items.add(getString(R.string.img_html_sender, who) to {
-                Settings.addHtmlSender(this, who)
-                if (viewMode != SafeWebView.RenderMode.HTML) toggleHtml()
-            })
-        }
-        if (items.isEmpty()) return
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.img_dialog_title)
-            .setItems(items.map { it.first }.toTypedArray()) { _, which ->
-                if (active()) items[which].second()
-            }
+            .setMessage(R.string.img_remote_once_explanation)
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .setPositiveButton(R.string.img_load_now) { _, _ ->
+                if (readerInForeground && messageScope.isCurrent(token) && viewMode == mode &&
+                    current()?.uid == origin.uid && requests.all { it in imageSources.urls }) loadImages(requests)
+            }
+            .create()
+        imageConsentDialog = dialog
+        dialog.setOnDismissListener { if (imageConsentDialog === dialog) imageConsentDialog = null }
+        dialog.show()
+        focusCancel(dialog)
     }
 
     private fun cancelImages() {
         imageLoadRevision++
-        // Keep the reference until the cancelled coroutine exits its blocking
-        // I/O so a rapid mode/message change does not start overlapping jobs.
+        imageConsentDialog?.dismiss()
+        // Hold the lane until bounded blocking I/O stops; it cannot render after cancellation.
         imageJob?.cancel()
     }
 
-    private fun loadImage(idx: Int) {
-        val src = imageSources.urls.getOrNull(idx) ?: return
-        if (canLoadImage(src)) loadImages(listOf(src), silent = false)
-    }
-
-    private fun loadAllImages(silent: Boolean = false) =
-        loadImages(imageSources.urls.filter(::canLoadImage), silent)
-
-    private fun loadImages(todo: List<String>, silent: Boolean) {
-        if (!FlavorConfig.IMAGES || !readerInForeground || todo.isEmpty() || index !in uids.indices ||
-            viewMode == SafeWebView.RenderMode.TEXT) return
-        if (imageJob != null) {
-            if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val uid = uids[index]
+    private fun loadImages(todo: List<String>) {
+        if (!readerInForeground || imageJob != null) return
+        val uid = uids.getOrNull(index) ?: return
         val validity = current()?.uidValidity?.takeIf { it > 0L } ?: return
         val token = messageScope.token
         val revision = ++imageLoadRevision
         val budget = ReaderImages.Budget(loadedImages.values)
-        if (!silent) Toast.makeText(this, R.string.images_loading, Toast.LENGTH_SHORT).show()
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
-            var delivered = false
             try {
                 val result = withContext(Dispatchers.IO) {
                     val accepted = linkedMapOf<String, ReaderImages.Raster>()
@@ -606,11 +583,12 @@ class ReadActivity : SoftKeyActivity() {
                     for (src in todo) {
                         ensureActive()
                         val raster = if (budget.full) null else {
-                            val fetched = runCatching {
+                            val fetched = try {
                                 if (src.startsWith("cid:", true)) ImapService(account, folder, validity)
                                     .fetchEmbeddedByCid(uid, src.substringAfter(':'), budget.bytesLeft)
-                                else HttpFetcher.getImage(src, budget.bytesLeft)
-                            }.getOrNull()
+                                else HttpFetcher.getImage(src, budget.bytesLeft) { ensureActive() }
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: Exception) { null }
                             ensureActive()
                             fetched?.let { ReaderImages.sanitize(it.first, budget.bytesLeft, budget.pixelsLeft) }
                         }
@@ -618,23 +596,16 @@ class ReadActivity : SoftKeyActivity() {
                     }
                     accepted to refused
                 }
-                if (revision != imageLoadRevision || !messageScope.isCurrent(token)) return@launch
+                if (!readerInForeground || revision != imageLoadRevision || !messageScope.isCurrent(token)) return@launch
                 val message = current()?.takeIf { it.uid == uid && it.uidValidity == validity } ?: return@launch
                 loadedImages.putAll(result.first)
                 blockedImages.addAll(result.second)
-                delivered = true
-                render(message)
-                if (!silent && (result.second.isNotEmpty() || imageSources.limited)) {
+                render(message, reset = false)
+                if (result.second.isNotEmpty() || imageSources.limited)
                     Toast.makeText(this@ReadActivity, R.string.read_images_bounded, Toast.LENGTH_SHORT).show()
-                }
             } finally {
                 imageJob = null
                 updateImagesLine()
-                // If this job was cancelled because the user paged or changed
-                // view, offer the new message's opt-in after the old I/O stops.
-                if (!delivered && revision != imageLoadRevision && readerInForeground &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing)
-                    current()?.let(::autoLoadIfWanted)
             }
         }
         imageJob = job
@@ -642,13 +613,17 @@ class ReadActivity : SoftKeyActivity() {
         job.start()
     }
 
+    private fun focusCancel(dialog: AlertDialog) {
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)?.apply {
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
+    }
+
     // ---- Taps ----
 
     private fun onTapped(url: String) {
         when {
-            url.startsWith("dimg:", true) -> {
-                url.substringAfter(":").toIntOrNull()?.let { loadImage(it) }
-            }
             url.startsWith("mailto:", true) -> {
                 val link = MailtoLink.parse(url)
                 if (link == null) {
@@ -755,10 +730,12 @@ class ReadActivity : SoftKeyActivity() {
         val notPresent = getString(R.string.read_details_not_present)
         fun header(value: String?): String = when {
             value == null -> notCached
+            value == MailboxLimits.HEADER_TOO_LARGE -> getString(R.string.read_details_unavailable)
             value.isBlank() -> notPresent
             else -> value
         }
         val values = listOf(
+            R.string.read_details_subject to header(message.subject),
             R.string.read_details_from to message.fromEmail.ifBlank { getString(R.string.read_details_unavailable) },
             R.string.read_details_reply_to to header(message.replyToAddresses),
             R.string.read_details_to to header(message.originalToAddresses),
@@ -804,9 +781,14 @@ class ReadActivity : SoftKeyActivity() {
                     val target = change.seen
                     val result = withContext(Dispatchers.IO) {
                         runCatching {
-                            ImapService(account, folder, mailboxUidValidity).setSeen(uid, target).also {
-                                if (it) db.setSeen(account.id, folder, uid, target, mailboxUidValidity)
-                            }
+                            val changed = ImapService(account, folder, mailboxUidValidity).setSeen(uid, target)
+                            if (!changed) false else AccountRemoval.withCurrentAccount(this@ReadActivity, account) {
+                                db.setSeen(account.id, folder, uid, target, mailboxUidValidity)
+                                if (target && folder.equals("INBOX", true))
+                                    Notifier.reconcileKnownMailboxChanges(this@ReadActivity, account.id,
+                                        mailboxUidValidity, listOf(uid))
+                                true
+                            } == true
                         }
                     }
                     val next = seenChanges.complete(uid)
@@ -835,26 +817,55 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private var composeRequest = 0L
+    private var composeJob: Job? = null
+    private var composeDialog: AlertDialog? = null
 
-    private fun loadForCompose(replying: Boolean, action: (MailDb.CachedMessage) -> Unit) {
+    private fun cancelCompose() {
+        composeRequest++
+        composeDialog?.dismiss()
+        composeJob?.cancel()
+    }
+
+    private fun loadForCompose(replying: Boolean, all: Boolean = false) {
+        if (composeJob?.isCompleted == false || composeDialog != null) return
         val source = current() ?: return MessageComposeActions.unavailable(this)
         val token = messageScope.token
         val request = ++composeRequest
-        lifecycleScope.launch {
-            val message = withContext(Dispatchers.IO) {
-                runCatching { MessageComposeActions.loadSource(db, account, source, replying) }.getOrNull()
+        fun valid() = request == composeRequest && readerInForeground && !isFinishing && messageScope.isCurrent(token) &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && current()?.let {
+                it.uid == source.uid && it.uidValidity == source.uidValidity && it.folder == source.folder
+            } == true
+        if (MessageComposeActions.needsFetch(source, replying))
+            Toast.makeText(this, R.string.read_prepare_compose, Toast.LENGTH_SHORT).show()
+        composeJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { MessageComposeActions.loadSource(this@ReadActivity, db, account, source, replying) }
             }
-            if (request != composeRequest || !messageScope.isCurrent(token) ||
-                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
-            if (message == null) MessageComposeActions.unavailable(this@ReadActivity) else action(message)
+            // The Reader Actions dialog may be relinquishing the window.
+            val foreground = withTimeoutOrNull(750L) {
+                while (valid() && !hasWindowFocus()) delay(25L)
+                valid() && hasWindowFocus()
+            } == true
+            if (!foreground) return@launch
+            val message = result.getOrNull()
+            if (message == null) {
+                if (result.exceptionOrNull() is AccountStore.Unavailable)
+                    Toast.makeText(this@ReadActivity, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+                else MessageComposeActions.unavailable(this@ReadActivity)
+                return@launch
+            }
+            composeDialog = if (replying)
+                MessageComposeActions.reply(this@ReadActivity, account, message, all, ::valid)
+            else MessageComposeActions.forward(this@ReadActivity, account, message, ::valid)
+            composeDialog?.let { dialog ->
+                dialog.setOnDismissListener { if (composeDialog === dialog) composeDialog = null }
+            }
         }
     }
 
-    private fun reply(all: Boolean = false) =
-        loadForCompose(replying = true) { MessageComposeActions.reply(this, account, it, all) }
+    private fun reply(all: Boolean = false) = loadForCompose(replying = true, all = all)
 
-    private fun forward() =
-        loadForCompose(replying = false) { MessageComposeActions.forward(this, account, it) }
+    private fun forward() = loadForCompose(replying = false)
 
     private fun reportMailFailure(error: Throwable? = null) {
         if (error is com.shomer.email.mail.LegacyMove.Interrupted) {
@@ -884,7 +895,12 @@ class ReadActivity : SoftKeyActivity() {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     ImapService(account, message.folder, message.uidValidity).moveTo(this@ReadActivity, message.uid, trash).also {
-                        if (it) db.delete(account.id, message.folder, message.uid, message.uidValidity)
+                        if (it) AccountRemoval.withCurrentAccount(this@ReadActivity, account) {
+                            db.delete(account.id, message.folder, message.uid, message.uidValidity)
+                            if (message.folder.equals("INBOX", true))
+                                Notifier.reconcileKnownMailboxChanges(this@ReadActivity, account.id,
+                                    message.uidValidity, listOf(message.uid))
+                        }
                     }
                 }
             }

@@ -10,6 +10,91 @@ import java.security.MessageDigest
 internal object AttachmentCache {
     const val MAX_BYTES = 32L * 1024L * 1024L
 
+    internal const val MAX_TOTAL_BYTES = 64L * 1024L * 1024L
+    internal const val MAX_FILES = 64
+    private val lock = Any()
+    private val generations = mutableMapOf<String, Long>()
+    private val preparedRoots = mutableSetOf<String>()
+    private var downloading = 0
+
+    data class Lease internal constructor(val root: File, val key: String, val generation: Long)
+
+    fun accountKey(account: String): String = identity(account, "bucket", 1, 1, 0)
+
+    fun lease(cacheDir: File, account: String): Lease = synchronized(lock) {
+        val key = accountKey(account)
+        val root = File(cacheDir, "attachments")
+        if (preparedRoots.add(root.absolutePath)) {
+            // Legacy cache has no per-account index; remove it rather than retaining private data.
+            File(root, "v2").deleteRecursively()
+            File(root, "staging").deleteRecursively()
+        }
+        Lease(root, key, generations[key] ?: 0L)
+    }
+
+    fun clearAccount(cacheDir: File, account: String) = synchronized(lock) {
+        val key = accountKey(account)
+        generations[key] = (generations[key] ?: 0L) + 1
+        val root = File(cacheDir, "attachments")
+        val targets = listOf(File(root, "v3/$key"), File(root, "staging/$key"), File(root, "v2"))
+        val complete = targets.map { !it.exists() || it.deleteRecursively() }.all { it }
+        check(complete) { "Could not remove cached attachments" }
+    }
+
+    fun ensureScoped(lease: Lease, dest: File, write: (File) -> Boolean): Boolean {
+        fun current() = (generations[lease.key] ?: 0L) == lease.generation
+        val work = synchronized(lock) {
+            if (!current()) return false
+            val bucket = File(lease.root, "v3/${lease.key}")
+            if (!dest.canonicalPath.startsWith(bucket.canonicalPath + File.separator)) return false
+            if (dest.isFile) {
+                dest.setLastModified(System.currentTimeMillis())
+                return true
+            }
+            if (downloading >= 2) return false
+            val stage = File(lease.root, "staging/${lease.key}")
+            if (!stage.isDirectory && !stage.mkdirs()) return false
+            File.createTempFile(".part-", ".tmp", stage).also { downloading++ }
+        }
+        return try {
+            if (!write(work) || work.length() > MAX_BYTES) return false
+            FileOutputStream(work, true).use { it.fd.sync() }
+            synchronized(lock) {
+                if (!current()) return false
+                if (dest.isFile) {
+                    dest.setLastModified(System.currentTimeMillis())
+                    return true
+                }
+                if (!prune(File(lease.root, "v3"), work.length())) return false
+                val dir = dest.parentFile ?: return false
+                if (!dir.isDirectory && !dir.mkdirs()) return false
+                work.renameTo(dest).also { if (it) dest.setLastModified(System.currentTimeMillis()) }
+            }
+        } finally {
+            synchronized(lock) {
+                work.delete()
+                work.parentFile?.delete()
+                downloading--
+            }
+        }
+    }
+
+    internal fun prune(root: File, incoming: Long, limit: Long = MAX_TOTAL_BYTES, maxCount: Int = MAX_FILES): Boolean {
+        val files = root.walkBottomUp().filter { it.isFile }.sortedBy { it.lastModified() }.toList()
+        var total = files.sumOf { it.length() }
+        var count = files.size
+        for (file in files) {
+            if (total + incoming <= limit && count < maxCount) break
+            val size = file.length()
+            if (file.delete()) {
+                count--
+                total -= size
+                file.parentFile?.delete()
+            }
+        }
+        return incoming <= limit && total + incoming <= limit && count < maxCount
+    }
+
     fun identity(account: String, folder: String, validity: Long, uid: Long, part: Int): String {
         require(account.isNotBlank() && folder.isNotBlank() && validity > 0 && uid > 0 && part >= 0)
         val hash = MessageDigest.getInstance("SHA-256")

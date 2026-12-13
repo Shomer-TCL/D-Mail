@@ -61,34 +61,16 @@ class EditionPrivacyTest {
         assertTrue((mail.blocked + listOf(mail.plain, mail.html)).all { it.reads == 0 })
     }
 
-    @Test fun noRemoteContentOrAutomaticImagesWithoutOptIn() {
-        for (scheme in listOf("http", "https", "data", "file", "content", "javascript")) {
-            assertFalse(ReadPrivacyPolicy.mayAllowResource(scheme, mainFrame = false, localImages = false, network = false))
-        }
+    @Test fun readerAllowsOnlySyntheticRasterOriginInImageEditions() {
         assertFalse(ReadPrivacyPolicy.mayRenderImages(false))
-        assertFalse(ReadPrivacyPolicy.mayLoadRemoteImagesInHtml(false))
-        assertFalse(ReadPrivacyPolicy.mayLoadNativeImagesInText(false))
-        assertFalse(ReadPrivacyPolicy.mayAutoLoadImages(globalOptIn = false, senderOptIn = false))
-        assertFalse(ReadPrivacyPolicy.contentSecurityPolicy(false).contains("https:"))
-    }
-
-    @Test fun explicitActionsCannotBypassEditionOrOpenNavigationAndLocalFiles() {
         assertEquals(edition.images, ReadPrivacyPolicy.mayRenderImages(true))
-        assertEquals(edition.images, ReadPrivacyPolicy.mayLoadRemoteImagesInHtml(true))
-        assertEquals(edition.nativeInText, ReadPrivacyPolicy.mayLoadNativeImagesInText(true))
-        assertEquals(edition.images, ReadPrivacyPolicy.mayAutoLoadImages(globalOptIn = true, senderOptIn = false))
-        assertEquals(edition.images, ReadPrivacyPolicy.mayAutoLoadImages(globalOptIn = false, senderOptIn = true))
-        for (scheme in listOf("file", "content", "javascript")) {
-            assertFalse(ReadPrivacyPolicy.mayAllowResource(scheme, mainFrame = false, localImages = true, network = true))
-        }
-        assertFalse(ReadPrivacyPolicy.mayAllowResource("https", mainFrame = true, localImages = true, network = true))
-        assertEquals(edition.images, ReadPrivacyPolicy.mayAllowResource("https", mainFrame = false, localImages = true, network = true))
-        assertEquals(edition.images, ReadPrivacyPolicy.mayAllowResource("data", mainFrame = false, localImages = true, network = false))
+        assertTrue(ReadPrivacyPolicy.contentSecurityPolicy(false).contains("img-src 'none'"))
         val policy = ReadPrivacyPolicy.contentSecurityPolicy(true)
         assertTrue(policy.contains("default-src 'none'"))
         assertTrue(policy.contains("form-action 'none'"))
         assertTrue(policy.contains("base-uri 'none'"))
-        assertEquals(edition.images, policy.contains("img-src data: http: https:"))
+        assertEquals(edition.images, policy.contains("img-src https://dmail-images.invalid;"))
+        assertFalse(policy.contains("img-src data:"))
     }
 
     @Test fun priorMessageApprovalCannotAuthorizeTheNextMessageOrAReopenedMessage() {

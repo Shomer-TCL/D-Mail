@@ -4,7 +4,7 @@ package com.shomer.email.ui
 internal class ReaderAttachmentAction {
     internal class Request {
         var foregroundClaimed = false
-        var invalidated = false
+        @Volatile var invalidated = false
     }
 
     private var pending: Request? = null

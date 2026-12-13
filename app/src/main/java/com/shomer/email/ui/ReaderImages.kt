@@ -2,6 +2,7 @@ package com.shomer.email.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.shomer.email.mail.HttpFetcher
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -22,8 +23,8 @@ internal object ReaderImages {
     data class Sources(val urls: List<String> = emptyList(), val limited: Boolean = false)
 
     fun allowedReference(src: String) = src.length in 1..MAX_SOURCE_CHARS &&
-        (src.startsWith("https://", true) || src.startsWith("http://", true) ||
-            src.startsWith("cid:", true)) && src.none { it.isISOControl() }
+        src.none { it.isISOControl() } &&
+        ((src.startsWith("cid:", true) && src.length > 4) || HttpFetcher.target(src) != null)
 
     class Budget(images: Collection<Raster>) {
         var count = images.size

@@ -41,4 +41,28 @@ class AttachmentCacheTest {
             AttachmentCache.copyBounded(actual.inputStream(), ByteArrayOutputStream(), 16L * 1024)
         }
     }
+    @Test fun removalInvalidatesAStagedPrivateCopyAndKeepsOtherAccounts() {
+        val root = temp.root
+        val b = AttachmentCache.lease(root, "b")
+        val other = File(root, "attachments/v3/${b.key}/item/b.txt")
+        assertTrue(AttachmentCache.ensureScoped(b, other) { it.writeText("keep"); true })
+        val a = AttachmentCache.lease(root, "a")
+        val removed = File(root, "attachments/v3/${a.key}/item/a.txt")
+        assertFalse(AttachmentCache.ensureScoped(a, removed) {
+            it.writeText("pending")
+            AttachmentCache.clearAccount(root, "a")
+            false
+        })
+        assertFalse(removed.exists())
+        assertEquals("keep", other.readText())
+        assertFalse(AttachmentCache.ensureScoped(a, removed) { error("removed account must not write") })
+    }
+
+    @Test fun retentionRemovesOldestPrivateCacheEntryToFitQuota() {
+        val old = temp.newFile("old").apply { writeText("1234"); setLastModified(1_000) }
+        val newest = temp.newFile("new").apply { writeText("12"); setLastModified(2_000) }
+        assertTrue(AttachmentCache.prune(temp.root, incoming = 3, limit = 5))
+        assertFalse(old.exists())
+        assertTrue(newest.exists())
+    }
 }

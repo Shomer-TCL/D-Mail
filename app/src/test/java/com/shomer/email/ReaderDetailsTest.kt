@@ -30,6 +30,7 @@ class ReaderDetailsTest {
         val activity = reader("addresses", "real@example.test", "alias@example.test",
             "shared@example.test, team@example.test", "copy@example.test")
         val details = openDetails(activity)
+        assertTrue(details.contains("Subject\nSubject"))
         assertTrue(details.contains("From\nreal@example.test"))
         assertTrue(details.contains("Reply-To\nalias@example.test"))
         assertTrue(details.contains("To\nshared@example.test, team@example.test"))

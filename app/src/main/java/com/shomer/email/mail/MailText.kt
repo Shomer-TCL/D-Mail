@@ -1,21 +1,39 @@
 package com.shomer.email.mail
 
-/** Crude but safe HTML→plain-text conversion, used for quoting in reply/forward. */
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
+import org.jsoup.nodes.Node
+import org.jsoup.nodes.TextNode
+
+/** Non-networked conversion for a quoted copy of an HTML-only message. */
 object MailText {
-    fun htmlToPlain(html: String): String = html
-        .replace(Regex("(?is)<style.*?</style>"), "")
-        .replace(Regex("(?is)<script.*?</script>"), "")
-        .replace(Regex("(?i)<br\\s*/?>"), "\n")
-        .replace(Regex("(?i)</p>"), "\n\n")
-        .replace(Regex("(?i)</div>"), "\n")
-        .replace(Regex("<[^>]+>"), "")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .lines().joinToString("\n") { it.trimEnd() }
-        .replace(Regex("\n{3,}"), "\n\n")
-        .trim()
+    private val breaks = setOf("p", "div", "pre", "blockquote", "li", "tr", "br", "hr", "h1", "h2", "h3", "h4")
+    private val hidden = setOf("script", "style", "template", "form", "iframe", "object", "embed", "svg", "math", "head")
+    fun htmlToPlain(html: String): String {
+        val root = Jsoup.parseBodyFragment(html.take(BodyExtractor.MAX_BODY_BYTES)).body()
+        val stack = ArrayDeque<Pair<Node, Boolean>>()
+        val text = StringBuilder()
+        root.childNodes().asReversed().forEach { stack.addLast(it to false) }
+        var visited = 0
+        while (stack.isNotEmpty() && visited++ < 5_000 && text.length < BodyExtractor.MAX_BODY_BYTES) {
+            val (node, close) = stack.removeLast()
+            if (close) {
+                if (text.isNotEmpty() && text.last() != '\n') text.append('\n')
+                continue
+            }
+            when (node) {
+                is TextNode -> text.append(node.wholeText)
+                is Element -> {
+                    val tag = node.normalName()
+                    if (tag in hidden) continue
+                    if (tag in breaks) {
+                        if (text.isNotEmpty() && text.last() != '\n') text.append('\n')
+                        stack.addLast(node to true)
+                    }
+                    node.childNodes().asReversed().forEach { stack.addLast(it to false) }
+                }
+            }
+        }
+        return text.toString().trim()
+    }
 }

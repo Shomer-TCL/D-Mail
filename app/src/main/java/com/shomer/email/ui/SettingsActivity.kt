@@ -50,7 +50,6 @@ class SettingsActivity : SoftKeyActivity() {
         "#000000", "#1E1E1E", "#101828"
     )
     private val readFonts = listOf("sans", "serif", "mono")
-    private val imagesAutoVals = listOf("never", "always")
     private val themes = listOf("system", "light", "dark")
     private val softkeyModes = listOf("off", "auto", "custom")
     private val notifyModes = listOf("off", "all", "selected")
@@ -159,18 +158,6 @@ class SettingsActivity : SoftKeyActivity() {
                 viewModes.indexOf(Settings.viewMode(this)).coerceAtLeast(0)
             ) { Settings.setViewMode(this, viewModes[it]) }
 
-            findViewById<View>(R.id.imagesAutoLabel).visibility = View.VISIBLE
-            findViewById<View>(R.id.imagesAutoSpinner).visibility = View.VISIBLE
-            findViewById<View>(R.id.resetSendersButton).visibility = View.VISIBLE
-            bindSpinner(
-                R.id.imagesAutoSpinner,
-                listOf(getString(R.string.images_auto_never), getString(R.string.images_auto_always)),
-                imagesAutoVals.indexOf(Settings.imagesAuto(this)).coerceAtLeast(0)
-            ) { Settings.setImagesAuto(this, imagesAutoVals[it]) }
-            findViewById<android.widget.Button>(R.id.resetSendersButton).setOnClickListener {
-                Settings.clearSenderRules(this)
-                Toast.makeText(this, R.string.senders_cleared, Toast.LENGTH_SHORT).show()
-            }
         }
 
         bindSpinner(

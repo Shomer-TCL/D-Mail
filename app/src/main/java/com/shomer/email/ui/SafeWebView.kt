@@ -13,8 +13,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.shomer.email.FlavorConfig
 import com.shomer.email.Settings
-import com.shomer.email.mail.MailtoLink
-import com.shomer.email.mail.MailText
 import java.io.ByteArrayInputStream
 
 /**
@@ -36,8 +34,8 @@ class SafeWebView @JvmOverloads constructor(
 
     enum class RenderMode { TEXT, TEXT_IMG, HTML }
 
-    /** Tapped element href: "http…", "mailto:…", "tel:…", or "dimg:<n>". */
-    var onLinkClicked: ((String) -> Unit)? = null
+    internal var onActionClicked: ((ReaderMarkup.Action) -> Unit)? = null
+    private var actions: Map<String, ReaderMarkup.Action> = emptyMap()
 
     /** Reading position 0–100 while the body scrolls. */
     var onScrollPercent: ((Int) -> Unit)? = null
@@ -93,8 +91,9 @@ class SafeWebView @JvmOverloads constructor(
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val url = request.url?.toString()
-                if (!url.isNullOrBlank()) onLinkClicked?.invoke(url)
+                if (request.isForMainFrame) {
+                    actions[request.url.toString()]?.let { onActionClicked?.invoke(it) }
+                }
                 return true // never navigate
             }
         }
@@ -102,6 +101,7 @@ class SafeWebView @JvmOverloads constructor(
 
     private fun lockNetwork() {
         approvedResources = emptyMap()
+        actions = emptyMap()
         settings.blockNetworkLoads = true
         settings.blockNetworkImage = true
         settings.loadsImagesAutomatically = false
@@ -140,236 +140,43 @@ class SafeWebView @JvmOverloads constructor(
         settings.textZoom = (Settings.textScale(context) * 100).toInt()
         setBackgroundColor(textBgColor())
         val doc = "<html><head>${headMeta(false)}<style>${baseCss()}</style></head>" +
-                "<body><i>${escape(text)}</i></body></html>"
+                "<body><i>${ReaderMarkup.escape(text)}</i></body></html>"
         loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
     }
 
-    /** Render text or original HTML, substituting approved local images only. */
-    internal fun showEmail(
-        plain: String?,
-        html: String?,
-        showLinks: Boolean,
-        mode: RenderMode = RenderMode.TEXT,
-        loadedImages: Map<String, ReaderImages.Raster> = emptyMap()
-    ): ReaderImages.Sources {
-        val effMode = if (ReadPrivacyPolicy.mayRenderImages(mode != RenderMode.TEXT)) mode else RenderMode.TEXT
+    internal fun showEmail(prepared: ReaderMarkup.Prepared, limitedText: String) {
         settings.textZoom = (Settings.textScale(context) * 100).toInt()
         lockNetwork()
-
-        val sources = ImageReferences()
-        val resources = linkedMapOf<String, ReaderImages.Raster>()
-        val local = mutableMapOf<String, String>()
-        // Different render URLs also prevent a prior WebView resource cache
-        // from reusing a preceding message's image after a fast keypad move.
-        val nonce = java.util.UUID.randomUUID().toString()
-        fun approved(src: String): String? {
-            val raster = loadedImages[src] ?: return null
-            return local.getOrPut(src) {
-                "${ReaderImages.ORIGIN}/$nonce/${local.size}".also { resources[it] = raster }
-            }
-        }
-        val doc = when {
-            effMode == RenderMode.HTML && !html.isNullOrBlank() -> {
-                setBackgroundColor(Color.WHITE)
-                buildHtmlDoc(html, sources, ::approved)
-            }
-            else -> {
-                setBackgroundColor(textBgColor())
-                buildTextDoc(plain, html, showLinks, if (effMode == RenderMode.TEXT_IMG) sources else null, ::approved)
-            }
-        }
-        if (resources.isNotEmpty()) {
-            approvedResources = resources.toMap()
-            // This only enables delivery of intercepted, synthetic HTTPS images.
-            // CSP and the unconditional interceptor deny all other resources.
+        setBackgroundColor(textBgColor())
+        approvedResources = prepared.resources
+        actions = prepared.actions
+        if (prepared.resources.isNotEmpty()) {
+            // Interceptor returns only approved synthetic resources; all other
+            // traffic stays blocked by both the interceptor and restrictive CSP.
             settings.blockNetworkLoads = false
             settings.blockNetworkImage = false
             settings.loadsImagesAutomatically = true
         }
+        val footer = if (prepared.limited) "<p><i>${ReaderMarkup.escape(limitedText)}</i></p>" else ""
+        val body = prepared.body
+        val doc = "<html><head>${headMeta(prepared.resources.isNotEmpty())}<style>${baseCss()}</style></head>" +
+            "<body>$body$footer</body></html>"
         loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
-        return ReaderImages.Sources(sources.urls.toList(), sources.limited)
     }
 
-    private fun headMeta(allowLocal: Boolean, colorScheme: String = "light dark"): String {
-        val images = if (allowLocal && FlavorConfig.IMAGES) ReaderImages.ORIGIN else "'none'"
-        val csp = "default-src 'none'; img-src $images; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"
+    private fun headMeta(allowLocal: Boolean): String {
+        val csp = ReadPrivacyPolicy.contentSecurityPolicy(allowLocal)
         return "<meta http-equiv=\"Content-Security-Policy\" content=\"$csp\">" +
-                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-                "<meta name=\"color-scheme\" content=\"$colorScheme\">"
-    }
-
-    private class ImageReferences {
-        val urls = linkedSetOf<String>()
-        var limited = false
-            private set
-        private var count = 0
-
-        fun add(src: String): Boolean {
-            // Count occurrences as well as unique sources: repeated use of the
-            // same raster must not produce hundreds of rendered elements.
-            if (++count > ReaderImages.MAX_IMAGES || !ReaderImages.allowedReference(src)) {
-                limited = true
-                return false
-            }
-            urls.add(src)
-            return true
-        }
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+            "<meta name=\"color-scheme\" content=\"light dark\">"
     }
 
     private fun baseCss(): String {
         val (bg, fg, link) = textColors()
         val font = fontFamily()
-        return "body{background:$bg;color:$fg;font-family:$font;font-size:16px;margin:8px;}" +
-                "pre{white-space:pre-wrap;word-wrap:break-word;font-family:$font;margin:0;}" +
-                "a{color:$link;text-decoration:underline;}" +
-                "img{max-width:100%;height:auto;}"
+        return "body{background:$bg;color:$fg;font-family:$font;font-size:16px;margin:8px;overflow-wrap:anywhere;}" +
+            "pre{white-space:pre-wrap;word-wrap:break-word;font-family:$font;margin:0;}" +
+            "a{color:$link;text-decoration:underline;}img{max-width:100%;height:auto;}" +
+            "table{max-width:100%;width:100%;table-layout:fixed;}blockquote{margin-inline:12px;}"
     }
-
-    private fun buildTextDoc(
-        plain: String?,
-        html: String?,
-        showLinks: Boolean,
-        sources: ImageReferences?,
-        approved: (String) -> String?
-    ): String {
-        val targets = ArrayList<Target>()
-        val text = when {
-            !plain.isNullOrBlank() -> plain
-            !html.isNullOrBlank() ->
-                htmlToText(stripActiveContent(html), showLinks, targets, sources)
-            else -> null
-        }
-        val body =
-            if (text.isNullOrBlank() && targets.isEmpty()) "<i>(empty message)</i>"
-            else "<pre>${renderText(text ?: "", showLinks, Settings.tapContacts(context), targets, approved)}</pre>"
-        return "<html><head>${headMeta(sources != null)}<style>${baseCss()}</style></head><body>$body</body></html>"
-    }
-
-    /** Remote and sender-supplied data URLs stay blocked by CSP. */
-    private fun buildHtmlDoc(html: String, sources: ImageReferences, approved: (String) -> String?): String {
-        val out = imgRegex.replace(stripActiveContent(html)) { m ->
-            val src = imageSource(m)
-            val url = if (sources.add(src)) approved(src) else null
-            if (url == null) "[image]" else "<img src=\"${attr(url)}\"/>"
-        }
-        val style = "<style>img{max-width:100%;height:auto;}body{margin:8px;}</style>"
-        return "<html><head>${headMeta(true, "light")}$style</head><body>$out</body></html>"
-    }
-
-    // ---- Text pipeline ----
-
-    private data class Target(
-        val href: String,
-        val label: String,
-        val imageIndex: Int = -1,
-        val srcUrl: String = ""
-    )
-
-    private val urlRegex = Regex("""(?i)\b((?:https?://|www\.)[^\s<>"']+)""")
-    private val emailRegex = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
-    private val phoneRegex = Regex("""(?<!\d)\+?\d[\d\s().\-]{7,}\d(?!\d)""")
-    private val imgRegex = Regex("""(?is)<img\b[^>]*>""")
-    private val imgSrc = Regex("""(?is)\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
-    private fun imageSource(tag: MatchResult): String =
-        imgSrc.find(tag.value)?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }?.trim().orEmpty()
-
-    private fun token(i: Int) = "\u0002$i\u0003"
-
-    private fun htmlToText(
-        html: String,
-        showLinks: Boolean,
-        targets: MutableList<Target>,
-        sources: ImageReferences?
-    ): String {
-        var work = html
-        if (sources != null && FlavorConfig.IMAGES) {
-            work = imgRegex.replace(work) { m ->
-                val src = imageSource(m)
-                if (!sources.add(src)) "" else {
-                    val idx = sources.urls.indexOf(src)
-                    targets.add(Target("dimg:$idx", "[image]", imageIndex = idx, srcUrl = src))
-                    " ${token(targets.size - 1)} "
-                }
-            }
-        }
-        val anchorRegex = Regex("(?is)<a\\b[^>]*?href\\s*=\\s*([\"'])(.*?)\\1[^>]*>(.*?)</a>")
-        work = anchorRegex.replace(work) { m ->
-            val href = m.groupValues[2].trim()
-            val inner = m.groupValues[3]
-            // keep any image tokens already inside the anchor
-            val innerTokens = Regex("\u0002\\d+\u0003").findAll(inner).joinToString(" ") { it.value }
-            val label = inner.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
-            val labelUseless = label.isBlank() || label.length > 60 || urlRegex.containsMatchIn(label)
-            val kept = if (!showLinks || href.isBlank() || href.startsWith("#") ||
-                href.startsWith("javascript:", true)
-            ) {
-                if (labelUseless) "" else label
-            } else {
-                targets.add(Target(href, "[link]"))
-                val marker = token(targets.size - 1)
-                if (labelUseless) marker else "$label $marker"
-            }
-            if (innerTokens.isBlank()) kept else "$kept $innerTokens"
-        }
-        return MailText.htmlToPlain(work)
-    }
-
-    private fun renderText(
-        text: String,
-        showLinks: Boolean,
-        tappable: Boolean,
-        targets: MutableList<Target>,
-        approved: (String) -> String?
-    ): String {
-        var out = escape(text)
-
-        out = urlRegex.replace(out) { m ->
-            if (!showLinks) "" else {
-                val raw = m.groupValues[1]
-                val href = if (raw.startsWith("www.", true)) "http://$raw" else raw
-                targets.add(Target(href, "[link]"))
-                token(targets.size - 1)
-            }
-        }
-
-        if (tappable) {
-            out = emailRegex.replace(out) { m ->
-                targets.add(Target(MailtoLink.fromBareAddress(m.value), m.value))
-                token(targets.size - 1)
-            }
-            out = phoneRegex.replace(out) { m ->
-                val digits = m.value.filter { it.isDigit() }
-                if (digits.length !in 9..15) m.value
-                else {
-                    targets.add(Target("tel:${m.value.trim()}", m.value.trim()))
-                    token(targets.size - 1)
-                }
-            }
-        }
-
-        return Regex("\u0002(\\d+)\u0003").replace(out) { m ->
-            val t = m.groupValues[1].toIntOrNull()?.let(targets::getOrNull) ?: return@replace ""
-            val data = if (t.imageIndex >= 0) approved(t.srcUrl) else null
-            when {
-                data != null -> "<img src=\"${attr(data)}\"/>"
-                else -> "<a href=\"${attr(t.href)}\">${escape(t.label)}</a>"
-            }
-        }
-    }
-
-    private fun escape(s: String): String =
-        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-    private fun attr(s: String): String = s.replace("\"", "&quot;")
-
-    private fun stripActiveContent(html: String): String =
-        html.replace(Regex("(?is)<script.*?</script>"), "")
-            .replace(Regex("(?is)<script[^>]*>"), "")
-            .replace(Regex("(?is)<iframe.*?</iframe>"), "")
-            .replace(Regex("(?is)<object.*?</object>"), "")
-            .replace(Regex("(?is)<embed[^>]*>"), "")
-            .replace(Regex("(?is)<meta\\b[^>]*>"), "")
-            .replace(Regex("(?is)<base\\b[^>]*>"), "")
-            .replace(Regex("(?is)\\son\\w+\\s*=\\s*\"[^\"]*\""), "")
-            .replace(Regex("(?is)\\son\\w+\\s*=\\s*'[^']*'"), "")
 }

@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Newsletter images are often plain http; allow cleartext for the
-         user-invoked image fetches. Mail itself is SSL/STARTTLS regardless. -->
     <!-- Hold OK in compose records a voice note (attachment flavors only). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <application android:usesCleartextTraffic="true">
+    <application>
 
         <!-- Share target: "share" a file from a file manager -> compose with it attached. -->
         <activity

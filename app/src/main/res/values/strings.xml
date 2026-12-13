@@ -239,7 +239,7 @@
     <string name="settings_view_mode">Default message view</string>
     <string name="view_text">Text only</string>
     <string name="view_textimg">Text + images (OK to load)</string>
-    <string name="view_html">Original HTML</string>
+    <string name="view_html">Formatted text and images</string>
     <string name="read_meta_pro_fmt">%1$s · %2$s</string>
     <plurals name="images_load_all_fmt">
         <item quantity="one">🖼 %d image</item>
@@ -383,6 +383,12 @@
     <string name="read_details_reply_to">Reply-To</string>
     <string name="read_details_to">To</string>
     <string name="read_details_cc">Cc</string>
+    <string name="read_details_subject">Subject</string>
+    <string name="read_prepare_compose">Preparing your draft…</string>
+    <string name="compose_original_not_available">The original text is unavailable. You can reply without including it.</string>
+    <string name="compose_reply_without_quote">Reply without quote</string>
+    <string name="read_render_limited">Only the beginning of this message could be displayed.</string>
+    <string name="img_remote_once_explanation">Loading remote images for this message can tell the image host that it was opened. Only direct public HTTPS image links are allowed.</string>
     <string name="read_details_account">Mailbox account</string>
     <string name="read_details_not_cached">Not saved on this phone</string>
     <string name="read_details_not_present">Not included</string>
