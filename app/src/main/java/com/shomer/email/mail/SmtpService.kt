@@ -137,8 +137,8 @@ class SmtpService(private val account: MailAccount) {
             for (a in attachments) {
                 val p = MimeBodyPart()
                 p.dataHandler = DataHandler(FileDataSource(a.file))
-                p.fileName = a.name
-                p.setHeader("Content-Type", a.mime)
+                p.fileName = AttachmentMetadata.name(a.name)
+                p.setHeader("Content-Type", AttachmentMetadata.type(a.mime))
                 multipart.addBodyPart(p)
             }
             msg.setContent(multipart)
