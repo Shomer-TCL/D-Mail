@@ -162,11 +162,10 @@ class ImapService(
         val chunk = com.shomer.email.notify.NotificationCatchUp.window(prior, validity, ceiling)
         val unread = if (!chunk.fetch) emptyList() else {
             val after = checkNotNull(prior).through
-            val messages = folder.getMessagesByUID(after + 1, chunk.through).filterNotNull().toTypedArray()
-            if (messages.isNotEmpty()) folder.fetch(messages, envelopeProfile())
+            val range = (after + 1)..chunk.through
+            val messages = verifiedUidMessages(folder, range, (chunk.through - after).toInt())
             messages.filterNot { it.isSet(Flags.Flag.SEEN) || it.isSet(Flags.Flag.DELETED) }
                 .map { toEnvelope(folder, it, observation) }
-                .filter { it.uid > after && it.uid <= chunk.through }
                 .sortedByDescending { it.uid }
         }
         NotificationBatch(validity, observation, chunk.through, chunk.more, unread)
@@ -204,18 +203,26 @@ class ImapService(
             // JavaMail's range API silently omits UIDs it could not map to
             // Message objects. Keep the actual tagged-OK protocol membership
             // separate, then require one validated envelope per returned UID.
-            val live = folder.doCommand { it.fetchSequenceNumbers(lower, upper) } as LongArray
-            val liveSet = live.toSet()
-            check(live.size <= size && liveSet.size == live.size && liveSet.all { it in range }) {
-                "Mailbox changed during paging"
-            }
-            val messages = if (live.isEmpty()) emptyArray() else folder.getMessagesByUID(live)
-            check(messages.size == live.size && messages.all { it != null }) { "Mailbox changed during paging" }
-            if (messages.isNotEmpty()) folder.fetch(messages, envelopeProfile())
+            val messages = verifiedUidMessages(folder, range, size)
             val envelopes = messages.map { toEnvelope(folder, it, stamp) }.sortedByDescending { it.uid }
-            check(envelopes.map { it.uid }.toSet() == liveSet) { "Mailbox changed during paging" }
             Page(envelopes, total, lower.takeIf { start > 1 }, validity, stamp, verifiedRange = range)
         }
+
+    private fun verifiedUidMessages(folder: IMAPFolder, range: LongRange, max: Int): Array<Message> =
+        UidPaging.verifiedMembers(
+            range, max,
+            authoritative = {
+                folder.doCommand { it.fetchSequenceNumbers(range.first, range.last) } as LongArray
+            },
+            resolve = {
+                folder.getMessagesByUID(it).also { messages ->
+                    if (messages.size == it.size && messages.all { message -> message != null }) {
+                        folder.fetch(messages, envelopeProfile())
+                    }
+                }.toList()
+            },
+            uidOf = { folder.getUID(it) }
+        ).toTypedArray()
 
     /** Envelope, flags, BODYSTRUCTURE metadata and UID: never body bytes. */
     private fun envelopeProfile(): FetchProfile {
