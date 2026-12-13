@@ -3,7 +3,6 @@ package com.shomer.email.mail
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
-import com.shomer.email.notify.NotificationCatchUp
 import org.junit.Test
 
 class UidPagingTest {
@@ -30,10 +29,7 @@ class UidPagingTest {
     }
 
     @Test fun notificationAcceptsSparseExactUidCoverageIncludingNoHits() {
-        val cursor = NotificationCatchUp.Cursor(37, 1000)
-        val window = NotificationCatchUp.window(cursor, 37, 1823)
-        val range = (cursor.through + 1)..window.through
-        assertEquals(1001L..1512L, range)
+        val range = 1001L..1512L
         val expected = longArrayOf(1001, 1402, 1512)
         assertEquals(expected.toList(), UidPaging.verifiedMembers(
             range, 512, { expected },

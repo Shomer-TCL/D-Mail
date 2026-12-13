@@ -158,33 +158,77 @@ class ImapService(
         store.getFolder(folderName).unreadMessageCount
     }
 
+    internal data class NoticeHeader(val sender: String, val subject: String)
     internal data class NotificationBatch(
         val uidValidity: Long, val mailboxObservation: Long, val through: Long,
-        val hasMore: Boolean, val unread: List<Envelope>
+        val hasMore: Boolean, val unreadUids: List<Long>, val headers: Map<Long, NoticeHeader> = emptyMap()
     )
 
-    /** A bounded UID window, unaffected by shifting IMAP sequence numbers. */
+    /** Discovery verifies a bounded number of exact UID/flag results. Optional previews are tiny. */
     internal fun notificationBatch(
-        prior: com.shomer.email.notify.NotificationCatchUp.Cursor?
+        prior: com.shomer.email.notify.NotificationCatchUp.Cursor?,
+        previousPreviewUids: List<Long> = emptyList(),
+        preview: Boolean = false
     ): NotificationBatch = withObservedFolder { folder, observation ->
         val validity = folder.uidValidity
+        val count = folder.messageCount
         val next = folder.uidNext
-        val ceiling = if (next > 0) next - 1 else {
-            val count = folder.messageCount
-            if (count == 0) 0L else folder.getUID(folder.getMessage(count)).also {
-                check(it > 0L) { "Could not determine inbox state" }
-            }
+        fun uidAt(position: Int) = folder.getUID(folder.getMessage(position)).also {
+            check(it in 1..UidPaging.MAX_UID) { "Could not determine inbox state" }
         }
-        val chunk = com.shomer.email.notify.NotificationCatchUp.window(prior, validity, ceiling)
-        val unread = if (!chunk.fetch) emptyList() else {
+        val ceiling = if (next in 1..(UidPaging.MAX_UID + 1)) next - 1
+            else if (count == 0) 0L else uidAt(count)
+        val chunk = com.shomer.email.notify.NotificationCatchUp.window(prior, validity, ceiling, count, ::uidAt)
+        val newUids = if (!chunk.fetch) emptyList() else {
             val after = checkNotNull(prior).through
-            val range = (after + 1)..chunk.through
-            val messages = verifiedUidMessages(folder, range, (chunk.through - after).toInt())
-            messages.filterNot { it.isSet(Flags.Flag.SEEN) || it.isSet(Flags.Flag.DELETED) }
-                .map { toEnvelope(folder, it, observation) }
-                .sortedByDescending { it.uid }
+            notificationUnreadUids(folder, (after + 1)..chunk.through)
         }
-        NotificationBatch(validity, observation, chunk.through, chunk.more, unread)
+        val headers = if (preview && prior?.validity == validity) runCatching {
+            val latest = (previousPreviewUids + newUids).distinct().sorted()
+                .takeLast(com.shomer.email.notify.PendingMailNotice.PREVIEW_LIMIT)
+            notificationHeaders(folder, latest)
+        }.getOrDefault(emptyMap()) else emptyMap()
+        NotificationBatch(validity, observation, chunk.through, chunk.more, newUids, headers)
+    }
+
+    /**
+     * Use the server's exact tagged-OK membership as the authority; flags are
+     * required for every member. A JavaMail cache hit or default empty Flags
+     * after an incomplete response is not enough to declare a message unread.
+     */
+    private fun notificationUnreadUids(folder: IMAPFolder, interval: LongRange): List<Long> {
+        val memberLimit = com.shomer.email.notify.NotificationCatchUp.MAX_MEMBERS
+        val flags = folder.doCommand { protocol ->
+            NoticeUidFlags.fetch(protocol, "${interval.first}:${interval.last}", memberLimit)
+        } as Map<*, *>
+        val members = folder.doCommand { it.fetchSequenceNumbers(interval.first, interval.last) } as LongArray
+        check(members.size <= memberLimit && members.toSet().size == members.size &&
+            members.all { it in interval } && flags.keys == members.toSet()) {
+            "Could not verify flags for each notification UID"
+        }
+        return members.filter { flags[it] == true }.sorted()
+    }
+
+    /** Optional low-volume previews never fetch message content or store another copy on disk. */
+    private fun notificationHeaders(folder: IMAPFolder, uids: List<Long>): Map<Long, NoticeHeader> {
+        if (uids.isEmpty()) return emptyMap()
+        val flags = folder.doCommand { protocol ->
+            NoticeUidFlags.fetch(protocol, uids.joinToString(","), uids.size)
+        } as Map<*, *>
+        check(flags.keys.all { it in uids })
+        val live = uids.filter { flags[it] == true }
+        if (live.isEmpty()) return emptyMap()
+        val messages = folder.getMessagesByUID(live.toLongArray()).filterNotNull().toTypedArray()
+        if (messages.isEmpty()) return emptyMap()
+        folder.fetch(messages, FetchProfile().apply { add(FetchProfile.Item.ENVELOPE) })
+        return messages.mapNotNull { message ->
+            val uid = folder.getUID(message)
+            if (uid !in live) null
+            else {
+                val from = (message.from?.firstOrNull() as? InternetAddress)?.let { it.personal ?: it.address }
+                uid to NoticeHeader(NoticeUidFlags.previewText(from, 160), NoticeUidFlags.previewText(message.subject, 240))
+            }
+        }.toMap()
     }
 
     /**

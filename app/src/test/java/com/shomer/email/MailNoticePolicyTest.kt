@@ -11,24 +11,36 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MailNoticePolicyTest {
+    private fun window(prior: NotificationCatchUp.Cursor?, validity: Long, ceiling: Long, uids: List<Long>) =
+        NotificationCatchUp.window(prior, validity, ceiling, uids.size) { uids[it - 1] }
+
     @Test fun firstCheckRecordsAnEmptyInboxAndFirstDeliveryIsEligible() {
-        assertEquals(NotificationCatchUp.Window(0, false, false), NotificationCatchUp.window(null, 11, 0))
+        assertEquals(NotificationCatchUp.Window(0, false, false), window(null, 11, 0, emptyList()))
         assertEquals(NotificationCatchUp.Window(1, true, false),
-            NotificationCatchUp.window(NotificationCatchUp.Cursor(11, 0), 11, 1))
+            window(NotificationCatchUp.Cursor(11, 0), 11, 1, listOf(1L)))
     }
 
-    @Test fun catchesUpBeyondTenAndDoesNotStopAtAUidGap() {
+    @Test fun skipsAVastSparseUidGapWithoutSplittingTheFewActualArrivals() {
         val prior = NotificationCatchUp.Cursor(11, 10)
-        assertEquals(NotificationCatchUp.Window(522, true, true), NotificationCatchUp.window(prior, 11, 650))
-        assertEquals(NotificationCatchUp.Window(650, true, false),
-            NotificationCatchUp.window(NotificationCatchUp.Cursor(11, 522), 11, 650))
+        assertEquals(NotificationCatchUp.Window(4_000_000_000L, true, false),
+            window(prior, 11, 4_000_000_000L, listOf(5L, 10L, 500_000_000L, 3_800_000_000L)))
+        assertEquals(NotificationCatchUp.Window(4_000_000_000L, true, false),
+            window(prior, 11, 4_000_000_000L, listOf(5L, 10L)))
+    }
+
+    @Test fun denseBatchesBoundActualMembersAndContinueAtTheExactUid() {
+        val uids = (1L..700L).toList()
+        val prior = NotificationCatchUp.Cursor(11, 500)
+        assertEquals(NotificationCatchUp.Window(628, true, true), window(prior, 11, 900, uids))
+        assertEquals(NotificationCatchUp.Window(900, true, false),
+            window(NotificationCatchUp.Cursor(11, 628), 11, 900, uids))
     }
 
     @Test fun mailboxReplacementStartsABaselineRatherThanComparingDifferentUidEpochs() {
         assertEquals(NotificationCatchUp.Window(22, false, false),
-            NotificationCatchUp.window(NotificationCatchUp.Cursor(11, 650), 12, 22))
+            window(NotificationCatchUp.Cursor(11, 650), 12, 22, emptyList()))
         assertEquals(NotificationCatchUp.Window(650, false, false),
-            NotificationCatchUp.window(NotificationCatchUp.Cursor(11, 650), 11, 649))
+            window(NotificationCatchUp.Cursor(11, 650), 11, 649, emptyList()))
     }
 
     @Test fun separatesSignInTlsNetworkFolderAndServerErrorsIncludingWrappedCauses() {
