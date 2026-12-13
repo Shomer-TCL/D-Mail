@@ -100,6 +100,10 @@ class MessageListActivity : SoftKeyActivity() {
     private fun service(target: FolderTarget) = ImapService(account, target.folder, target.validity)
 
     private fun actionError(error: Throwable? = null) {
+        if (error is com.shomer.email.mail.LegacyMove.Interrupted) {
+            LegacyMoveNotice.show(this, error.state)
+            return
+        }
         val message = when (error) {
             is ImapService.MailboxChanged -> R.string.mailbox_changed_refresh
             is ImapService.SafeDeleteUnavailable -> R.string.mailbox_targeted_delete_unavailable
@@ -1244,7 +1248,7 @@ class MessageListActivity : SoftKeyActivity() {
     private fun moveTo(source: FolderTarget, uids: List<Long>, destination: String, bulk: Boolean) =
         applyAction(source, isBulk = bulk, done = R.string.mailbox_moved,
             onSuccess = { uids.forEach { db.delete(account.id, source.folder, it, source.validity) } }) {
-            it.moveBulk(uids, destination)
+            it.moveBulk(this, uids, destination)
         }
 
     private fun moveToTrash(source: FolderTarget, uids: List<Long>, bulk: Boolean = false) {
@@ -1265,7 +1269,7 @@ class MessageListActivity : SoftKeyActivity() {
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 applyAction(source, isBulk = bulk, done = R.string.deleted, onSuccess = {
                     uids.forEach { db.delete(account.id, source.folder, it, source.validity) }
-                }) { it.deletePermanentBulk(uids) }
+                }) { it.deletePermanentBulk(this, uids) }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()

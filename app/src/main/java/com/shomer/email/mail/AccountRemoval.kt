@@ -53,7 +53,7 @@ internal object AccountRemoval {
             SentCopy.count(context, id))
         if (blockers.hasWork) blockers
         else {
-            AccountStore.remove(context, id)
+            LegacyMoveJournal.removeAccount(context, id) { AccountStore.remove(context, id) }
             // Credentials are removed; never report failure solely for later local cache eviction.
             runCatching { db.clearMailboxCache(id) }
             runCatching { Notifier.cancelAccount(context, id) }

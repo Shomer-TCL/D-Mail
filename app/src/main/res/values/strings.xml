@@ -418,6 +418,10 @@
     <string name="mailbox_already_trash">This mail is already in Trash.</string>
     <string name="mailbox_flag_failed">Couldn’t update the mailbox. The change wasn’t saved here.</string>
     <string name="mailbox_moved">Mail moved.</string>
+    <string name="mailbox_move_interrupted">Move not finished</string>
+    <string name="mailbox_move_uncertain">The server may have copied the mail. D-Mail will not copy it again. Refresh the source and check the original destination before removing anything.</string>
+    <string name="mailbox_move_copied">The server confirmed the copy, but D-Mail could not confirm removal from the source. Refresh both folders. If the destination copy is present and the original remains, you can remove the original separately.</string>
+    <string name="mailbox_move_journal_unavailable">The move wasn’t sent because D-Mail couldn’t save a local recovery record.</string>
     <string name="sent_copy_menu">Sent copies</string>
     <string name="sent_copy_pending_fmt">Waiting to save to Sent: %1$d</string>
     <string name="sent_copy_failed_fmt">Couldn’t save to Sent: %1$d. The messages were sent.</string>

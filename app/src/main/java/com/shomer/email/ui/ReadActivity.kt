@@ -857,6 +857,10 @@ class ReadActivity : SoftKeyActivity() {
         loadForCompose(replying = false) { MessageComposeActions.forward(this, account, it) }
 
     private fun reportMailFailure(error: Throwable? = null) {
+        if (error is com.shomer.email.mail.LegacyMove.Interrupted) {
+            LegacyMoveNotice.show(this, error.state)
+            return
+        }
         val hint = when (error) {
             is ImapService.MailboxChanged -> R.string.mailbox_changed_refresh
             is ImapService.SafeDeleteUnavailable -> R.string.mailbox_targeted_delete_unavailable
@@ -879,7 +883,7 @@ class ReadActivity : SoftKeyActivity() {
             }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    ImapService(account, message.folder, message.uidValidity).moveTo(message.uid, trash).also {
+                    ImapService(account, message.folder, message.uidValidity).moveTo(this@ReadActivity, message.uid, trash).also {
                         if (it) db.delete(account.id, message.folder, message.uid, message.uidValidity)
                     }
                 }

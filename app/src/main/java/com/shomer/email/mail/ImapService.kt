@@ -1,5 +1,6 @@
 package com.shomer.email.mail
 
+import android.content.Context
 import com.sun.mail.imap.IMAPFolder
 import com.sun.mail.iap.Argument
 import com.sun.mail.imap.protocol.BASE64MailboxEncoder
@@ -321,8 +322,9 @@ class ImapService(
 
     fun setSeen(uid: Long, seen: Boolean): Boolean = setSeenBulk(listOf(uid), seen)
     fun setFlagged(uid: Long, flagged: Boolean): Boolean = setFlaggedBulk(listOf(uid), flagged)
-    fun moveTo(uid: Long, targetFolder: String): Boolean = moveBulk(listOf(uid), targetFolder)
-    fun deletePermanent(uid: Long): Boolean = deletePermanentBulk(listOf(uid))
+    fun moveTo(context: Context, uid: Long, targetFolder: String): Boolean =
+        moveBulk(context, listOf(uid), targetFolder)
+    fun deletePermanent(context: Context, uid: Long): Boolean = deletePermanentBulk(context, listOf(uid))
 
     private fun uidArguments(uids: Collection<Long>) = Argument().apply {
         require(uids.isNotEmpty() && uids.all { it in 1..0xffffffffL })
@@ -354,33 +356,79 @@ class ImapService(
     fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = setFlags(uids, "\\Seen", seen)
     fun setFlaggedBulk(uids: Collection<Long>, flag: Boolean): Boolean = setFlags(uids, "\\Flagged", flag)
 
-    fun moveBulk(uids: Collection<Long>, targetFolder: String): Boolean =
+    fun moveBulk(context: Context, uids: Collection<Long>, targetFolder: String): Boolean =
         withFolder(readWrite = true, uidTarget = true) { folder ->
-            if (folder.fullName == targetFolder || !allPresent(folder, uids)) return@withFolder false
-            folder.doCommand { protocol ->
-                val nativeMove = protocol.hasCapability("MOVE")
-                if (!nativeMove && !protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
-                val args = uidArguments(uids).apply {
-                    if (protocol.supportsUtf8()) writeString(targetFolder, Charsets.UTF_8)
-                    else writeString(BASE64MailboxEncoder.encode(targetFolder))
+            val sameFolder = folder.fullName == targetFolder ||
+                (folder.fullName.equals("INBOX", true) && targetFolder.equals("INBOX", true))
+            if (sameFolder || !allPresent(folder, uids)) return@withFolder false
+            val journal = LegacyMoveJournal(context, account.id, folder.fullName, folder.uidValidity, uids)
+            journal.exclusive {
+                checkMutationAccount(context)
+                journal.existing()?.let { throw LegacyMove.Interrupted(it) }
+                folder.doCommand { protocol ->
+                    val nativeMove = protocol.hasCapability("MOVE")
+                    if (!nativeMove && !protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
+                    val args = uidArguments(uids).apply {
+                        if (protocol.supportsUtf8()) writeString(targetFolder, Charsets.UTF_8)
+                        else writeString(BASE64MailboxEncoder.encode(targetFolder))
+                    }
+                    if (nativeMove) {
+                        protocol.simpleCommand("UID MOVE", args)
+                    } else {
+                        LegacyMove.run(journal, copy = {
+                            val responses = protocol.command("UID COPY", args)
+                            val done = responses.lastOrNull()
+                            try {
+                                when {
+                                    done?.isTagged != true -> LegacyMove.CopyAck.UNCERTAIN
+                                    done.isOK && LegacyMove.copyUidMatches(done.toString(), uids) ->
+                                        LegacyMove.CopyAck.COMPLETE
+                                    done.isNO || done.isBAD -> LegacyMove.CopyAck.REJECTED
+                                    else -> LegacyMove.CopyAck.UNCERTAIN
+                                }
+                            } finally {
+                                protocol.notifyResponseHandlers(responses)
+                            }
+                        }, deleteExact = { deleteExact(protocol, uids) })
+                    }
+                    null
                 }
-                protocol.simpleCommand(if (nativeMove) "UID MOVE" else "UID COPY", args)
-                if (!nativeMove) deleteExact(protocol, uids)
-                null
             }
             true
         }
+
+    private fun checkMutationAccount(context: Context) {
+        val current = com.shomer.email.security.AccountStore.get(context, account.id) ?: throw MailboxChanged()
+        if (current.email != account.email || current.password != account.password ||
+            current.imapHost != account.imapHost || current.imapPort != account.imapPort ||
+            current.imapSsl != account.imapSsl) throw MailboxChanged()
+    }
 
     private fun deleteExact(protocol: IMAPProtocol, uids: Collection<Long>) {
         if (!protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
         storeFlag(protocol, uids, "\\Deleted", true)
         protocol.simpleCommand("UID EXPUNGE", uidArguments(uids))
+        val search = protocol.command("UID SEARCH", Argument().apply {
+            writeAtom("UID")
+            writeAtom(uids.distinct().sorted().joinToString(","))
+        })
+        try {
+            val remaining = ServerSearch.collect(search, 1)
+            check(remaining.newest.isEmpty() && !remaining.truncated) { "Exact deletion was not confirmed" }
+        } finally {
+            protocol.notifyResponseHandlers(search)
+        }
     }
 
-    fun deletePermanentBulk(uids: Collection<Long>): Boolean =
+    fun deletePermanentBulk(context: Context, uids: Collection<Long>): Boolean =
         withFolder(readWrite = true, uidTarget = true) { folder ->
             if (!allPresent(folder, uids)) return@withFolder false
-            folder.doCommand { protocol -> deleteExact(protocol, uids); null }
+            val journal = LegacyMoveJournal(context, account.id, folder.fullName, folder.uidValidity, uids)
+            journal.exclusive {
+                checkMutationAccount(context)
+                folder.doCommand { protocol -> deleteExact(protocol, uids); null }
+                if (journal.existing() != null) runCatching { journal.finish() }
+            }
             true
         }
 
