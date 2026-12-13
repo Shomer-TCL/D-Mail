@@ -104,7 +104,7 @@ object Settings {
     }
 
     /** true = notifications show sender & subject; false = count only. */
-    fun notifyShowHeader(ctx: Context): Boolean = p(ctx).getBoolean("notifyShowHeader", true)
+    fun notifyShowHeader(ctx: Context): Boolean = p(ctx).getBoolean("notifyShowHeader", false)
     fun setNotifyShowHeader(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("notifyShowHeader", v).apply()
 
     /** Theme: "system" | "light" | "dark". */

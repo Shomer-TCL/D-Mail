@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * An exact bounded summary of newly discovered unread UIDs which have not been
- * acknowledged. IMAP cursors make discovery unique; ordinals make partial
+ * An exact bounded summary of arrivals that were unread at discovery and have
+ * not been acknowledged in the shade. This is not the live unread count. IMAP cursors make discovery unique; ordinals make partial
  * acknowledgement exact while retaining only the latest five preview UIDs.
  */
 internal data class PendingMailNotice(

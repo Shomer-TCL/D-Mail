@@ -165,12 +165,12 @@
     <string name="settings_notify_all">All accounts</string>
     <string name="settings_notify_selected">Selected accounts…</string>
     <string name="settings_notify_content">Notification content</string>
-    <string name="settings_notify_show">Show sender &amp; subject</string>
+    <string name="settings_notify_show">Show sender &amp; subject (opt in)</string>
     <string name="settings_notify_hide">Hide details (count only)</string>
     <string name="notify_pick_title">Notify for which accounts?</string>
     <plurals name="new_messages">
-        <item quantity="one">%d new message</item>
-        <item quantity="other">%d new messages</item>
+        <item quantity="one">%d new arrival</item>
+        <item quantity="other">%d new arrivals</item>
     </plurals>
 
     <!-- Tap-to-copy / pure text -->

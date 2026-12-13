@@ -212,23 +212,8 @@ class ImapService(
     /** Optional low-volume previews never fetch message content or store another copy on disk. */
     private fun notificationHeaders(folder: IMAPFolder, uids: List<Long>): Map<Long, NoticeHeader> {
         if (uids.isEmpty()) return emptyMap()
-        val flags = folder.doCommand { protocol ->
-            NoticeUidFlags.fetch(protocol, uids.joinToString(","), uids.size)
-        } as Map<*, *>
-        check(flags.keys.all { it in uids })
-        val live = uids.filter { flags[it] == true }
-        if (live.isEmpty()) return emptyMap()
-        val messages = folder.getMessagesByUID(live.toLongArray()).filterNotNull().toTypedArray()
-        if (messages.isEmpty()) return emptyMap()
-        folder.fetch(messages, FetchProfile().apply { add(FetchProfile.Item.ENVELOPE) })
-        return messages.mapNotNull { message ->
-            val uid = folder.getUID(message)
-            if (uid !in live) null
-            else {
-                val from = (message.from?.firstOrNull() as? InternetAddress)?.let { it.personal ?: it.address }
-                uid to NoticeHeader(NoticeUidFlags.previewText(from, 160), NoticeUidFlags.previewText(message.subject, 240))
-            }
-        }.toMap()
+        @Suppress("UNCHECKED_CAST")
+        return folder.doCommand { NoticeUidFlags.fetchHeaders(it, uids) } as Map<Long, NoticeHeader>
     }
 
     /**

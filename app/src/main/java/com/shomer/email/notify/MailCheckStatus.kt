@@ -44,9 +44,11 @@ internal object MailCheckStatus {
         state(ctx).edit().putLong(attemptKey(id), now).putString(outcomeKey(id), outcome.name).commit()
     }
 
-    fun forget(ctx: Context, id: String) {
-        state(ctx).edit().remove(attemptKey(id)).remove(successKey(id)).remove(outcomeKey(id))
-            .remove("lastUid_$id").remove("uidValidity_$id").apply()
+    fun forget(ctx: Context, id: String, pendingKey: String? = null) {
+        val edit = state(ctx).edit().remove(attemptKey(id)).remove(successKey(id)).remove(outcomeKey(id))
+            .remove("lastUid_$id").remove("uidValidity_$id")
+        if (pendingKey != null) edit.remove(pendingKey)
+        check(edit.commit()) { "Couldn't clear local mail check state" }
     }
 
     fun exception(error: Throwable): Outcome = when (ConnectionFailure.from(error)) {

@@ -32,14 +32,11 @@ class PendingMailNoticeTest {
     }
 
     private fun batch(validity: Long, through: Long, uids: List<Long>, more: Boolean = false) =
-        ImapService.NotificationBatch(validity, through + 1, through, more, uids.map {
-            ImapService.Envelope(it, "Sender", "from@example.test", "Message $it",
-                0L, false, false, false, uidValidity = validity, mailboxObservation = through + 1)
-        })
+        ImapService.NotificationBatch(validity, through + 1, through, more, uids,
+            uids.takeLast(5).associateWith { ImapService.NoticeHeader("Sender", "Message $it") })
 
     private fun accept(batch: ImapService.NotificationBatch, ticket: Notifier.Ticket = Notifier.begin(ctx, account.id)): Boolean {
         MailDb.get(ctx).observeMailbox(account.id, "INBOX", batch.uidValidity, batch.mailboxObservation)
-        batch.unread.forEach { MailDb.get(ctx).upsertEnvelope(account.id, "INBOX", it) }
         return Notifier.acceptBatch(ctx, account, ticket, batch) { true }
     }
 
@@ -53,7 +50,7 @@ class PendingMailNoticeTest {
         assertTrue(accept(batch(10, 512, (1L..512L).toList(), true), initialTicket))
         val first = notice()
         val firstDismiss = shadowOf(checkNotNull(active()?.deleteIntent)).savedIntent.data
-        assertEquals("512 new messages", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("512 new arrivals", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
         assertTrue(accept(batch(10, 513, listOf(513))))
         assertFalse(accept(batch(10, 512, listOf(512)), initialTicket))
         assertEquals(513L, notice().count)
@@ -62,7 +59,7 @@ class PendingMailNoticeTest {
         assertNotEquals(firstDismiss, secondDismiss)
         Notifier.acknowledge(ctx, account.id, first.epoch, first.deliveredThrough)
         assertEquals(1L, notice().count)
-        assertEquals("1 new message", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("1 new arrival", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
         val latest = notice()
         Notifier.acknowledge(ctx, account.id, latest.epoch, latest.deliveredThrough)
         assertNull(active())
@@ -97,7 +94,6 @@ class PendingMailNoticeTest {
         Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, true) }
         assertTrue(accept(batch(30, 0, emptyList())))
         assertTrue(accept(batch(30, 1, listOf(1))))
-        assertEquals("Sender" to "Message 1", MailDb.get(ctx).notificationPreview(account.id, 30, 1))
         assertNotNull(active())
         assertTrue(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.any {
             it.contains("Message 1")
@@ -106,6 +102,51 @@ class PendingMailNoticeTest {
         assertNotNull(active())
         assertNull(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
         assertEquals(1L, notice().count)
+    }
+
+    @Test fun countOnlyIsDefaultAndNeitherAccountNorHeadersLeak() {
+        start()
+        assertFalse(Settings.notifyShowHeader(ctx))
+        assertTrue(accept(batch(30, 0, emptyList())))
+        assertTrue(accept(batch(30, 1, listOf(1))))
+        val extras = checkNotNull(active()).extras
+        assertEquals("New mail", extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertNull(extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
+        assertEquals("1 new arrival", extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+    }
+
+    @Test fun genuinelyNewArrivalsMayAlertButReconciledOrRepeatedBatchesStaySilent() {
+        start()
+        Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, true) }
+        assertTrue(accept(batch(31, 0, emptyList())))
+        assertTrue(accept(batch(31, 1, listOf(1))))
+        assertEquals(0, checkNotNull(active()).flags and Notification.FLAG_ONLY_ALERT_ONCE)
+        val observedBeforeRead = Notifier.begin(ctx, account.id)
+        Notifier.reconcileKnownMailboxChanges(ctx, account.id, 31, listOf(1))
+        val redacted = checkNotNull(active())
+        assertNull(redacted.extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
+        assertNotEquals(0, redacted.flags and Notification.FLAG_ONLY_ALERT_ONCE)
+        assertTrue(accept(batch(31, 1, emptyList()).copy(headers =
+            mapOf(1L to ImapService.NoticeHeader("Stale", "Stale"))), observedBeforeRead))
+        assertNull(checkNotNull(active()).extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
+        assertEquals(1L, notice().count)
+        assertTrue(accept(batch(31, 2, listOf(2))))
+        assertEquals(0, checkNotNull(active()).flags and Notification.FLAG_ONLY_ALERT_ONCE)
+        assertEquals(2L, notice().count)
+    }
+
+    @Test fun liveServerReconciliationDropsMissingOrReadPreviewWithoutChangingArrivalCount() {
+        start()
+        Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, true) }
+        assertTrue(accept(batch(32, 0, emptyList())))
+        assertTrue(accept(batch(32, 2, listOf(1, 2))))
+        val checked = Notifier.begin(ctx, account.id)
+        assertEquals(listOf(1L, 2L), checked.previewUids)
+        assertTrue(accept(batch(32, 2, emptyList()).copy(headers =
+            mapOf(2L to ImapService.NoticeHeader("Sender", "Still unread"))), checked))
+        val lines = checkNotNull(active()).extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+        assertEquals(listOf("Sender — Still unread"), lines?.map { it.toString() })
+        assertEquals(2L, notice().count)
     }
 
     @Test fun persistedStateIsBoundedAndDeduplicatesABatchAndStaleAcknowledgements() {
