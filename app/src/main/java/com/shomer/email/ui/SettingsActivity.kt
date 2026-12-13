@@ -219,24 +219,9 @@ class SettingsActivity : SoftKeyActivity() {
                 Notifier.updatePolicy(this) { Settings.setNotifyShowHeader(this, it == 0) }
         }
 
-        bindSpinner(
-            R.id.softkeySpinner,
-            listOf(
-                getString(R.string.settings_softkeys_off),
-                getString(R.string.settings_softkeys_auto),
-                getString(R.string.settings_softkeys_custom)
-            ),
-            softkeyModes.indexOf(SoftKeys.mode(this)).coerceAtLeast(0)
-        ) {
-            val m = softkeyModes[it]
-            if (m == "custom") {
-                if (SoftKeys.mode(this) != "custom") {
-                    // Learn screen stores the codes and switches the mode on save.
-                    startActivity(Intent(this, SoftKeyLearnActivity::class.java))
-                }
-            } else if (m != SoftKeys.mode(this)) {
-                SoftKeys.setMode(this, m)
-            }
+        bindSoftkeyMode()
+        findViewById<View>(R.id.relearnSoftkeysButton).setOnClickListener {
+            configureSoftkeys.launch(Intent(this, SoftKeyLearnActivity::class.java))
         }
 
         bindSpinner(
@@ -371,6 +356,29 @@ class SettingsActivity : SoftKeyActivity() {
             != PackageManager.PERMISSION_GRANTED
         ) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 77)
+        }
+    }
+
+    private val configureSoftkeys = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { bindSoftkeyMode() }
+
+    private fun bindSoftkeyMode() {
+        bindSpinner(
+            R.id.softkeySpinner,
+            listOf(getString(R.string.settings_softkeys_off), getString(R.string.settings_softkeys_auto),
+                getString(R.string.settings_softkeys_custom)),
+            softkeyModes.indexOf(SoftKeys.mode(this)).coerceAtLeast(0)
+        ) {
+            val m = softkeyModes[it]
+            if (m == SoftKeys.mode(this)) return@bindSpinner
+            if (m == "custom" && SoftKeys.customCodes(this) == null) {
+                val saved = softkeyModes.indexOf(SoftKeys.mode(this)).coerceAtLeast(0)
+                findViewById<Spinner>(R.id.softkeySpinner).setSelection(saved, false)
+                configureSoftkeys.launch(Intent(this, SoftKeyLearnActivity::class.java))
+            } else {
+                SoftKeys.setMode(this, m)
+            }
         }
     }
 

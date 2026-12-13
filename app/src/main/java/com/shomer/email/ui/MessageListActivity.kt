@@ -1,9 +1,7 @@
 package com.shomer.email.ui
 
-import android.Manifest
 import android.app.Activity
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -15,8 +13,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.core.view.doOnNextLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -27,6 +23,10 @@ import com.shomer.email.Settings
 import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.AccountRemoval
+import com.shomer.email.notify.Notifier
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
@@ -48,6 +48,13 @@ class MessageListActivity : SoftKeyActivity() {
     companion object {
         const val EXTRA_ACCOUNT_ID = "accountId"
         const val EXTRA_FOLDER = "folder"
+        internal const val DISPLAY_WINDOW = 180
+        private const val MAX_FILTER = 50
+        private const val MAX_SEARCH_QUERY = 250
+        private const val REFRESH_STALE_MS = 15 * 60_000L
+
+        internal fun shouldAutoRefresh(minutes: Int, last: Long, now: Long): Boolean =
+            minutes > 0 || (minutes == -1 && (last <= 0 || now - last > REFRESH_STALE_MS))
     }
 
     private lateinit var account: MailAccount
@@ -70,11 +77,15 @@ class MessageListActivity : SoftKeyActivity() {
     private var searchStatus: String? = null
     private var loading = false
     private var pendingLoadOlder = false
+    private var cachedOffset = 0
+    private var cachedHasMore = false
+    private var prefetchJob: Job? = null
 
     /** Rows before any T9 filter (the folder's cache). */
     private data class IndexedRow(val mail: MailDb.CachedMessage, val index: T9.Index)
     private data class ListSnapshot(
-        val validity: Long, val rows: List<IndexedRow>, val conversations: List<List<IndexedRow>>
+        val validity: Long, val rows: List<IndexedRow>, val conversations: List<List<IndexedRow>>,
+        val hasMore: Boolean = false
     )
     private var index = ListSnapshot(0L, emptyList(), emptyList())
     private var renderRevision = 0L
@@ -99,7 +110,14 @@ class MessageListActivity : SoftKeyActivity() {
     private fun currentTarget() = FolderTarget(folder, db.mailboxUidValidity(account.id, folder))
     private fun service(target: FolderTarget) = ImapService(account, target.folder, target.validity)
 
+    private class PartialMarkRead : Exception()
+
     private fun actionError(error: Throwable? = null) {
+        if (error is PartialMarkRead) {
+            renderCache(focusFirst = false)
+            Toast.makeText(this, R.string.mailbox_mark_read_partial, Toast.LENGTH_LONG).show()
+            return
+        }
         if (error is com.shomer.email.mail.LegacyMove.Interrupted) {
             LegacyMoveNotice.show(this, error.state)
             return
@@ -123,8 +141,14 @@ class MessageListActivity : SoftKeyActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val explicitAccount = intent.getStringExtra(EXTRA_ACCOUNT_ID)
-        val loaded = if (intent.hasExtra(EXTRA_ACCOUNT_ID)) AccountStore.get(this, explicitAccount)
+        val loaded = runCatching {
+            if (intent.hasExtra(EXTRA_ACCOUNT_ID)) AccountStore.get(this, explicitAccount)
             else AccountStore.list(this).firstOrNull()
+        }.getOrElse {
+            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         if (loaded == null) {
             if (intent.hasExtra(EXTRA_ACCOUNT_ID)) {
                 Toast.makeText(this, R.string.inbox_account_removed, Toast.LENGTH_LONG).show()
@@ -138,7 +162,20 @@ class MessageListActivity : SoftKeyActivity() {
         com.shomer.email.notify.Notifier.acknowledgeAsync(this, intent, "open")
         folder = savedInstanceState?.getString(EXTRA_FOLDER) ?: intent.getStringExtra(EXTRA_FOLDER) ?: "INBOX"
         db = MailDb.get(this)
-
+        savedInstanceState?.takeIf { it.getString("savedAccount") == account.id }?.takeIf { it.getLong("savedValidity") == db.mailboxUidValidity(account.id, folder) &&
+            it.getLong("savedValidity") > 0L }?.let { saved ->
+            renderedValidity = saved.getLong("savedValidity")
+            cachedOffset = saved.getInt("cachedOffset").coerceIn(0, 5000)
+            searchQuery = saved.getString("searchQuery")?.take(MAX_SEARCH_QUERY)
+            t9.append(saved.getString("keypadDigits").orEmpty().take(MAX_FILTER))
+            openThread = saved.getLongArray("conversation")?.take(DISPLAY_WINDOW)?.toSet()?.takeIf { it.isNotEmpty() }
+            selected = saved.getLongArray("selection")?.take(DISPLAY_WINDOW)?.toMutableSet()
+            selectionTarget = selected?.let { FolderTarget(folder, renderedValidity) }
+            val focused = saved.getLong("focusUid")
+            if (focused > 0L) pendingReaderFocus = MessageAdapter.MessageKey(account.id, folder, renderedValidity, focused)
+            val original = saved.getLong("originalGroupUid")
+            if (original > 0L) conversationReturn = MessageAdapter.MessageKey(account.id, folder, renderedValidity, original)
+        }
         setContentView(R.layout.activity_message_list)
         com.shomer.email.input.SoftKeys.maybeOfferSetup(this)
         titleView = findViewById(R.id.listTitle)
@@ -157,7 +194,10 @@ class MessageListActivity : SoftKeyActivity() {
         findViewById<Button>(R.id.composeButton).setOnClickListener { compose() }
         findViewById<Button>(R.id.refreshButton).setOnClickListener {
             val q = searchQuery
-            if (q != null) runSearch(q) else refresh(silent = false)
+            if (q != null) runSearch(q) else {
+                cancelOwnedRequests()
+                refresh(silent = false)
+            }
         }
         findViewById<Button>(R.id.foldersButton).setOnClickListener { pickFolder() }
         findViewById<Button>(R.id.moreButton).setOnClickListener { moreMenu() }
@@ -166,27 +206,39 @@ class MessageListActivity : SoftKeyActivity() {
         // Soft keys (when enabled): most-used actions for this screen.
         normalSoftKeys()
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.READ_CONTACTS), 1)
-        }
-
         renderCache(focusFirst = true)
-        // "On open" mode (-1) only auto-refreshes when the cache is stale.
-        val auto = Settings.autoRefreshMinutes(this)
-        val stale = System.currentTimeMillis() -
-                Settings.lastRefresh(this, account.id, folder) > 15 * 60_000L
-        if (auto != -1 || stale) refresh(silent = adapter.itemCount > 0)
+        if (searchQuery == null) autoOpen()
+        else searchStatus = getString(R.string.search_restored)
+        if (selected != null) selectionSoftKeys()
     }
 
     override fun onResume() {
         super.onResume()
         if (!::account.isInitialized || isFinishing) return
-        if (AccountStore.get(this, account.id) == null) {
+        val updated = runCatching { AccountStore.get(this, account.id) }.getOrElse {
+            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        if (updated == null) {
             Toast.makeText(this, R.string.inbox_account_removed, Toast.LENGTH_LONG).show()
             finish()
             return
+        }
+        if (account != updated) {
+            account = updated
+            ++folderVisit
+            ++searchRevision
+            cancelOwnedRequests()
+            prefetchJob?.cancel()
+            loading = false
+            pendingLoadOlder = false
+            beforeUid = null
+            windowLoaded = false
+            searchServerUids = emptySet()
+            searchServerValidity = 0L
+            updateTitle()
+            if (searchQuery == null) autoOpen() else searchStatus = getString(R.string.search_restored)
         }
         renderCache(focusFirst = false)
         scheduleAutoRefresh()
@@ -199,14 +251,31 @@ class MessageListActivity : SoftKeyActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(EXTRA_FOLDER, folder)
+        if (::account.isInitialized && ::list.isInitialized && renderedValidity > 0L) {
+            outState.putString("savedAccount", account.id)
+            outState.putLong("savedValidity", renderedValidity)
+            outState.putInt("cachedOffset", cachedOffset)
+            outState.putString("searchQuery", searchQuery?.take(MAX_SEARCH_QUERY))
+            outState.putString("keypadDigits", t9.take(MAX_FILTER).toString())
+            openThread?.let { outState.putLongArray("conversation", it.take(DISPLAY_WINDOW).toLongArray()) }
+            selected?.let { outState.putLongArray("selection", it.take(DISPLAY_WINDOW).toLongArray()) }
+            outState.putLong("originalGroupUid", conversationReturn?.uid ?: 0L)
+            val key = currentFocus?.let(list::findContainingViewHolder)?.bindingAdapterPosition?.let(adapter::keyAt)
+            outState.putLong("focusUid", key?.uid ?: pendingReaderFocus?.uid ?: 0L)
+        }
         super.onSaveInstanceState(outState)
     }
 
     override fun onPause() {
-        movePickerRequest++
-        cancelFolderRequest()
+        cancelOwnedRequests()
+        prefetchJob?.cancel()
         super.onPause()
         autoRefreshHandler.removeCallbacks(autoRefreshRunnable)
+    }
+
+    private fun autoOpen() {
+        if (shouldAutoRefresh(Settings.autoRefreshMinutes(this),
+                Settings.lastRefresh(this, account.id, folder), System.currentTimeMillis())) refresh(silent = true)
     }
 
     private fun scheduleAutoRefresh() {
@@ -231,8 +300,10 @@ class MessageListActivity : SoftKeyActivity() {
     // ---- Search all mail (server IMAP SEARCH + offline cache) ----
 
     private fun searchDialog() {
+        cancelOwnedRequests()
         val field = EditText(this).apply {
             setSingleLine()
+            filters = arrayOf(android.text.InputFilter.LengthFilter(MAX_SEARCH_QUERY))
             hint = getString(R.string.search_hint)
             setText(searchQuery ?: "")
             setSelection(text.length)
@@ -250,6 +321,9 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun runSearch(q: String) {
+        cancelOwnedRequests()
+        val activeAccount = account
+        cachedOffset = 0
         val revision = ++searchRevision
         val source = folder
         val visit = folderVisit
@@ -270,8 +344,8 @@ class MessageListActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val found = ImapService(account, source).searchPage(q)
-                    cachePage(source, found)
+                    val found = ImapService(activeAccount, source).searchPage(q)
+                    cachePage(activeAccount, source, found)
                     found
                 }
             }
@@ -282,8 +356,11 @@ class MessageListActivity : SoftKeyActivity() {
                 searchServerUids = page.envelopes.map { it.uid }.toSet()
                 renderCache(focusFirst = false) {
                     if (searchRevision == revision) {
-                        searchStatus = getString(if (page.searchTruncated) R.string.search_limited_fmt
-                            else R.string.search_done_fmt, adapter.itemCount)
+                        searchStatus = getString(when {
+                            page.searchIncomplete -> R.string.search_incomplete_fmt
+                            page.searchTruncated || cachedHasMore -> R.string.search_limited_fmt
+                            else -> R.string.search_done_fmt
+                        }, index.rows.size)
                         if (t9.isEmpty()) searchStatus?.let(::showStatus)
                     }
                 }
@@ -291,7 +368,7 @@ class MessageListActivity : SoftKeyActivity() {
                 renderCache(focusFirst = false) {
                     if (searchRevision == revision) {
                         searchStatus = getString(R.string.search_cached_failure_fmt,
-                            getString(syncFailure(it)), adapter.itemCount)
+                            getString(syncFailure(it)), index.rows.size)
                         if (t9.isEmpty()) searchStatus?.let(::showStatus)
                     }
                 }
@@ -321,13 +398,15 @@ class MessageListActivity : SoftKeyActivity() {
         t9.setLength(0)
         status.visibility = View.GONE
         updateTitle()
-        renderCache(focusFirst = false)
         val returning = conversationReturn
         conversationReturn = null
-        requestRowFocus(returning)
+        pendingReaderFocus = returning
+        renderCache(focusFirst = false)
     }
 
     private fun exitSearch() {
+        cancelOwnedRequests()
+        cachedOffset = 0
         ++searchRevision
         searchQuery = null
         searchStatus = null
@@ -345,6 +424,8 @@ class MessageListActivity : SoftKeyActivity() {
         val revision = ++renderRevision
         val nav = navigationRevision
         val query = searchQuery
+        val activeAccount = account
+        val offset = if (query == null) cachedOffset else 0
         val serverValidity = searchServerValidity
         val serverUids = searchServerUids
         val unreadFirst = Settings.sortUnreadFirst(this)
@@ -352,20 +433,21 @@ class MessageListActivity : SoftKeyActivity() {
         renderJob?.cancel()
         renderJob = lifecycleScope.launch {
             val snapshot = withContext(Dispatchers.IO) {
-                val validity = db.mailboxUidValidity(account.id, source)
-                val rows = if (query == null) db.listRows(account.id, source, unreadFirst)
-                    else db.searchRows(account.id, source, query, serverValidity, serverUids)
-                val indexed = rows.filter { it.uidValidity == validity }.map {
+                val validity = db.mailboxUidValidity(activeAccount.id, source)
+                val rows = if (query == null) db.listRows(activeAccount.id, source, unreadFirst, DISPLAY_WINDOW + 1, offset)
+                    else db.searchRows(activeAccount.id, source, query, serverValidity, serverUids, DISPLAY_WINDOW + 1, 0)
+                val indexed = rows.take(DISPLAY_WINDOW).filter { it.uidValidity == validity }.map {
                     IndexedRow(it, T9.index(it.fromName, it.fromEmail, it.subject))
                 }
                 val byUid = indexed.associateBy { it.mail.uid }
                 val groups = if (threaded) Threads.group(indexed.map { it.mail })
                     .map { group -> group.map { byUid.getValue(it.uid) } } else emptyList()
-                ListSnapshot(validity, indexed, groups)
+                ListSnapshot(validity, indexed, groups, rows.size > DISPLAY_WINDOW)
             }
             if (visit != folderVisit || revision != renderRevision) return@launch
             if (snapshot.validity != renderedValidity) {
                 renderedValidity = snapshot.validity
+                cachedOffset = 0
                 selected = null
                 selectionTarget = null
                 openThread = null
@@ -377,8 +459,18 @@ class MessageListActivity : SoftKeyActivity() {
             pendingReaderFocus = null
             val focused = list.findFocus()?.let(list::findContainingViewHolder)
                 ?.bindingAdapterPosition?.let(adapter::keyAt)
+            if (offset > 0 && snapshot.rows.isEmpty()) {
+                cachedOffset = (offset - DISPLAY_WINDOW).coerceAtLeast(0)
+                renderCache(focusFirst = true, after = after)
+                return@launch
+            }
             index = snapshot
+            cachedHasMore = snapshot.hasMore
             show()
+            if (query != null && searchStatus == getString(R.string.search_restored)) {
+                searchStatus = getString(R.string.search_restored_fmt, index.rows.size)
+                if (t9.isEmpty()) searchStatus?.let(::showStatus)
+            }
             updateLoadOlderVisibility()
             if (nav == navigationRevision) {
                 val returned = fallback?.takeIf { it.generation == snapshot.validity }?.let { key ->
@@ -479,7 +571,7 @@ class MessageListActivity : SoftKeyActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
             navigationRevision++
-            cancelFolderRequest()
+            if (event.repeatCount == 0) cancelOwnedRequests()
         }
         val revision = navigationRevision
         // a Menu key opens More, on key up so the menu's window doesn't get the release
@@ -496,7 +588,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && event.repeatCount == 0) {
-            t9.append('0' + (keyCode - KeyEvent.KEYCODE_0))
+            if (t9.length < MAX_FILTER) t9.append('0' + (keyCode - KeyEvent.KEYCODE_0))
             show()
             focusFirstRow()
             return true
@@ -529,7 +621,7 @@ class MessageListActivity : SoftKeyActivity() {
     /** Searching is not mailbox paging. Hide the ordinary page control there. */
     private fun updateLoadOlderVisibility() {
         loadOlder.visibility = if (searchQuery == null && openThread == null &&
-            selected == null && t9.isEmpty() && (!windowLoaded || beforeUid != null) &&
+            selected == null && t9.isEmpty() && (cachedHasMore || !windowLoaded || beforeUid != null) &&
             (adapter.itemCount > 0 || beforeUid != null)) View.VISIBLE else View.GONE
     }
 
@@ -537,13 +629,14 @@ class MessageListActivity : SoftKeyActivity() {
         if (loading) return
         val source = folder
         val visit = folderVisit
+        val activeAccount = account
         loading = true
         if (!silent) showStatus(getString(R.string.list_loading))
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    ImapService(account, source).fetchPage(null, pageSize).also { cachePage(source, it) }
+                    ImapService(activeAccount, source).fetchPage(null, pageSize).also { cachePage(activeAccount, source, it) }
                 }
             }
             if (visit != folderVisit) return@launch
@@ -558,7 +651,7 @@ class MessageListActivity : SoftKeyActivity() {
                         if (adapter.itemCount == 0) showStatus(getString(R.string.list_empty)) else hideStatus()
                     }
                 }
-                lifecycleScope.launch(Dispatchers.IO) { prefetchBodies(source, page) }
+                startPrefetch(activeAccount, source, page)
                 if (pendingLoadOlder) {
                     pendingLoadOlder = false
                     loadOlderPage()
@@ -573,14 +666,23 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
-    private fun cachePage(source: String, page: ImapService.Page) {
-        if (!db.cachePage(account.id, source, page)) throw ImapService.MailboxChanged()
+    private fun cachePage(activeAccount: MailAccount, source: String, page: ImapService.Page) {
+        if (AccountRemoval.withCurrentAccount(this, activeAccount) {
+            db.cachePage(activeAccount.id, source, page)
+        } != true) throw ImapService.MailboxChanged()
     }
 
     private fun loadOlderPage() {
         if (searchQuery != null || openThread != null || t9.isNotEmpty() || selected != null) return
+        cancelOwnedRequests()
+        if (cachedHasMore && cachedOffset < 5000) {
+            cachedOffset += DISPLAY_WINDOW
+            renderCache(focusFirst = true)
+            return
+        }
         val target = currentTarget()
         val visit = folderVisit
+        val activeAccount = account
         if (!windowLoaded || windowValidity != target.validity) {
             pendingLoadOlder = true
             refresh(silent = true)
@@ -593,7 +695,8 @@ class MessageListActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
             val result = withContext(Dispatchers.IO) {
-                runCatching { service(target).fetchPage(before, pageSize).also { cachePage(target.folder, it) } }
+                runCatching { ImapService(activeAccount, target.folder, target.validity).fetchPage(before, pageSize)
+                    .also { cachePage(activeAccount, target.folder, it) } }
             }
             if (visit != folderVisit) return@launch
             loading = false
@@ -614,26 +717,32 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
-    /** Cache newest bodies with PEEK and the generation selected during listing. */
-    private fun prefetchBodies(source: String, page: ImapService.Page) {
-        val svc = service(FolderTarget(source, page.uidValidity))
-        val limit = Settings.prefetchBodies(this)
-        var done = 0
-        for (e in page.envelopes) {
-            if (done >= limit || db.mailboxUidValidity(account.id, source) != page.uidValidity) break
-            if (db.message(account.id, source, e.uid, page.uidValidity)?.bodyFetched == true) continue
+    /** One cooperative prefetch lane; do not start more sessions while an older fetch unwinds. */
+    private fun startPrefetch(activeAccount: MailAccount, source: String, page: ImapService.Page) {
+        if (prefetchJob?.isCompleted == false) return
+        val cap = Settings.prefetchBodies(this).coerceIn(0, 25)
+        if (cap == 0) return
+        prefetchJob = lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
-                svc.fetchMessage(e.uid, markSeen = false)?.let { full ->
-                    db.saveBody(account.id, source, e.uid, full.body.plain, full.body.html,
-                        full.body.blockedParts, com.shomer.email.attach.AttachmentOps.metasToJson(full.body.attachments),
-                        page.uidValidity)
+                val uids = page.envelopes.asSequence().filter {
+                    db.message(activeAccount.id, source, it.uid, page.uidValidity)?.bodyFetched != true
+                }.take(cap).map { it.uid }.toList()
+                val svc = ImapService(activeAccount, source, page.uidValidity)
+                svc.fetchBodies(uids, {
+                    isActive && db.mailboxUidValidity(activeAccount.id, source) == page.uidValidity
+                }) { full ->
+                    if (isActive) AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) {
+                        db.saveBody(activeAccount.id, source, full.envelope.uid, full.body.plain, full.body.html,
+                            full.body.blockedParts, com.shomer.email.attach.AttachmentOps.metasToJson(full.body.attachments),
+                            page.uidValidity)
+                    }
                 }
             }
-            done++
         }
     }
 
     private fun openMessage(position: Int) {
+        cancelOwnedRequests()
         val msg = adapter.getItem(position) ?: return
         val rowKey = adapter.keyAt(position)
         val sel = selected
@@ -650,14 +759,16 @@ class MessageListActivity : SoftKeyActivity() {
             openConversation(group, rowKey)
             return
         }
-        cancelFolderRequest()
+        val first = (position - 32).coerceAtLeast(0)
+        val last = (position + 33).coerceAtMost(adapter.itemCount)
+        val shortWindow = LongArray(last - first) { adapter.getItem(first + it)!!.uid }
         reader.launch(
             Intent(this, ReadActivity::class.java)
                 .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, account.id)
                 .putExtra(ReadActivity.EXTRA_FOLDER, msg.folder)
                 .putExtra(ReadActivity.EXTRA_UID_VALIDITY, msg.uidValidity)
-                .putExtra(ReadActivity.EXTRA_UIDS, adapter.uidList())
-                .putExtra(ReadActivity.EXTRA_INDEX, position)
+                .putExtra(ReadActivity.EXTRA_UIDS, shortWindow)
+                .putExtra(ReadActivity.EXTRA_INDEX, position - first)
         )
     }
 
@@ -676,6 +787,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun compose() {
+        cancelOwnedRequests()
         startActivity(
             Intent(this, ComposeActivity::class.java)
                 .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
@@ -864,12 +976,16 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun pickFolder(forceRefresh: Boolean = false) {
+        cancelOwnedRequests()
         val request = ++folderRequest
         val visit = folderVisit
-        val accountId = account.id
+        val activeAccount = account
+        val accountId = activeAccount.id
         val prefs = getSharedPreferences("imap_folder_choices", MODE_PRIVATE)
-        val cached = prefs.getString(accountId, null)?.let { raw ->
-            runCatching { JSONArray(raw).let { a -> List(a.length()) { a.getString(it) } } }.getOrNull()
+        val cached = prefs.getString(accountId, null)?.takeIf { it.length <= 64_000 }?.let { raw ->
+            runCatching { JSONArray(raw).let { a ->
+                List(minOf(a.length(), 128)) { a.getString(it) }.filter { it.length in 1..240 }
+            } }.getOrNull()
         }.orEmpty()
         if (cached.isNotEmpty() && !forceRefresh) {
             showFolderChoices(cached, cachedOnly = true)
@@ -879,15 +995,21 @@ class MessageListActivity : SoftKeyActivity() {
         showStatus(getString(R.string.folders_loading))
         lifecycleScope.launch {
             val folders = withContext(Dispatchers.IO) {
-                runCatching { ImapService(account).listFolders() }.getOrNull()?.takeIf { it.isNotEmpty() }
-                    ?.also { prefs.edit().putString(accountId, JSONArray(it).toString()).apply() }
+                runCatching { ImapService(activeAccount).folderListing() }.getOrNull()
             }
-            if (request != folderRequest || visit != folderVisit) return@launch
+            if (request != folderRequest || visit != folderVisit || activeAccount != account) return@launch
+            val bounded = folders?.names?.filter { it.length in 1..240 }?.take(128).orEmpty()
+            val limited = folders?.incomplete == true || bounded.size < (folders?.names?.size ?: 0)
+            if (bounded.isNotEmpty()) {
+                AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) {
+                    prefs.edit().putString(accountId, JSONArray(bounded).toString()).apply()
+                }
+            }
             folderLoading = false
             if (status.text == getString(R.string.folders_loading)) hideStatus()
             if (isFinishing || !hasWindowFocus() ||
                 !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
-            if (folders != null) showFolderChoices(folders, cachedOnly = false)
+            if (bounded.isNotEmpty()) showFolderChoices(bounded, cachedOnly = false, limited = limited)
             else if (cached.isNotEmpty()) {
                 Toast.makeText(this@MessageListActivity, R.string.folders_cached_notice, Toast.LENGTH_SHORT).show()
                 showFolderChoices(cached, cachedOnly = true)
@@ -895,14 +1017,21 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
-    private fun showFolderChoices(folders: List<String>, cachedOnly: Boolean) {
+    private fun showFolderChoices(folders: List<String>, cachedOnly: Boolean, limited: Boolean = false) {
         val dialog = AlertDialog.Builder(this)
-            .setTitle(if (cachedOnly) R.string.folders_cached_title else R.string.folders_title)
+            .setTitle(when {
+                cachedOnly -> R.string.folders_cached_title
+                limited -> R.string.folders_limited_title
+                else -> R.string.folders_title
+            })
             .setSingleChoiceItems(folders.toTypedArray(), folders.indexOf(folder)) { d, which ->
                 d.dismiss()
                 val chosen = folders[which]
                 if (chosen == folder) return@setSingleChoiceItems
-                ++composeRequest
+                cancelOwnedRequests()
+                prefetchJob?.cancel()
+                cachedOffset = 0
+                cachedHasMore = false
                 folder = chosen
                 pendingReaderFocus = null
                 conversationReturn = null
@@ -925,7 +1054,7 @@ class MessageListActivity : SoftKeyActivity() {
                 show()
                 updateTitle()
                 renderCache(focusFirst = true)
-                refresh(silent = false)
+                autoOpen()
             }
             .setNegativeButton(android.R.string.cancel, null)
         if (cachedOnly) dialog.setNeutralButton(R.string.folders_refresh_choices) { _, _ ->
@@ -970,10 +1099,30 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
+    private val contactsPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!::adapter.isInitialized || isFinishing) return@registerForActivityResult
+        if (granted) adapter.notifyDataSetChanged()
+        else Toast.makeText(this, R.string.contacts_photos_permission_off, Toast.LENGTH_LONG).show()
+    }
+
     private fun moreMenu() {
+        cancelOwnedRequests()
         val entries = ArrayList<Pair<String, () -> Unit>>()
+        if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.READ_CONTACTS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            entries.add(getString(R.string.contacts_photos_permission) to {
+                AlertDialog.Builder(this).setTitle(R.string.contacts_photos_permission)
+                    .setMessage(R.string.contacts_photos_permission_reason)
+                    .setPositiveButton(android.R.string.ok) { _, _ -> contactsPermission.launch(android.Manifest.permission.READ_CONTACTS) }
+                    .setNegativeButton(android.R.string.cancel, null).show()
+            })
+        }
         entries.add(getString(R.string.menu_search) to { searchDialog() })
         if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
+        if (cachedOffset > 0 && searchQuery == null) entries.add(getString(R.string.mailbox_newest_window) to {
+            cachedOffset = 0
+            renderCache(focusFirst = true)
+        })
         val localDrafts = db.pendingList(PendingMail.DRAFTS, account.id)
         val nDrafts = localDrafts.size + recoverableDrafts().size
         val nOut = db.pendingCount(PendingMail.OUTBOX, account.id)
@@ -1004,6 +1153,7 @@ class MessageListActivity : SoftKeyActivity() {
     // ---- Long-press message actions ----
 
     private fun showActions(position: Int) {
+        cancelOwnedRequests()
         val msg = adapter.getItem(position) ?: return
         if (selected != null) { bulkActions(); return }
         val conversation = threadOf[msg.uid]?.takeIf { it.size > 1 }
@@ -1063,12 +1213,13 @@ class MessageListActivity : SoftKeyActivity() {
         selected = members.toMutableSet()
         updateTitle()
         show()
-        // Shomer: no hint line; the soft-key bar names what the keys do while selecting.
-        setSoftKeys(
-            getString(R.string.select_soft_done), { endSelect() },
-            getString(R.string.select_actions), { bulkActions() }
-        )
+        selectionSoftKeys()
     }
+
+    private fun selectionSoftKeys() = setSoftKeys(
+        getString(R.string.select_soft_done), { endSelect() },
+        getString(R.string.select_actions), { bulkActions() }
+    )
 
     /** Soft keys (when enabled): most-used actions for this screen. */
     private fun normalSoftKeys() = setSoftKeys(
@@ -1086,6 +1237,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun bulkActions() {
+        cancelOwnedRequests()
         val sel = selected?.toList() ?: return
         val source = selectionTarget ?: return
         if (source != currentTarget()) { endSelect(); actionError(ImapService.MailboxChanged()); return }
@@ -1110,6 +1262,7 @@ class MessageListActivity : SoftKeyActivity() {
                 when (which) {
                     0, 1 -> applyAction(source, isBulk = true, onSuccess = {
                         sel.forEach { db.setSeen(account.id, source.folder, it, which == 0, source.validity) }
+                        if (which == 0) redactNotification(source, sel)
                     }) { it.setSeenBulk(sel, which == 0) }
                     2, 3 -> applyAction(source, isBulk = true, onSuccess = {
                         sel.forEach { db.setFlagged(account.id, source.folder, it, which == 2, source.validity) }
@@ -1140,16 +1293,20 @@ class MessageListActivity : SoftKeyActivity() {
             Toast.makeText(this, R.string.mailbox_change_busy, Toast.LENGTH_SHORT).show()
             return
         }
+        val activeAccount = account
+        val visit = folderVisit
         mutating = true
         lifecycleScope.launch {
             val result = try {
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        action(service(source)).also { if (it) onSuccess() }
+                        action(ImapService(activeAccount, source.folder, source.validity)).also { ok ->
+                            if (ok) AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) { onSuccess() }
+                        }
                     }
                 }
             } finally { mutating = false }
-            if (source.folder != folder) return@launch
+            if (source.folder != folder || visit != folderVisit || account != activeAccount) return@launch
             if (result.getOrDefault(false)) {
                 if (isBulk && source == selectionTarget) endSelect()
                 renderCache(focusFirst = false)
@@ -1159,6 +1316,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun markAllRead() {
+        cancelOwnedRequests()
         val source = currentTarget()
         val visit = folderVisit
         val dialog = AlertDialog.Builder(this)
@@ -1170,8 +1328,18 @@ class MessageListActivity : SoftKeyActivity() {
                     actionError(ImapService.MailboxChanged())
                     return@setPositiveButton
                 }
-                applyAction(source, done = R.string.mark_all_read_done,
-                    onSuccess = { db.setSeenAll(account.id, source.folder, true, source.validity) }) { it.markAllSeen() }
+                val activeAccount = account
+                applyAction(source, done = R.string.mark_all_read_done, onSuccess = {}) { svc ->
+                    val batch = svc.markAllSeen()
+                    AccountRemoval.withCurrentAccount(this, activeAccount) {
+                        db.applyConfirmedSeen(activeAccount.id, source.folder, batch.confirmed, source.validity)
+                        if (source.folder.equals("INBOX", true) && batch.confirmed.isNotEmpty()) {
+                            Notifier.reconcileKnownMailboxChanges(this, activeAccount.id, source.validity, batch.confirmed)
+                        }
+                    }
+                    if (!batch.complete) throw PartialMarkRead()
+                    true
+                }
             }.show()
         dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
             isFocusableInTouchMode = true
@@ -1180,7 +1348,10 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun toggleSeen(msg: MailDb.CachedMessage, seen: Boolean) =
-        applyAction(target(msg), onSuccess = { db.setSeen(account.id, msg.folder, msg.uid, seen, msg.uidValidity) }) {
+        applyAction(target(msg), onSuccess = {
+            db.setSeen(account.id, msg.folder, msg.uid, seen, msg.uidValidity)
+            if (seen) redactNotification(target(msg), listOf(msg.uid))
+        }) {
             it.setSeen(msg.uid, seen)
         }
 
@@ -1190,46 +1361,82 @@ class MessageListActivity : SoftKeyActivity() {
         }
 
     private var composeRequest = 0L
+    private var composeLoading = false
+    private var composeConfirm: AlertDialog? = null
 
-    private fun withBody(source: MailDb.CachedMessage, replying: Boolean, block: (MailDb.CachedMessage) -> Unit) {
+    private fun cancelOwnedRequests() {
+        ++composeRequest
+        ++movePickerRequest
+        val confirm = composeConfirm
+        composeConfirm = null
+        confirm?.dismiss()
+        cancelFolderRequest()
+        if (composeLoading && ::status.isInitialized && status.text == getString(R.string.list_loading)) hideStatus()
+        composeLoading = false
+    }
+
+    private fun withBody(
+        source: MailDb.CachedMessage, replying: Boolean,
+        block: (MailDb.CachedMessage, () -> Boolean) -> AlertDialog?
+    ) {
         if (source.folder != folder) return
-        val request = ++composeRequest
+        cancelOwnedRequests()
+        val request = composeRequest
+        val activeAccount = account
+        val visit = folderVisit
         val loadingBody = MessageComposeActions.needsFetch(source, replying)
+        composeLoading = loadingBody
         if (loadingBody) showStatus(getString(R.string.list_loading))
+        fun current() = request == composeRequest && visit == folderVisit && account == activeAccount &&
+            target(source) == currentTarget() && !isFinishing &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         lifecycleScope.launch {
             val message = withContext(Dispatchers.IO) {
-                runCatching { MessageComposeActions.loadSource(db, account, source, replying) }.getOrNull()
+                runCatching { MessageComposeActions.loadSource(this@MessageListActivity, db, activeAccount, source, replying) }.getOrNull()
             }
-            if (request != composeRequest || source.folder != folder ||
-                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+            // A click started in a just-dismissed dialog can return before the Inbox regains focus.
+            repeat(8) { if (current() && !hasWindowFocus()) delay(25) }
+            if (!current() || !hasWindowFocus()) return@launch
+            composeLoading = false
             if (loadingBody) hideStatus()
-            if (message == null) MessageComposeActions.unavailable(this@MessageListActivity) else block(message)
+            if (message == null) {
+                MessageComposeActions.unavailable(this@MessageListActivity)
+            } else {
+                composeConfirm = block(message, ::current)?.also { confirm ->
+                    confirm.setOnDismissListener { if (composeConfirm === confirm) composeConfirm = null }
+                }
+            }
         }
     }
 
     private fun replyTo(source: MailDb.CachedMessage, all: Boolean = false) {
-        withBody(source, replying = true) { MessageComposeActions.reply(this, account, it, all) }
+        withBody(source, replying = true) { message, valid -> MessageComposeActions.reply(this, account, message, all, valid) }
     }
 
     private fun forward(source: MailDb.CachedMessage) {
-        withBody(source, replying = false) { MessageComposeActions.forward(this, account, it) }
+        withBody(source, replying = false) { message, valid -> MessageComposeActions.forward(this, account, message, valid) }
     }
 
     private var movePickerRequest = 0L
 
     private fun moveDialog(source: FolderTarget, uids: List<Long>, bulk: Boolean = false) {
-        val request = ++movePickerRequest
+        cancelOwnedRequests()
+        val request = movePickerRequest
         val visit = folderVisit
         val nav = navigationRevision
         lifecycleScope.launch {
-            val folders = withContext(Dispatchers.IO) { runCatching { service(source).listFolders() }.getOrNull() }
+            val folders = withContext(Dispatchers.IO) { runCatching { service(source).folderListing() }.getOrNull() }
+            repeat(8) {
+                if (request == movePickerRequest && visit == folderVisit && !hasWindowFocus()) delay(25)
+            }
             if (!isCurrentMovePicker(request, visit, nav, source)) return@launch
-            val targets = folders?.filter { it != source.folder }
+            val targets = folders?.names?.filter { it != source.folder }
             if (targets.isNullOrEmpty()) {
                 Toast.makeText(this@MessageListActivity, R.string.folders_error, Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            AlertDialog.Builder(this@MessageListActivity).setTitle(R.string.action_move)
+            val title = if (folders?.incomplete == true) R.string.mailbox_move_limited else R.string.action_move
+            AlertDialog.Builder(this@MessageListActivity).setTitle(title)
                 .setItems(targets.toTypedArray()) { _, index ->
                     if (request == movePickerRequest && visit == folderVisit && source == currentTarget())
                         moveTo(source, uids, targets[index], bulk)
@@ -1245,16 +1452,35 @@ class MessageListActivity : SoftKeyActivity() {
             source == currentTarget() && !isFinishing && hasWindowFocus() &&
             lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
 
+    private fun redactNotification(source: FolderTarget, affected: Collection<Long>) {
+        if (source.folder.equals("INBOX", true) && affected.isNotEmpty()) {
+            Notifier.reconcileKnownMailboxChanges(this, account.id, source.validity, affected)
+        }
+    }
+
     private fun moveTo(source: FolderTarget, uids: List<Long>, destination: String, bulk: Boolean) =
         applyAction(source, isBulk = bulk, done = R.string.mailbox_moved,
-            onSuccess = { uids.forEach { db.delete(account.id, source.folder, it, source.validity) } }) {
+            onSuccess = {
+                uids.forEach { db.delete(account.id, source.folder, it, source.validity) }
+                redactNotification(source, uids)
+            }) {
             it.moveBulk(this, uids, destination)
         }
 
     private fun moveToTrash(source: FolderTarget, uids: List<Long>, bulk: Boolean = false) {
+        cancelOwnedRequests()
+        val request = movePickerRequest
+        val visit = folderVisit
+        val nav = navigationRevision
+        val activeAccount = account
         lifecycleScope.launch {
-            val trash = withContext(Dispatchers.IO) { runCatching { service(source).findTrashFolder() }.getOrNull() }
-            if (source != currentTarget()) return@launch
+            val trash = withContext(Dispatchers.IO) {
+                runCatching { ImapService(activeAccount, source.folder, source.validity).findTrashFolder() }.getOrNull()
+            }
+            repeat(8) {
+                if (request == movePickerRequest && visit == folderVisit && !hasWindowFocus()) delay(25)
+            }
+            if (!isCurrentMovePicker(request, visit, nav, source) || account != activeAccount) return@launch
             when {
                 trash == null -> Toast.makeText(this@MessageListActivity, R.string.mailbox_no_trash, Toast.LENGTH_LONG).show()
                 trash == source.folder -> Toast.makeText(this@MessageListActivity, R.string.mailbox_already_trash, Toast.LENGTH_LONG).show()
@@ -1269,6 +1495,7 @@ class MessageListActivity : SoftKeyActivity() {
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 applyAction(source, isBulk = bulk, done = R.string.deleted, onSuccess = {
                     uids.forEach { db.delete(account.id, source.folder, it, source.validity) }
+                    redactNotification(source, uids)
                 }) { it.deletePermanentBulk(this, uids) }
             }
             .setNegativeButton(android.R.string.cancel, null)

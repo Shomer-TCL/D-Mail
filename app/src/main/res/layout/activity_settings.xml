@@ -158,6 +158,9 @@
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/settings_softkeys_note"
             android:textSize="11sp" android:alpha="0.7" />
+        <Button android:id="@+id/relearnSoftkeysButton" style="@style/DMail.Button"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/settings_softkeys_relearn" />
 
         <TextView
             android:layout_width="match_parent" android:layout_height="wrap_content"

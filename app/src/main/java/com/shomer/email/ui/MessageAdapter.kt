@@ -6,7 +6,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
-import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
 import com.shomer.email.contacts.ContactPhotos
@@ -40,20 +39,14 @@ class MessageAdapter(
     init { setHasStableIds(true) }
 
     fun submit(list: List<MailDb.CachedMessage>, conversationKeys: Map<Long, MessageKey> = emptyMap()) {
-        val old = items
-        val oldKeys = keys
         val newKeys = list.map { conversationKeys[it.uid] ?: MessageKey.of(it) }
-        val updates = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-            override fun getOldListSize() = old.size
-            override fun getNewListSize() = list.size
-            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int) =
-                oldKeys[oldItemPosition] == newKeys[newItemPosition]
-            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int) =
-                old[oldItemPosition] == list[newItemPosition]
-        })
+        if (list == items && newKeys == keys) return
+        // The UI receives an already-bounded window. Avoid a quadratic/reordering
+        // diff on the hardware keypad thread, while keeping currently visible stable IDs.
+        ids.keys.retainAll(newKeys.toSet())
         items = list
         keys = newKeys
-        updates.dispatchUpdatesTo(this)
+        notifyDataSetChanged()
     }
 
     override fun getItemId(position: Int): Long =
