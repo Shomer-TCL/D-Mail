@@ -156,50 +156,55 @@ internal class ComposerJournal(context: Context) {
             it.absolutePath !in staging }.forEach { runCatching { it.delete() } }
     }
 
-    fun copyAttachment(key: String, budget: Long, input: () -> InputStream, checkActive: () -> Unit): File =
-        synchronized(spoolLock) {
-            val allowed = synchronized(diskLock) {
-                root.listFiles().orEmpty().filter { KEY.matches(it.name) }.forEach { candidate ->
-                    val record = read(candidate.name)
-                    if (record != null) {
-                        collectUnreferenced(candidate.name, record.draft.files)
-                    } else if (candidate.listFiles().orEmpty().none { it.name.startsWith("draft.json") } &&
-                        candidate.lastModified() < System.currentTimeMillis() - ORPHAN_AGE_MS) {
-                        candidate.listFiles().orEmpty().filter { owns(candidate.name, it) &&
-                            it.absolutePath !in staging }.forEach { runCatching { it.delete() } }
-                    }
+    fun copyAttachment(key: String, budget: Long, input: () -> InputStream, checkActive: () -> Unit): File {
+        checkActive()
+        val (target, allowed) = synchronized(diskLock) {
+            val dirs = root.listFiles().orEmpty().filter { KEY.matches(it.name) }
+            dirs.forEach { candidate ->
+                val record = read(candidate.name)
+                if (record != null) {
+                    collectUnreferenced(candidate.name, record.draft.files)
+                } else if (candidate.listFiles().orEmpty().none { it.name.startsWith("draft.json") } &&
+                    candidate.lastModified() < System.currentTimeMillis() - ORPHAN_AGE_MS) {
+                    candidate.listFiles().orEmpty().filter { owns(candidate.name, it) &&
+                        it.absolutePath !in staging }.forEach { runCatching { it.delete() } }
                 }
-                var stored = 0L
-                var count = 0
-                root.listFiles().orEmpty().filter { KEY.matches(it.name) }.forEach { candidate ->
-                    candidate.listFiles().orEmpty().filter { owns(candidate.name, it) }.forEach {
-                        stored += it.length()
-                        ++count
-                    }
+            }
+            var stored = reservations.values.sum()
+            var count = reservations.size
+            dirs.forEach { candidate ->
+                candidate.listFiles().orEmpty().filter { owns(candidate.name, it) &&
+                    it.absolutePath !in reservations }.forEach {
+                    stored += it.length()
+                    ++count
                 }
-                if (count >= MAX_SPOOL_FILES || stored >= MAX_SPOOL_BYTES) throw StorageFull()
-                if (budget < 0) throw TooLarge()
-                minOf(budget, MAX_SPOOL_BYTES - stored)
             }
-            checkActive()
-            val target = synchronized(diskLock) {
-                stage(key).also { staging.add(it.absolutePath) }
-            }
-            try {
-                input().use { stream ->
-                    FileOutputStream(target).use { output ->
-                        copy(stream, output, allowed, checkActive)
-                        checkActive()
-                        output.fd.sync()
-                    }
-                }
-                target
-            } catch (e: Throwable) {
-                finishStage(key, target)
-                if (e is TooLarge && allowed < budget) throw StorageFull()
-                throw e
-            }
+            if (count >= MAX_SPOOL_FILES || stored >= MAX_SPOOL_BYTES) throw StorageFull()
+            if (budget < 0) throw TooLarge()
+            val allowed = minOf(budget, MAX_SPOOL_BYTES - stored)
+            val file = stage(key)
+            staging.add(file.absolutePath)
+            reservations[file.absolutePath] = allowed
+            file to allowed
         }
+        try {
+            // A slow content provider must not hold the disk mutex or block another composer.
+            input().use { stream ->
+                FileOutputStream(target).use { output ->
+                    copy(stream, output, allowed, checkActive)
+                    checkActive()
+                    output.fd.sync()
+                }
+            }
+            return target
+        } catch (e: Throwable) {
+            finishStage(key, target)
+            if (e is TooLarge && allowed < budget) throw StorageFull()
+            throw e
+        } finally {
+            synchronized(diskLock) { reservations.remove(target.absolutePath) }
+        }
+    }
 
     fun finishStage(key: String, file: File) = synchronized(diskLock) {
         staging.remove(file.absolutePath)
@@ -235,11 +240,11 @@ internal class ComposerJournal(context: Context) {
             Thread(command, "DMail-composer-journal").apply { isDaemon = true }
         }
         private val diskLock = Any()
-        private val spoolLock = Any()
         private val latest = ConcurrentHashMap<String, Edit>()
         private val editors = ConcurrentHashMap<String, Any>()
         private val retiring = ConcurrentHashMap.newKeySet<String>()
         private val staging = hashSetOf<String>()
+        private val reservations = hashMapOf<String, Long>()
         private val pins = hashMapOf<String, Int>()
         private val deferredDeletes = hashSetOf<String>()
 
