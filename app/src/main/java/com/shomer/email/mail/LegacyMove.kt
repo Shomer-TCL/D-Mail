@@ -140,18 +140,25 @@ internal class LegacyMoveJournal(
 
         private fun accountPrefix(account: String) = digest(account) + "."
 
-        /** Reject removal during an overlapping mutation, then forget only this account's guards. */
-        fun removeAccount(context: Context, account: String, remove: () -> Unit) = synchronized(lock) {
+        /** Keep credential removal and exact cleanup from crossing an in-flight mail mutation. */
+        fun <T> withoutActiveAccountMutation(account: String, action: () -> T): T = synchronized(lock) {
             val prefix = accountPrefix(account)
             check(active.none { it.startsWith(prefix) }) { "Mailbox mutation in progress" }
-            remove()
-            runCatching {
-                val prefs = prefs(context)
-                val editor = prefs.edit()
-                prefs.all.keys.filter { it.startsWith(prefix) }.forEach { editor.remove(it) }
-                editor.commit()
-            }
-            Unit
+            action()
         }
+
+        fun clearAccount(context: Context, account: String) = withoutActiveAccountMutation(account) {
+            val prefix = accountPrefix(account)
+            val prefs = prefs(context)
+            val editor = prefs.edit()
+            prefs.all.keys.filter { it.startsWith(prefix) }.forEach { editor.remove(it) }
+            check(editor.commit())
+        }
+
+        fun removeAccount(context: Context, account: String, remove: () -> Unit) =
+            withoutActiveAccountMutation(account) {
+                remove()
+                clearAccount(context, account)
+            }
     }
 }

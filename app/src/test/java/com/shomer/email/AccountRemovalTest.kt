@@ -72,6 +72,8 @@ class AccountRemovalTest {
         assertEquals(10L, db.mailboxUidValidity(other.id, "INBOX"))
         assertThrows(IllegalStateException::class.java) { AccountRemoval.enqueue(ctx, message(target.id), null) }
         assertEquals(0 to 0, db.unsentCounts(target.id))
+        assertTrue(AccountStore.pendingRemovals(ctx).isEmpty()) // normal route runs cleanup immediately
+        assertFalse(db.observeMailbox(target.id, "INBOX", 9L, 1L))
     }
 
     @Test fun aStaleJournalAlreadyCommittedToOutboxDoesNotBlockForever() {

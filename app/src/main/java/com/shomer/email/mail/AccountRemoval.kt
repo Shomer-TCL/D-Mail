@@ -70,11 +70,8 @@ internal object AccountRemoval {
             SentCopy.count(context, id))
         if (blockers.hasWork) blockers
         else {
-            LegacyMoveJournal.removeAccount(context, id) { AccountStore.remove(context, id) }
-            // Credentials are removed; never report failure solely for later local cache eviction.
-            runCatching { db.clearMailboxCache(id) }
-            runCatching { Notifier.cancelAccount(context, id) }
-            Result.Removed
+            LegacyMoveJournal.withoutActiveAccountMutation(id) { AccountStore.remove(context, id) }
+            if (cleanup(context, id)) Result.Removed else Result.CleanupPending
         }
     } catch (_: Exception) {
         Result.Failed
@@ -91,6 +88,7 @@ internal object AccountRemoval {
         // an earlier component failed, but retain the durable retry marker.
         val steps = listOf<() -> Unit>(
             { MailDb.get(context).clearMailboxCache(id, accountRemoved = true) },
+            { LegacyMoveJournal.clearAccount(context, id) },
             { Notifier.cancelAccount(context, id) },
             { Settings.clearAccount(context, id) },
             { check(context.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE)
