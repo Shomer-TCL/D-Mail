@@ -15,7 +15,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30], application = TestDMailApp::class)
+@Config(sdk = [30], application = AccountStoreOnlyTestApp::class, manifest = Config.NONE)
 class AccountStoreTest {
     private val ctx get() = RuntimeEnvironment.getApplication()
     private val a = MailAccount("acct", "Test", "test@example.test", "fixture-password",
@@ -72,5 +72,13 @@ class AccountStoreTest {
         assertTrue(AccountStore.saveIfCurrent(ctx, current, a))
         assertFalse(AccountStore.saveIfCurrent(ctx, a.copy(displayName = "older edit"), a))
         assertEquals(current, AccountStore.get(ctx, a.id))
+    }
+}
+
+/** No notification startup: the fixture controls when the legacy store is first read. */
+class AccountStoreOnlyTestApp : android.app.Application() {
+    override fun onCreate() {
+        super.onCreate()
+        FakeAndroidKeyStore.install()
     }
 }
