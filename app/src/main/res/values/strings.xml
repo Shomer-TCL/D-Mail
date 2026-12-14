@@ -462,6 +462,9 @@
     <string name="mail_sync_network">Couldn’t reach the mail server. Check your connection.</string>
     <string name="mail_sync_folder">This folder is no longer available.</string>
     <string name="mail_sync_server">Couldn’t sync mail. Try refreshing.</string>
+    <string name="list_loading_older">Loading older mail…</string>
+    <string name="list_older_failure_fmt">Could not load older mail. %1$s</string>
+    <string name="list_older_cached_failure_fmt">Could not load older mail. %1$s Showing saved mail.</string>
     <string name="list_cached_failure_fmt">%1$s Showing saved mail.</string>
     <string name="search_cached_failure_fmt">%1$s Found %2$d in saved mail.</string>
     <string name="account_store_unavailable">Could not open your saved accounts. Your settings were not replaced. Reopen D-Mail to try again.</string>

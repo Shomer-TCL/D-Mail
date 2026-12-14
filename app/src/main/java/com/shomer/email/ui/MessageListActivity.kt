@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailboxMutationCompletion
+import com.shomer.email.mail.OlderMailboxPage
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
 import com.shomer.email.mail.SmtpRoute
@@ -87,6 +88,8 @@ class MessageListActivity : SoftKeyActivity() {
     }
     private var loading = false
     private var pendingLoadOlder = false
+    private var olderFeedback: OlderMailboxPage.Feedback = OlderMailboxPage.Feedback.Idle
+    private var shownOlderText: String? = null
     private var cachedOffset = 0
     private var cachedHasMore = false
     private var prefetchJob: Job? = null
@@ -250,6 +253,7 @@ class MessageListActivity : SoftKeyActivity() {
             prefetchJob?.cancel()
             loading = false
             pendingLoadOlder = false
+            clearOlderFeedback()
             beforeUid = null
             windowLoaded = false
             searchServerUids = emptySet()
@@ -616,7 +620,7 @@ class MessageListActivity : SoftKeyActivity() {
                 if (rows.isEmpty()) getString(R.string.t9_none_fmt, digits)
                 else getString(R.string.t9_status_fmt, digits, rows.size)
             )
-        }
+        } else renderOlderStatus()
     }
 
     override val okClicksOnRelease = true
@@ -656,7 +660,7 @@ class MessageListActivity : SoftKeyActivity() {
     private fun eraseT9Digit() {
         t9.setLength(t9.length - 1)
         show()
-        if (t9.isEmpty()) searchStatus?.let(::showStatus) ?: hideStatus()
+        if (t9.isEmpty() && !renderOlderStatus()) searchStatus?.let(::showStatus) ?: hideStatus()
         focusFirstRow()
     }
 
@@ -671,10 +675,52 @@ class MessageListActivity : SoftKeyActivity() {
         super.onBackPressed()
     }
 
+    private fun inOlderMailboxView() =
+        searchQuery == null && openThread == null && selected == null && t9.isEmpty()
+
+    /** Paging owns only its own status label, never a search, T9 or folder picker label. */
+    private fun renderOlderStatus(): Boolean {
+        val message = when (val view = OlderMailboxPage.present(olderFeedback,
+            inOlderMailboxView() && !folderLoading, adapter.itemCount > 0)) {
+            OlderMailboxPage.Presentation.Hidden -> null
+            OlderMailboxPage.Presentation.Loading -> getString(R.string.list_loading_older)
+            is OlderMailboxPage.Presentation.Failed -> getString(
+                if (view.showingSaved) R.string.list_older_cached_failure_fmt else R.string.list_older_failure_fmt,
+                getString(view.reason))
+        }
+        if (message == null) {
+            if (shownOlderText != null && status.text.toString() == shownOlderText) status.visibility = View.GONE
+            shownOlderText = null
+        } else {
+            showStatus(message)
+            shownOlderText = message
+        }
+        return message != null
+    }
+
+    private fun clearOlderFeedback() {
+        olderFeedback = OlderMailboxPage.Feedback.Idle
+        renderOlderStatus()
+    }
+
+    private class InvalidOlderBoundary : Exception()
+
+    private fun olderFailure(error: Throwable) {
+        if (error is ImapService.MailboxChanged) {
+            // Keep the last verified cursor, but quarantine it until an explicit
+            // Load older / Refresh has established the current mailbox window.
+            windowLoaded = false
+        }
+        val reason = if (error is InvalidOlderBoundary) R.string.mail_sync_server else syncFailure(error)
+        olderFeedback = OlderMailboxPage.Feedback.Failed(reason)
+        updateLoadOlderVisibility()
+        renderOlderStatus()
+    }
+
     /** Searching is not mailbox paging. Hide the ordinary page control there. */
     private fun updateLoadOlderVisibility() {
-        loadOlder.visibility = if (searchQuery == null && openThread == null &&
-            selected == null && t9.isEmpty() && (cachedHasMore || !windowLoaded || beforeUid != null) &&
+        loadOlder.visibility = if (inOlderMailboxView() &&
+            (cachedHasMore || !windowLoaded || beforeUid != null) &&
             (adapter.itemCount > 0 || beforeUid != null)) View.VISIBLE else View.GONE
     }
 
@@ -684,7 +730,10 @@ class MessageListActivity : SoftKeyActivity() {
         val visit = folderVisit
         val activeAccount = account
         loading = true
-        if (!silent) showStatus(getString(R.string.list_loading))
+        if (!silent) {
+            if (!pendingLoadOlder) clearOlderFeedback()
+            showStatus(getString(R.string.list_loading))
+        }
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
             val result = withContext(Dispatchers.IO) {
@@ -700,18 +749,21 @@ class MessageListActivity : SoftKeyActivity() {
                 windowValidity = page.uidValidity
                 Settings.setLastRefresh(this@MessageListActivity, account.id, source)
                 renderCache(focusFirst = false) {
-                    if (searchQuery == null && t9.isEmpty()) {
+                    if (!loading && inOlderMailboxView() && !folderLoading && !renderOlderStatus()) {
                         if (adapter.itemCount == 0) showStatus(getString(R.string.list_empty)) else hideStatus()
                     }
                 }
                 startPrefetch(activeAccount, source, page)
                 if (pendingLoadOlder) {
                     pendingLoadOlder = false
-                    loadOlderPage()
+                    if (inOlderMailboxView() && !folderLoading) loadOlderPage()
+                    else clearOlderFeedback()
                 }
             }.onFailure {
+                val requestedOlder = pendingLoadOlder
                 pendingLoadOlder = false
-                if (searchQuery == null && t9.isEmpty()) {
+                if (requestedOlder) olderFailure(it)
+                else if (inOlderMailboxView() && !folderLoading && !renderOlderStatus()) {
                     val reason = getString(syncFailure(it))
                     showStatus(if (adapter.itemCount > 0) getString(R.string.list_cached_failure_fmt, reason) else reason)
                 }
@@ -725,48 +777,75 @@ class MessageListActivity : SoftKeyActivity() {
         } != true) throw ImapService.MailboxChanged()
     }
 
+    private fun checkOlderPage(request: OlderMailboxPage.Request, page: ImapService.Page, currentGeneration: Long) {
+        when (request.verify(page.uidValidity, currentGeneration, page.nextBeforeUid)) {
+            OlderMailboxPage.Verdict.MAILBOX_CHANGED -> throw ImapService.MailboxChanged()
+            OlderMailboxPage.Verdict.INVALID_BOUNDARY -> throw InvalidOlderBoundary()
+            OlderMailboxPage.Verdict.ACCEPT -> Unit
+        }
+    }
+
     private fun loadOlderPage() {
-        if (searchQuery != null || openThread != null || t9.isNotEmpty() || selected != null) return
+        if (!inOlderMailboxView() || folderLoading) return
         cancelOwnedRequests()
-        if (cachedHasMore && cachedOffset < 5000) {
+        // Never move the viewport or start a second older fetch while a single
+        // D-pad activation is in flight. A head refresh can service one request.
+        if (olderFeedback is OlderMailboxPage.Feedback.Loading && loading) return
+        val target = currentTarget()
+        if (target.validity > 0L && target.validity == renderedValidity && cachedHasMore && cachedOffset < 5000) {
+            clearOlderFeedback()
             cachedOffset += DISPLAY_WINDOW
             renderCache(focusFirst = true)
             return
         }
-        val target = currentTarget()
         val visit = folderVisit
         val activeAccount = account
         if (!windowLoaded || windowValidity != target.validity) {
             pendingLoadOlder = true
+            olderFeedback = OlderMailboxPage.Feedback.Loading
+            renderOlderStatus()
             refresh(silent = true)
             return
         }
-        val before = beforeUid ?: return
-        if (loading) return
+        val before = beforeUid ?: run { clearOlderFeedback(); return }
+        if (loading) {
+            pendingLoadOlder = true
+            olderFeedback = OlderMailboxPage.Feedback.Loading
+            renderOlderStatus()
+            return
+        }
+        val request = OlderMailboxPage.Request(target.validity, before)
         loading = true
-        showStatus(getString(R.string.list_loading))
+        olderFeedback = OlderMailboxPage.Feedback.Loading
+        renderOlderStatus()
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
             val result = withContext(Dispatchers.IO) {
-                runCatching { ImapService(activeAccount, target.folder, target.validity).fetchPage(before, pageSize)
-                    .also { cachePage(activeAccount, target.folder, it) } }
+                runCatching {
+                    val page = ImapService(activeAccount, target.folder, target.validity).fetchPage(before, pageSize)
+                    // Verify the direction before writing the page into the cache.
+                    checkOlderPage(request, page, db.mailboxUidValidity(activeAccount.id, target.folder))
+                    cachePage(activeAccount, target.folder, page)
+                    page
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             }
-            if (visit != folderVisit) return@launch
+            if (visit != folderVisit || account != activeAccount || folder != target.folder) return@launch
             loading = false
-            result.onSuccess { page ->
+            result.mapCatching { page ->
+                // A parallel mailbox observation can replace the UID generation
+                // after our IMAP response. Never advance a cursor from that row.
+                val currentGeneration = AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) {
+                    db.mailboxUidValidity(activeAccount.id, target.folder)
+                } ?: 0L
+                checkOlderPage(request, page, currentGeneration)
+                page
+            }.onSuccess { page ->
                 beforeUid = page.nextBeforeUid
                 windowLoaded = true
                 windowValidity = page.uidValidity
-                renderCache(focusFirst = false) {
-                    if (searchQuery == null && t9.isEmpty()) hideStatus()
-                }
-            }.onFailure {
-                if (it is ImapService.MailboxChanged) {
-                    windowLoaded = false
-                    beforeUid = null
-                    refresh(silent = false)
-                } else actionError(it)
-            }
+                clearOlderFeedback()
+                renderCache(focusFirst = false)
+            }.onFailure(::olderFailure)
         }
     }
 
@@ -1181,6 +1260,7 @@ class MessageListActivity : SoftKeyActivity() {
                 ++folderVisit
                 ++searchRevision
                 pendingLoadOlder = false
+                clearOlderFeedback()
                 loading = false
                 selected = null
                 selectionTarget = null
