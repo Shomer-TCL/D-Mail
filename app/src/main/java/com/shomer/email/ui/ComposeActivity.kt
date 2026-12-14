@@ -31,6 +31,7 @@ import com.shomer.email.mail.PendingTextBudget
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.AttachmentMetadata
 import com.shomer.email.mail.ComposerJournal
+import com.shomer.email.mail.ComposerResumePolicy
 import com.shomer.email.mail.ComposerDraftSave
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailPartLimits
@@ -107,6 +108,10 @@ class ComposeActivity : SoftKeyActivity() {
     private var lease: ComposerJournal.PendingLease? = null
     private var claimedRecovery = false
     private var sharedCursor = 0
+    private var resumeCheckpoint: String? = null
+    private var rejoinedRecovery = false
+    private data class WaitingRecovery(val token: String, val checkpoint: String?, val required: Boolean)
+    private var waitingRecovery: WaitingRecovery? = null
     private class ContactRequest(val field: EditText, val text: String)
     private var contactRequest: ContactRequest? = null
     private var contactLookupJob: Job? = null
@@ -144,18 +149,33 @@ class ComposeActivity : SoftKeyActivity() {
         if (clip == null) importUris(listOfNotNull(data.data)) else importClip(clip)
     }
 
+    private fun putComposeRecoveryState(state: Bundle, token: String, checkpoint: String?, required: Boolean) {
+        state.putString(EXTRA_RECOVERY_ID, token)
+        state.putString("composeRecoveryCheckpoint", checkpoint)
+        state.putBoolean("composeRecoveryRequired", required)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         journal = ComposerJournal(this)
+        if (savedInstanceState?.getBoolean("composeEditorClosed") == true) {
+            closed = true
+            finish()
+            return
+        }
         val requested = savedInstanceState?.getString(EXTRA_RECOVERY_ID) ?: intent.getStringExtra(EXTRA_RECOVERY_ID)
+        val expectedCheckpoint = savedInstanceState?.getString("composeRecoveryCheckpoint")
+        val recoveryRequired = savedInstanceState?.getBoolean("composeRecoveryRequired") == true
         val freeze = requested?.let(journal::queueFreeze)
         if (requested != null && freeze != null) {
             // Keep the same exact token if this activity itself rotates while waiting.
             intent.putExtra(EXTRA_RECOVERY_ID, requested)
+            waitingRecovery = WaitingRecovery(requested, expectedCheckpoint, recoveryRequired)
             setContentView(TextView(this).apply { setText(R.string.compose_finishing_queue) })
             lifecycleScope.launch {
                 if (freeze.await()) {
                     Toast.makeText(this@ComposeActivity, R.string.outbox_queued, Toast.LENGTH_LONG).show()
+                    closed = true
                     finish()
                 } else if (!isFinishing) recreate()
             }
@@ -164,19 +184,27 @@ class ComposeActivity : SoftKeyActivity() {
         val existingSave = requested?.let(ComposerDraftSave::active)
         if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
             journal.retire(requested)
+            closed = true
             finish()
             return
         }
         val recovered = existingSave?.edit ?: requested?.let(journal::get)
         if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
+            closed = true
             finish()
             return
         }
-        if (intent.hasExtra(EXTRA_RECOVERY_ID) && recovered == null) {
-            Toast.makeText(this, R.string.draft_unavailable, Toast.LENGTH_SHORT).show()
+        if (ComposerResumePolicy.decide(intent.hasExtra(EXTRA_RECOVERY_ID), recoveryRequired, expectedCheckpoint,
+                recovered != null, recovered?.resumeCheckpoint) == ComposerResumePolicy.Decision.UNAVAILABLE) {
+            val message = if (recoveryRequired || expectedCheckpoint != null)
+                R.string.compose_latest_edit_unavailable else R.string.draft_unavailable
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            closed = true
             finish()
             return
         }
+        resumeCheckpoint = recovered?.resumeCheckpoint
+        rejoinedRecovery = recovered != null
         recoveryId = recovered?.key ?: ComposerJournal.newKey()
         if (!journal.claim(recoveryId, this)) {
             Toast.makeText(this, R.string.compose_recovery_already_open, Toast.LENGTH_LONG).show()
@@ -345,6 +373,9 @@ class ComposeActivity : SoftKeyActivity() {
 
         send.setOnClickListener { confirmSend() }
         existingSave?.let(::observeDraftSave)
+        // Rejoining in-process can see an enqueued checkpoint before it reaches
+        // disk. Retry that local write from the new editor, not the old Activity.
+        if (existingSave == null && resumeCheckpoint != null) writeRecovery(strict = true, force = true)
     }
 
     private fun confirmSend() {
@@ -443,9 +474,23 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        // Save/queue completion can beat recreation. An empty bundle here
+        // would otherwise seed another editor after the durable terminal result.
+        if (closed) {
+            outState.putBoolean("composeEditorClosed", true)
+            super.onSaveInstanceState(outState)
+            return
+        }
+        val waiting = waitingRecovery
+        if (waiting != null) putComposeRecoveryState(outState, waiting.token, waiting.checkpoint, waiting.required)
         if (::recoveryId.isInitialized && ::bodyField.isInitialized) {
-            writeRecovery()
-            outState.putString(EXTRA_RECOVERY_ID, recoveryId)
+            val needsRecovery = editorBusy || rejoinedRecovery || resumeCheckpoint != null ||
+                sharedCursor > 0 || formState() != startState
+            if (needsRecovery && !editorBusy) {
+                resumeCheckpoint = ComposerJournal.newKey()
+                writeRecovery(strict = true, force = true)
+            }
+            putComposeRecoveryState(outState, recoveryId, resumeCheckpoint, needsRecovery)
             outState.putInt("focus", currentFocus?.id ?: View.NO_ID)
             fields.forEach { outState.putIntArray("selection:${it.id}", intArrayOf(it.selectionStart, it.selectionEnd)) }
             permissionContact?.let {
@@ -486,7 +531,7 @@ class ComposeActivity : SoftKeyActivity() {
         if (!force && state == lastJournalState) return null
         lastJournalState = state
         val saved = journal.enqueue(ComposerJournal.Edit(recoveryId, startState, snapshot(), sourceRevision,
-            sharedCursor), strict = strict)
+            sharedCursor, resumeCheckpoint), strict = strict)
         lifecycleScope.launch {
             if (saved.await()) {
                 journalFailureShown = false
@@ -708,7 +753,8 @@ class ComposeActivity : SoftKeyActivity() {
             reportTextLimit()
             return
         }
-        val edit = ComposerJournal.Edit(recoveryId, startState, pending, sourceRevision, sharedCursor)
+        resumeCheckpoint = ComposerJournal.newKey()
+        val edit = ComposerJournal.Edit(recoveryId, startState, pending, sourceRevision, sharedCursor, resumeCheckpoint)
         observeDraftSave(ComposerDraftSave.start(applicationContext, edit, attached.map { it.size },
             draft.takeIf { originalDraftMatches }))
     }
@@ -758,7 +804,8 @@ class ComposeActivity : SoftKeyActivity() {
         val token = recoveryId
         val freeze = journal.beginQueueFreeze(token, this) ?: return
         val expected = draft.takeIf { originalDraftMatches }
-        val recovery = ComposerJournal.Edit(token, startState, message, sourceRevision, sharedCursor)
+        resumeCheckpoint = ComposerJournal.newKey()
+        val recovery = ComposerJournal.Edit(token, startState, message, sourceRevision, sharedCursor, resumeCheckpoint)
         val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
             findViewById(R.id.sendButton), findViewById(R.id.attachButton),
             findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))

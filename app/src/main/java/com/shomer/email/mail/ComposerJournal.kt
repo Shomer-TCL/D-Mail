@@ -19,7 +19,7 @@ import org.json.JSONObject
 internal class ComposerJournal(context: Context) {
     private val root = File(context.filesDir, "composer-journal")
     data class Edit(val key: String, val baseline: String, val draft: MailDb.Pending, val sourceRevision: Long? = null,
-        val sharedCursor: Int = 0)
+        val sharedCursor: Int = 0, val resumeCheckpoint: String? = null)
 
     /** Only one live editor may claim this recovery token; rotations release ownership. */
     fun claim(key: String, owner: Any): Boolean {
@@ -118,6 +118,7 @@ internal class ComposerJournal(context: Context) {
             .put("inReplyTo", p.inReplyTo).put("refs", p.refs).put("files", files)
             .put("sharedCursor", edit.sharedCursor)
         edit.sourceRevision?.let { raw.put("sourceRevision", it) }
+        edit.resumeCheckpoint?.let { raw.put("resumeCheckpoint", it) }
         val stream = target.startWrite()
         try {
             val bytes = raw.toString().toByteArray(Charsets.UTF_8)
@@ -152,7 +153,8 @@ internal class ComposerJournal(context: Context) {
                 val row = a.getJSONObject(it)
                 MailDb.PendingFile(row.getString("path"), row.getString("name"), row.getString("mime"))
             }), f.optLong("sourceRevision", -1L).takeIf { it > 0L },
-            f.optInt("sharedCursor", 0).coerceIn(0, MailPartLimits.MAX_FILES_PER_PICK))
+            f.optInt("sharedCursor", 0).coerceIn(0, MailPartLimits.MAX_FILES_PER_PICK),
+            f.optString("resumeCheckpoint").takeIf { KEY.matches(it) })
     }.getOrNull()
 
     fun entries(accountId: String): Sequence<Edit> = root.listFiles().orEmpty()
