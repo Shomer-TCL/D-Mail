@@ -97,8 +97,17 @@ internal object AttachmentCache {
 
     fun identity(account: String, folder: String, validity: Long, uid: Long, part: Int): String {
         require(account.isNotBlank() && folder.isNotBlank() && validity > 0 && uid > 0 && part >= 0)
+        return digest(listOf(account, folder, validity.toString(), uid.toString(), part.toString()))
+    }
+
+    /** Neither message-part display metadata nor a changed IMAP endpoint may
+     * reuse bytes from an older descriptor with the same numeric part index. */
+    fun descriptorKey(endpoint: List<String>, name: String, mime: String, size: Int): String =
+        digest(endpoint + listOf(name, mime, size.toString()))
+
+    private fun digest(values: List<String>): String {
         val hash = MessageDigest.getInstance("SHA-256")
-        listOf(account, folder, validity.toString(), uid.toString(), part.toString()).forEach { value ->
+        values.forEach { value ->
             val bytes = value.toByteArray(Charsets.UTF_8)
             hash.update(bytes.size.toString().toByteArray(Charsets.US_ASCII))
             hash.update(':'.code.toByte())

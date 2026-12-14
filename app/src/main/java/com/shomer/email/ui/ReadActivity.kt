@@ -428,7 +428,30 @@ class ReadActivity : SoftKeyActivity() {
             .show()
     }
 
+    /** Exact account/generation/part check. The same short account gate covers
+     * cache mutations and the irreversible chooser or Downloads commit. */
+    private fun <T> withAttachmentOwner(owner: MailAccount, origin: MailDb.CachedMessage,
+                                        meta: BodyExtractor.AttachmentMeta, commit: () -> T): T? =
+        AccountRemoval.withCurrentAccount(this, owner) {
+            if (origin.accountId != owner.id || origin.folder != folder || origin.uidValidity != mailboxUidValidity ||
+                origin.uidValidity <= 0L || origin.uid !in 1L..com.shomer.email.mail.UidPaging.MAX_UID ||
+                db.mailboxUidValidity(owner.id, origin.folder) != origin.uidValidity) return@withCurrentAccount null
+            val current = db.message(owner.id, origin.folder, origin.uid, origin.uidValidity)
+                ?: return@withCurrentAccount null
+            val parts = AttachmentOps.metasFromJson(current.attachmentsJson)
+            if (!ReaderAttachmentAction.matchesPart(meta, parts) { it.index }) null else commit()
+        }
+
+    private fun attachmentChanged() {
+        Toast.makeText(this, R.string.mailbox_changed_refresh, Toast.LENGTH_SHORT).show()
+    }
+
     private fun attachmentActions(origin: MailDb.CachedMessage, token: Long, meta: BodyExtractor.AttachmentMeta) {
+        if (!messageScope.isCurrent(token)) return
+        if (runCatching { withAttachmentOwner(account, origin, meta) { true } }.getOrNull() != true) {
+            attachmentChanged()
+            return
+        }
         AlertDialog.Builder(this).setTitle(AttachmentOps.sanitize(meta.name))
             .setItems(arrayOf(getString(R.string.att_open), getString(R.string.att_save))) { _, which ->
                 withAttachmentFile(origin, token, meta, save = which == 1)
@@ -445,16 +468,22 @@ class ReadActivity : SoftKeyActivity() {
                 R.string.att_download_too_big, Toast.LENGTH_SHORT).show()
             return
         }
+        val owner = account
+        fun ownsPart() = runCatching { withAttachmentOwner(owner, origin, meta) { true } }.getOrNull() == true
+        if (!ownsPart()) { attachmentChanged(); return }
         val action = attachmentAction.begin() ?: run { attachmentBusy(); return }
-        val dest = AttachmentOps.cacheFile(
-            this, origin.accountId, origin.folder, origin.uidValidity, origin.uid, meta.index, meta.name
-        )
+        val dest = AttachmentOps.cacheFile(this, owner, origin.folder, origin.uidValidity, origin.uid, meta)
         fun resumed() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
         fun sameMessage(): Boolean = messageScope.isCurrent(token) && current()?.let {
             it.accountId == origin.accountId && it.folder == origin.folder &&
                 it.uid == origin.uid && it.uidValidity == origin.uidValidity
         } == true
-        fun active() = attachmentAction.mayDeliver(action, resumed() && hasWindowFocus()) && sameMessage()
+        fun mayPresent() = attachmentAction.mayDeliver(action, resumed() && hasWindowFocus()) && sameMessage()
+        fun canDeliver(): Boolean {
+            if (!mayPresent()) return false
+            if (!ownsPart()) { attachmentChanged(); return false }
+            return true
+        }
 
         lifecycleScope.launch {
             try {
@@ -467,37 +496,53 @@ class ReadActivity : SoftKeyActivity() {
                     }
                     false
                 } == true
-                if (!focused || !active()) return@launch
+                if (!focused || !canDeliver()) return@launch
                 if (!dest.isFile) Toast.makeText(this@ReadActivity, R.string.att_downloading, Toast.LENGTH_SHORT).show()
                 val ok = withContext(Dispatchers.IO) {
                     runCatching {
-                        val lease = AccountRemoval.withCurrentAccount(this@ReadActivity, account) {
-                            AttachmentCache.lease(cacheDir, account.id)
+                        val lease = withAttachmentOwner(owner, origin, meta) {
+                            AttachmentCache.lease(cacheDir, owner.id)
                         } ?: return@runCatching false
                         AttachmentCache.ensureScoped(lease, dest) { temp ->
-                            ImapService(account, origin.folder, origin.uidValidity)
-                                .fetchAttachmentTo(origin.uid, meta.index, temp)
+                            if (action.invalidated || !ownsPart()) false
+                            else ImapService(owner, origin.folder, origin.uidValidity)
+                                .fetchAttachmentTo(origin.uid, meta, temp)
                         }
                     }.getOrDefault(false)
                 }
 
                 // Completion may still populate the private cache, but cannot open or
                 // publish from a message or window the user has since left.
-                if (!active()) return@launch
+                if (!canDeliver()) return@launch
                 if (!ok) {
                     Toast.makeText(this@ReadActivity, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
                 } else if (save) {
                     val where = withContext(Dispatchers.IO) {
-                        AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime) {
+                        AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime,
+                            commitWhileOwned = { publish ->
+                                withAttachmentOwner(owner, origin, meta) {
+                                    if (action.invalidated) false else publish()
+                                } == true
+                            }) {
                             ensureActive()
                             if (action.invalidated) throw kotlinx.coroutines.CancellationException()
                         }
                     }
-                    if (active()) Toast.makeText(this@ReadActivity,
-                        if (where != null) getString(R.string.att_saved_fmt, where) else getString(R.string.att_save_failed),
-                        Toast.LENGTH_LONG).show()
-                } else if (!AttachmentOps.open(this@ReadActivity, dest, meta.mime)) {
-                    Toast.makeText(this@ReadActivity, R.string.att_no_app, Toast.LENGTH_SHORT).show()
+                    if (where != null) {
+                        if (mayPresent() && ownsPart())
+                            Toast.makeText(this@ReadActivity, getString(R.string.att_saved_fmt, where), Toast.LENGTH_LONG).show()
+                    } else if (canDeliver()) {
+                        Toast.makeText(this@ReadActivity, R.string.att_save_failed, Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    val opened = runCatching {
+                        withAttachmentOwner(owner, origin, meta) { AttachmentOps.open(this@ReadActivity, dest, meta.mime) }
+                    }.getOrNull()
+                    when (opened) {
+                        null -> if (mayPresent()) attachmentChanged()
+                        false -> Toast.makeText(this@ReadActivity, R.string.att_no_app, Toast.LENGTH_SHORT).show()
+                        true -> Unit
+                    }
                 }
             } finally {
                 attachmentAction.finish(action)

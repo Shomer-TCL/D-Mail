@@ -11,6 +11,7 @@ import androidx.core.content.FileProvider
 import com.shomer.email.FlavorConfig
 import com.shomer.email.mail.BodyExtractor
 import com.shomer.email.mail.AttachmentMetadata
+import com.shomer.email.mail.MailAccount
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -53,11 +54,14 @@ object AttachmentOps {
     fun clearAccountCache(context: Context, account: String) = AttachmentCache.clearAccount(context.cacheDir, account)
 
     fun cacheFile(
-        context: Context, account: String, folder: String, validity: Long, uid: Long, part: Int, name: String
+        context: Context, account: MailAccount, folder: String, validity: Long, uid: Long,
+        part: BodyExtractor.AttachmentMeta
     ): File {
-        val key = AttachmentCache.accountKey(account)
-        val identity = AttachmentCache.identity(account, folder, validity, uid, part)
-        return File(context.cacheDir, "attachments/v3/$key/$identity/${sanitize(name)}")
+        val key = AttachmentCache.accountKey(account.id)
+        val identity = AttachmentCache.identity(account.id, folder, validity, uid, part.index)
+        val endpoint = listOf(account.imapHost, account.imapPort.toString(), account.imapSsl.toString(), account.imapUsername)
+        val version = AttachmentCache.descriptorKey(endpoint, part.name, part.mime, part.sizeBytes)
+        return File(context.cacheDir, "attachments/v3/$key/$identity-$version/${sanitize(part.name)}")
     }
 
     fun sizeLabel(bytes: Int): String = when {
@@ -83,8 +87,9 @@ object AttachmentOps {
     }
 
     /** Copy to the device Downloads collection. Returns a human-readable location, or null. */
-    fun saveToDownloads(context: Context, file: File, name: String, mime: String,
-                        checkActive: () -> Unit = {}): String? {
+    internal fun saveToDownloads(context: Context, file: File, name: String, mime: String,
+                                 commitWhileOwned: (() -> Boolean) -> Boolean,
+                                 checkActive: () -> Unit = {}): String? {
         require(FlavorConfig.ATTACHMENTS)
         val clean = sanitize(name)
         return try {
@@ -104,7 +109,7 @@ object AttachmentOps {
                     out.use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
                     checkActive()
                     val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                    if (context.contentResolver.update(uri, ready, null, null) != 1) return null
+                    if (!commitWhileOwned { context.contentResolver.update(uri, ready, null, null) == 1 }) return null
                     complete = true
                     val publishedName = runCatching {
                         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -122,7 +127,7 @@ object AttachmentOps {
                     temp.outputStream().use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
                     checkActive()
                     val dest = reserveDownloadName(dir, clean) ?: return null
-                    if (!temp.renameTo(dest)) {
+                    if (!commitWhileOwned { temp.renameTo(dest) }) {
                         dest.delete()
                         return null
                     }

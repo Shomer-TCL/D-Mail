@@ -548,10 +548,10 @@ class ImapService(
         }
 
     /** Download one attachment part to [dest]. Plus/Pro only. */
-    fun fetchAttachmentTo(uid: Long, index: Int, dest: java.io.File): Boolean =
+    fun fetchAttachmentTo(uid: Long, expected: BodyExtractor.AttachmentMeta, dest: java.io.File): Boolean =
         withFolder(uidTarget = true) { folder ->
             val m = folder.getMessageByUID(uid) ?: return@withFolder false
-            val part = BodyExtractor.findBlockedPart(m, index) ?: return@withFolder false
+            val part = BodyExtractor.matchesAttachment(m, expected) ?: return@withFolder false
             dest.parentFile?.mkdirs()
             part.inputStream.use { input ->
                 dest.outputStream().use { output ->

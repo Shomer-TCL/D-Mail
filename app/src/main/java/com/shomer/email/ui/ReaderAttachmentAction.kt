@@ -29,4 +29,10 @@ internal class ReaderAttachmentAction {
     fun pause() { pending?.invalidated = true }
     fun invalidated(request: Request): Boolean = pending !== request || request.invalidated
     fun finish(request: Request) { if (pending === request) pending = null }
+
+    companion object {
+        /** No fallback to another name, type, or duplicate use of the selected part index. */
+        fun <T> matchesPart(expected: T, current: List<T>, index: (T) -> Int): Boolean =
+            index(expected) >= 0 && current.singleOrNull { index(it) == index(expected) } == expected
+    }
 }

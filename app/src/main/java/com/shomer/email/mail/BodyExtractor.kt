@@ -98,6 +98,21 @@ object BodyExtractor {
         }.getOrNull()
     }
 
+    /** Compare BODYSTRUCTURE metadata before opening an attachment stream. */
+    internal fun matchesAttachment(root: Part, expected: AttachmentMeta): Part? {
+        val part = findBlockedPart(root, expected.index) ?: return null
+        return part.takeIf { describeAttachment(it, expected.index, it.fileName) == expected }
+    }
+
+    private fun describeAttachment(part: Part, index: Int, filename: String?) = AttachmentMeta(
+        index = index,
+        name = runCatching { filename?.take(1024)?.let { MimeUtility.decodeText(it).take(256) } }
+            .getOrNull() ?: "part-$index",
+        mime = runCatching { part.contentType.substringBefore(';').trim().lowercase().take(96) }
+            .getOrDefault("application/octet-stream"),
+        sizeBytes = runCatching { part.size }.getOrDefault(-1)
+    )
+
     /** The blocked part with the given Content-ID. Pro only. */
     fun findCidPart(root: Part, cid: String): Part? {
         require(FlavorConfig.IMAGES) { "images are not available in this flavor" }
@@ -140,16 +155,7 @@ object BodyExtractor {
                 val idx = walk.blocked++
                 if (out != null) {
                     out.blockedParts++
-                    out.attachments.add(
-                        AttachmentMeta(
-                            index = idx,
-                            name = runCatching { filename?.take(1024)?.let { MimeUtility.decodeText(it).take(256) } }
-                                .getOrNull() ?: "part-$idx",
-                            mime = runCatching { part.contentType.substringBefore(';').trim().lowercase().take(96) }
-                                .getOrDefault("application/octet-stream"),
-                            sizeBytes = runCatching { part.size }.getOrDefault(-1)
-                        )
-                    )
+                    out.attachments.add(describeAttachment(part, idx, filename))
                 }
                 if (seekIndex == idx) return part
                 if (seekCid != null && part.isMimeType("image/*")) {
