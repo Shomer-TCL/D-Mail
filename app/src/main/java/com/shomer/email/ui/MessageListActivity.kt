@@ -28,6 +28,7 @@ import com.shomer.email.notify.Notifier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.MailboxMutationCompletion
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
 import com.shomer.email.mail.SmtpRoute
@@ -120,6 +121,7 @@ class MessageListActivity : SoftKeyActivity() {
     private fun service(target: FolderTarget) = ImapService(account, target.folder, target.validity)
 
     private class PartialMarkRead : Exception()
+    private class MailboxChangeNeedsRefresh : Exception()
 
     private fun actionError(error: Throwable? = null) {
         if (error is PartialMarkRead) {
@@ -133,6 +135,7 @@ class MessageListActivity : SoftKeyActivity() {
         }
         val message = when (error) {
             is ImapService.MailboxChanged -> R.string.mailbox_changed_refresh
+            is MailboxChangeNeedsRefresh -> R.string.mailbox_mutation_refresh_before_retry
             is ImapService.SafeDeleteUnavailable -> R.string.mailbox_targeted_delete_unavailable
             else -> R.string.mailbox_flag_failed
         }
@@ -1401,12 +1404,12 @@ class MessageListActivity : SoftKeyActivity() {
             .setTitle(getString(R.string.select_title_fmt, sel.size))
             .setItems(items) { _, which ->
                 when (which) {
-                    0, 1 -> applyAction(source, isBulk = true, onSuccess = {
-                        sel.forEach { db.setSeen(account.id, source.folder, it, which == 0, source.validity) }
-                        if (which == 0) redactNotification(source, sel)
+                    0, 1 -> applyAction(source, isBulk = true, onSuccess = { accountId ->
+                        sel.forEach { db.setSeen(accountId, source.folder, it, which == 0, source.validity) }
+                        if (which == 0) redactNotification(accountId, source, sel)
                     }) { it.setSeenBulk(sel, which == 0) }
-                    2, 3 -> applyAction(source, isBulk = true, onSuccess = {
-                        sel.forEach { db.setFlagged(account.id, source.folder, it, which == 2, source.validity) }
+                    2, 3 -> applyAction(source, isBulk = true, onSuccess = { accountId ->
+                        sel.forEach { db.setFlagged(accountId, source.folder, it, which == 2, source.validity) }
                     }) { it.setFlaggedBulk(sel, which == 2) }
                     4 -> moveDialog(source, sel, true)
                     5 -> moveToTrash(source, sel, true)
@@ -1425,9 +1428,21 @@ class MessageListActivity : SoftKeyActivity() {
 
     private var mutating = false
 
+    /** Commit local effects only for the account and UID generation that owned the request.
+     * Account replacement and ordinary mailbox cache updates share this short local gate. */
+    private fun withMutationOwner(source: FolderTarget, activeAccount: MailAccount, commit: () -> Unit): Boolean =
+        AccountRemoval.withCurrentAccount(this, activeAccount) {
+            if (!MailboxMutationCompletion.sameGeneration(source.validity,
+                    db.mailboxUidValidity(activeAccount.id, source.folder))) false
+            else {
+                commit()
+                true
+            }
+        } == true
+
     private fun applyAction(
         source: FolderTarget, isBulk: Boolean = false, done: Int? = null,
-        onSuccess: () -> Unit, action: (ImapService) -> Boolean
+        onSuccess: (String) -> Unit, action: (ImapService) -> Boolean
     ) {
         if (source.validity <= 0L || source != currentTarget()) { actionError(ImapService.MailboxChanged()); return }
         if (mutating) {
@@ -1441,21 +1456,28 @@ class MessageListActivity : SoftKeyActivity() {
             val result = try {
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        if (AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) { true } != true) {
-                            throw ImapService.MailboxChanged()
+                        if (!withMutationOwner(source, activeAccount) {}) throw ImapService.MailboxChanged()
+                        val accepted = action(ImapService(activeAccount, source.folder, source.validity))
+                        MailboxMutationCompletion.finish(accepted) {
+                            withMutationOwner(source, activeAccount) { onSuccess(activeAccount.id) }
                         }
-                        action(ImapService(activeAccount, source.folder, source.validity)).also { ok ->
-                            if (ok) AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) { onSuccess() }
-                        }
-                    }
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                 }
             } finally { mutating = false }
             if (source.folder != folder || visit != folderVisit || account != activeAccount) return@launch
-            if (result.getOrDefault(false)) {
-                if (isBulk && source == selectionTarget) endSelect()
-                renderCache(focusFirst = false)
-                if (done != null) Toast.makeText(this@MessageListActivity, done, Toast.LENGTH_SHORT).show()
-            } else actionError(result.exceptionOrNull())
+            when (result.getOrNull()) {
+                MailboxMutationCompletion.Outcome.CONFIRMED -> {
+                    if (source != currentTarget()) {
+                        actionError(MailboxChangeNeedsRefresh())
+                        return@launch
+                    }
+                    if (isBulk && source == selectionTarget) endSelect()
+                    renderCache(focusFirst = false)
+                    if (done != null) Toast.makeText(this@MessageListActivity, done, Toast.LENGTH_SHORT).show()
+                }
+                MailboxMutationCompletion.Outcome.NEEDS_REFRESH -> actionError(MailboxChangeNeedsRefresh())
+                else -> actionError(result.exceptionOrNull())
+            }
         }
     }
 
@@ -1473,17 +1495,18 @@ class MessageListActivity : SoftKeyActivity() {
                     return@setPositiveButton
                 }
                 val activeAccount = account
-                applyAction(source, done = R.string.mark_all_read_done, onSuccess = {}) { svc ->
-                    val batch = svc.markAllSeen {
-                        AccountRemoval.withCurrentAccount(this, activeAccount) { true } == true
-                    }
-                    AccountRemoval.withCurrentAccount(this, activeAccount) {
-                        db.applyConfirmedSeen(activeAccount.id, source.folder, batch.confirmed, source.validity)
-                        if (source.folder.equals("INBOX", true) && batch.confirmed.isNotEmpty()) {
-                            Notifier.reconcileKnownMailboxChanges(this, activeAccount.id, source.validity, batch.confirmed)
+                applyAction(source, done = R.string.mark_all_read_done, onSuccess = { _ -> }) { svc ->
+                    val batch = svc.markAllSeen { withMutationOwner(source, activeAccount) {} }
+                    val reconciled = MailboxMutationCompletion.reconcile {
+                        withMutationOwner(source, activeAccount) {
+                            db.applyConfirmedSeen(activeAccount.id, source.folder, batch.confirmed, source.validity)
+                            if (source.folder.equals("INBOX", true) && batch.confirmed.isNotEmpty()) {
+                                Notifier.reconcileKnownMailboxChanges(this, activeAccount.id, source.validity, batch.confirmed)
+                            }
                         }
                     }
                     if (!batch.complete) throw PartialMarkRead()
+                    if (!reconciled) throw MailboxChangeNeedsRefresh()
                     true
                 }
             }.show()
@@ -1494,15 +1517,17 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun toggleSeen(msg: MailDb.CachedMessage, seen: Boolean) =
-        applyAction(target(msg), onSuccess = {
-            db.setSeen(account.id, msg.folder, msg.uid, seen, msg.uidValidity)
-            if (seen) redactNotification(target(msg), listOf(msg.uid))
+        applyAction(target(msg), onSuccess = { accountId ->
+            db.setSeen(accountId, msg.folder, msg.uid, seen, msg.uidValidity)
+            if (seen) redactNotification(accountId, target(msg), listOf(msg.uid))
         }) {
             it.setSeen(msg.uid, seen)
         }
 
     private fun toggleFlag(msg: MailDb.CachedMessage, flagged: Boolean) =
-        applyAction(target(msg), onSuccess = { db.setFlagged(account.id, msg.folder, msg.uid, flagged, msg.uidValidity) }) {
+        applyAction(target(msg), onSuccess = { accountId ->
+            db.setFlagged(accountId, msg.folder, msg.uid, flagged, msg.uidValidity)
+        }) {
             it.setFlagged(msg.uid, flagged)
         }
 
@@ -1599,17 +1624,17 @@ class MessageListActivity : SoftKeyActivity() {
             source == currentTarget() && !isFinishing && hasWindowFocus() &&
             lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
 
-    private fun redactNotification(source: FolderTarget, affected: Collection<Long>) {
+    private fun redactNotification(accountId: String, source: FolderTarget, affected: Collection<Long>) {
         if (source.folder.equals("INBOX", true) && affected.isNotEmpty()) {
-            Notifier.reconcileKnownMailboxChanges(this, account.id, source.validity, affected)
+            Notifier.reconcileKnownMailboxChanges(this, accountId, source.validity, affected)
         }
     }
 
     private fun moveTo(source: FolderTarget, uids: List<Long>, destination: String, bulk: Boolean) =
         applyAction(source, isBulk = bulk, done = R.string.mailbox_moved,
-            onSuccess = {
-                uids.forEach { db.delete(account.id, source.folder, it, source.validity) }
-                redactNotification(source, uids)
+            onSuccess = { accountId ->
+                uids.forEach { db.delete(accountId, source.folder, it, source.validity) }
+                redactNotification(accountId, source, uids)
             }) {
             it.moveBulk(this, uids, destination)
         }
@@ -1640,9 +1665,9 @@ class MessageListActivity : SoftKeyActivity() {
         AlertDialog.Builder(this)
             .setMessage(if (bulk) getString(R.string.select_confirm_delete_fmt, uids.size) else getString(R.string.confirm_delete_perm))
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                applyAction(source, isBulk = bulk, done = R.string.deleted, onSuccess = {
-                    uids.forEach { db.delete(account.id, source.folder, it, source.validity) }
-                    redactNotification(source, uids)
+                applyAction(source, isBulk = bulk, done = R.string.deleted, onSuccess = { accountId ->
+                    uids.forEach { db.delete(accountId, source.folder, it, source.validity) }
+                    redactNotification(accountId, source, uids)
                 }) { it.deletePermanentBulk(this, uids) }
             }
             .setNegativeButton(android.R.string.cancel, null)

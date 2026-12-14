@@ -429,6 +429,7 @@
     <string name="outbox_remove_uncertain_confirm">Remove this Outbox record? The message may already have been sent.</string>
     <string name="outbox_changed">This message changed. Reopen the Outbox to check it.</string>
     <string name="setup_new_account_for_changed_mailbox">Add this as a new account to keep its mail and drafts separate.</string>
+    <string name="mailbox_mutation_refresh_before_retry">The server may already have applied this change. Refresh the folder before trying again.</string>
     <string name="mailbox_changed_refresh">This folder changed. Refresh it and try again.</string>
     <string name="mailbox_targeted_delete_unavailable">This server cannot safely delete only the selected mail.</string>
     <string name="mailbox_no_trash">Trash is unavailable. Nothing was deleted.</string>
