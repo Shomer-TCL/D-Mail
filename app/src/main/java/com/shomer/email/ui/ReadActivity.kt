@@ -79,7 +79,7 @@ class ReadActivity : SoftKeyActivity() {
     private var imageConsentDialog: AlertDialog? = null
     private var bodyFailure: ReaderBodyFailure? = null
     private var bodyAwaiting = false
-    private val bodyLane = ReaderBodyLane()
+    private val bodyLane = ReaderBodyLane<Result<ReaderBodyFailure?>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -219,17 +219,22 @@ class ReadActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { fetchBody(request.uid) }
-                val target = bodyLane.finish(request)
-                if (target != null && readerInForeground && !isFinishing &&
-                    messageScope.isCurrent(target.token) && uids.getOrNull(index) == target.uid) {
-                    deliverBody(target.uid, result)
-                }
+                bodyLane.finish(request, result)
+                deliverReadyBody()
             } finally {
                 // Do not release the lane until JavaMail's blocking call has actually exited.
-                bodyLane.finish(request)
+                bodyLane.abandon(request)
                 startBodyFetch()
             }
         }
+    }
+
+    private fun deliverReadyBody(): Boolean {
+        if (!bodyAwaiting || !readerInForeground || isFinishing || isDestroyed) return false
+        val uid = uids.getOrNull(index) ?: return false
+        val result = bodyLane.take(ReaderBodyLane.Target(uid, messageScope.token)) ?: return false
+        deliverBody(uid, result.result)
+        return true
     }
 
     private fun fetchBody(uid: Long): Result<ReaderBodyFailure?> = runCatching {
@@ -368,8 +373,9 @@ class ReadActivity : SoftKeyActivity() {
                 // A request that completed while paused may already have cached the body.
                 uids.getOrNull(index)?.let { uid ->
                     if (cached?.bodyFetched == true || cached?.bodyTooLarge == true) {
+                        bodyLane.clear()
                         deliverBody(uid, Result.success(null))
-                    } else {
+                    } else if (!deliverReadyBody()) {
                         bodyLane.want(ReaderBodyLane.Target(uid, messageScope.token))
                         startBodyFetch()
                     }
@@ -381,7 +387,8 @@ class ReadActivity : SoftKeyActivity() {
     override fun onPause() {
         readerInForeground = false
         cancelCompose()
-        bodyLane.clear()
+        // Pausing is not navigation. Hold a completed body or failure for the
+        // same reader, so a foreground return does not silently retry it.
         cancelImages()
         attachmentAction.pause()
         super.onPause()
