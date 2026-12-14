@@ -67,6 +67,39 @@ class InboxRoundTwoTest {
             dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).text.toString())
     }
 
+    @Test fun partialSavedFolderNamesStayLabeledAndHaveAKeypadRefreshAction() {
+        val activity = inbox("folders-partial")
+        activity.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE).edit()
+            .putString("folders-partial", """{"names":["Archive","INBOX","Work"],"limited":true}""").commit()
+        activity.findViewById<Button>(R.id.foldersButton).performClick()
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        val list = checkNotNull(dialog.listView)
+        assertEquals(3, list.count)
+        assertEquals(1, list.checkedItemPosition)
+        assertEquals("Work", list.adapter.getItem(2))
+        assertEquals(activity.getString(R.string.folders_limited_title),
+            dialog.findViewById<android.widget.TextView>(androidx.appcompat.R.id.alertTitle)?.text.toString())
+        assertEquals(activity.getString(R.string.folders_refresh_choices),
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).text.toString())
+    }
+
+    @Test fun oldFolderDialogCannotSwitchFoldersAfterAccountReplacement() {
+        val id = "folders-stale-owner"
+        val activity = inbox(id)
+        Settings.setLastRefresh(activity, id, "Archive") // A failed guard test still uses only cache.
+        activity.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE).edit()
+            .putString(id, """{"names":["Archive","INBOX"],"limited":false}""").commit()
+        val title = activity.findViewById<android.widget.TextView>(R.id.listTitle)
+        val before = title.text.toString()
+        activity.findViewById<Button>(R.id.foldersButton).performClick()
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        val list = checkNotNull(dialog.listView)
+        val capturedAccount = checkNotNull(AccountStore.get(activity, id))
+        AccountStore.save(activity, capturedAccount.copy(displayName = "Replaced account snapshot"))
+        assertTrue(list.performItemClick(list.adapter.getView(0, null, list), 0, list.adapter.getItemId(0)))
+        assertEquals(before, title.text.toString())
+    }
+
     private fun inbox(id: String, linkMessages: Boolean = true): MessageListActivity {
         val ctx = RuntimeEnvironment.getApplication()
         shadowOf(ctx).grantPermissions(Manifest.permission.READ_CONTACTS)

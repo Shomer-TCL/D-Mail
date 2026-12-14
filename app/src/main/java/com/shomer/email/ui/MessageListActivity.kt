@@ -38,9 +38,11 @@ import com.shomer.email.mail.ConnectionFailure
 import com.shomer.email.security.AccountStore
 import com.shomer.email.util.T9
 import com.shomer.email.util.Threads
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -1228,58 +1230,89 @@ class MessageListActivity : SoftKeyActivity() {
         if (::status.isInitialized && status.text == getString(R.string.folders_loading)) hideStatus()
     }
 
+    private data class FolderChoiceOwner(val account: MailAccount, val visit: Long, val request: Long)
+
+    private fun sameFolderChoice(owner: FolderChoiceOwner) =
+        owner.visit == folderVisit && owner.request == folderRequest && owner.account == account
+
+    private fun ownsFolderChoices(owner: FolderChoiceOwner): Boolean = sameFolderChoice(owner) && !isFinishing &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        runCatching { AccountRemoval.withCurrentAccount(this, owner.account) { true } == true }.getOrDefault(false)
+
+    private fun cachedFolderChoices(raw: String?): FolderChoiceCache.Snapshot? {
+        if (raw == null || raw.length > FolderChoiceCache.MAX_PREFERENCE_CHARS) return null
+        return runCatching {
+            // Older versions wrote bare arrays even for incomplete responses;
+            // keep their exact names available, but not as a verified complete list.
+            val (array, limited) = if (raw.startsWith("[")) JSONArray(raw) to true else {
+                val record = JSONObject(raw)
+                record.getJSONArray("names") to record.optBoolean("limited", true)
+            }
+            val names = List(minOf(array.length(), FolderChoiceCache.MAX_NAMES)) { index ->
+                array.opt(index) as? String ?: ""
+            }
+            FolderChoiceCache.bound(names, limited || array.length() > FolderChoiceCache.MAX_NAMES)
+                .takeIf { it.names.isNotEmpty() }
+        }.getOrNull()
+    }
+
     private fun pickFolder(forceRefresh: Boolean = false) {
         cancelOwnedRequests()
-        val request = ++folderRequest
-        val visit = folderVisit
-        val activeAccount = account
-        val accountId = activeAccount.id
+        val owner = FolderChoiceOwner(account, folderVisit, ++folderRequest)
+        if (!ownsFolderChoices(owner)) return
         val prefs = getSharedPreferences("imap_folder_choices", MODE_PRIVATE)
-        val cached = prefs.getString(accountId, null)?.takeIf { it.length <= 64_000 }?.let { raw ->
-            runCatching { JSONArray(raw).let { a ->
-                List(minOf(a.length(), 128)) { a.getString(it) }.filter { it.length in 1..240 }
-            } }.getOrNull()
-        }.orEmpty()
-        if (cached.isNotEmpty() && !forceRefresh) {
-            showFolderChoices(cached, cachedOnly = true)
+        val cached = cachedFolderChoices(prefs.getString(owner.account.id, null))
+        if (cached != null && !forceRefresh) {
+            showFolderChoices(owner, cached, cachedOnly = true)
             return
         }
         folderLoading = true
         showStatus(getString(R.string.folders_loading))
         lifecycleScope.launch {
             val folders = withContext(Dispatchers.IO) {
-                runCatching { ImapService(activeAccount).folderListing() }.getOrNull()
+                runCatching { ImapService(owner.account).folderListing() }
+                    .onFailure { if (it is CancellationException) throw it }.getOrNull()
             }
-            if (request != folderRequest || visit != folderVisit || activeAccount != account) return@launch
-            val bounded = folders?.names?.filter { it.length in 1..240 }?.take(128).orEmpty()
-            val limited = folders?.incomplete == true || bounded.size < (folders?.names?.size ?: 0)
-            if (bounded.isNotEmpty()) {
-                AccountRemoval.withCurrentAccount(this@MessageListActivity, activeAccount) {
-                    prefs.edit().putString(accountId, JSONArray(bounded).toString()).apply()
-                }
-            }
+            if (!sameFolderChoice(owner)) return@launch
             folderLoading = false
             if (status.text == getString(R.string.folders_loading)) hideStatus()
-            if (isFinishing || !hasWindowFocus() ||
-                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
-            if (bounded.isNotEmpty()) showFolderChoices(bounded, cachedOnly = false, limited = limited)
-            else if (cached.isNotEmpty()) {
-                Toast.makeText(this@MessageListActivity, R.string.folders_cached_notice, Toast.LENGTH_SHORT).show()
-                showFolderChoices(cached, cachedOnly = true)
-            } else Toast.makeText(this@MessageListActivity, R.string.folders_error, Toast.LENGTH_SHORT).show()
+            if (!ownsFolderChoices(owner)) return@launch
+            val fresh = folders?.let { FolderChoiceCache.bound(it.names, it.incomplete) }
+            val result = FolderChoiceCache.refresh(cached, fresh)
+            result.replacement?.let { replacement ->
+                val record = JSONObject().put("names", JSONArray(replacement.names))
+                    .put("limited", replacement.limited).toString()
+                if (record.length <= FolderChoiceCache.MAX_PREFERENCE_CHARS) {
+                    runCatching { AccountRemoval.withCurrentAccount(this@MessageListActivity, owner.account) {
+                        prefs.edit().putString(owner.account.id, record).apply()
+                    } }
+                }
+            }
+            if (!hasWindowFocus() || !ownsFolderChoices(owner)) return@launch
+            val choices = result.choices
+            if (choices == null) Toast.makeText(this@MessageListActivity, R.string.folders_error, Toast.LENGTH_SHORT).show()
+            else {
+                if (result.savedOnly)
+                    Toast.makeText(this@MessageListActivity, R.string.folders_cached_notice, Toast.LENGTH_SHORT).show()
+                showFolderChoices(owner, choices, result.savedOnly)
+            }
         }
     }
 
-    private fun showFolderChoices(folders: List<String>, cachedOnly: Boolean, limited: Boolean = false) {
+    private fun showFolderChoices(owner: FolderChoiceOwner, choices: FolderChoiceCache.Snapshot, cachedOnly: Boolean) {
+        if (!ownsFolderChoices(owner)) return
+        val folders = choices.names
+        val selectedFolder = folders.indexOf(folder)
         val dialog = AlertDialog.Builder(this)
             .setTitle(when {
+                choices.limited -> R.string.folders_limited_title
                 cachedOnly -> R.string.folders_cached_title
-                limited -> R.string.folders_limited_title
                 else -> R.string.folders_title
             })
-            .setSingleChoiceItems(folders.toTypedArray(), folders.indexOf(folder)) { d, which ->
+            .setSingleChoiceItems(folders.toTypedArray(), selectedFolder) { d, which ->
                 d.dismiss()
-                val chosen = folders[which]
+                if (!ownsFolderChoices(owner)) return@setSingleChoiceItems
+                val chosen = folders.getOrNull(which) ?: return@setSingleChoiceItems
                 if (chosen == folder) return@setSingleChoiceItems
                 cancelOwnedRequests()
                 prefetchJob?.cancel()
@@ -1314,11 +1347,13 @@ class MessageListActivity : SoftKeyActivity() {
                 autoOpen()
             }
             .setNegativeButton(android.R.string.cancel, null)
-        if (cachedOnly) dialog.setNeutralButton(R.string.folders_refresh_choices) { _, _ ->
-            // Give the dialog time to return its window focus to this activity.
-            list.post { pickFolder(forceRefresh = true) }
+        if (cachedOnly || choices.limited) dialog.setNeutralButton(R.string.folders_refresh_choices) { _, _ ->
+            // Give the dialog time to return its window focus to this activity,
+            // without transferring the refresh to a later account/folder visit.
+            list.post { if (ownsFolderChoices(owner)) pickFolder(forceRefresh = true) }
         }
-        dialog.show()
+        val shown = dialog.show()
+        if (selectedFolder >= 0) shown.listView?.setSelection(selectedFolder)
     }
 
     // ---- More menu ----
