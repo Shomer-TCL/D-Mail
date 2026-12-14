@@ -16,7 +16,7 @@ import javax.net.ssl.SSLException
 
 class ReaderRoundFourPolicyTest {
     @Test fun explicitUnreadIsQueuedWhileAutomaticReadIsInFlight() {
-        val queue = ReaderSeenQueue()
+        val queue = ReaderSeenQueue<Long>()
         assertEquals(Change(true, false), queue.offer(8, Change(true, false)))
         assertTrue(queue.displayedSeen(8, cachedSeen = false))
         assertNull(queue.offer(8, Change(false, true)))
@@ -26,7 +26,7 @@ class ReaderRoundFourPolicyTest {
     }
 
     @Test fun latestExplicitStateWinsAndOtherUidIsIndependent() {
-        val queue = ReaderSeenQueue()
+        val queue = ReaderSeenQueue<Long>()
         assertEquals(Change(false, true), queue.offer(8, Change(false, true)))
         assertNull(queue.offer(8, Change(true, true)))
         assertNull(queue.offer(8, Change(false, true)))

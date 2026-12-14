@@ -36,6 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -712,7 +713,7 @@ class ReadActivity : SoftKeyActivity() {
             entries.add(getString(R.string.read_details_title) to { current()?.let(::showMessageDetails) })
             entries.add(getString(R.string.action_reply_all) to { reply(all = true) })
             entries.add(getString(R.string.action_forward) to { forward() })
-            val targetSeen = !seenChanges.displayedSeen(message.uid, message.seen)
+            val targetSeen = !ReaderSeenWrites.displayedSeen(seenTarget(message.uid), message.seen)
             entries.add(getString(if (targetSeen) R.string.action_mark_read else R.string.action_mark_unread) to {
                 markSeen(message.uid, targetSeen, explicit = true)
             })
@@ -776,44 +777,28 @@ class ReadActivity : SoftKeyActivity() {
             .show()
     }
 
-    private val seenChanges = ReaderSeenQueue()
+    private fun seenTarget(uid: Long) = ReaderSeenWrites.Target(account, folder, mailboxUidValidity, uid)
+
+    private fun stillOwnsSeenAction(target: ReaderSeenWrites.Target, token: Long): Boolean =
+        !isFinishing && !isDestroyed && messageScope.isCurrent(token) && uids.getOrNull(index) == target.uid &&
+            account == target.account && folder == target.folder && mailboxUidValidity == target.generation
 
     private fun markSeen(uid: Long, seen: Boolean = true, explicit: Boolean = false) {
-        if (mailboxUidValidity <= 0) {
+        if (mailboxUidValidity <= 0 || uid !in 1L..com.shomer.email.mail.UidPaging.MAX_UID) {
             if (explicit) reportMailFailure(ImapService.MailboxChanged())
             return
         }
-        val first = seenChanges.offer(uid, ReaderSeenQueue.Change(seen, explicit)) ?: return
-        lifecycleScope.launch {
-            var change = first
-            try {
-                while (true) {
-                    val target = change.seen
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val changed = ImapService(account, folder, mailboxUidValidity).setSeen(uid, target)
-                            if (!changed) false else AccountRemoval.withCurrentAccount(this@ReadActivity, account) {
-                                db.setSeen(account.id, folder, uid, target, mailboxUidValidity)
-                                if (target && folder.equals("INBOX", true))
-                                    Notifier.reconcileKnownMailboxChanges(this@ReadActivity, account.id,
-                                        mailboxUidValidity, listOf(uid))
-                                true
-                            } == true
-                        }
-                    }
-                    val next = seenChanges.complete(uid)
-                    if (next == null) {
-                        if (change.explicit && !result.getOrDefault(false)) {
-                            reportMailFailure(result.exceptionOrNull())
-                        }
-                        break
-                    }
-                    change = next
-                }
-            } finally {
-                seenChanges.discard(uid)
+        val target = seenTarget(uid)
+        val token = messageScope.token
+        val owner = WeakReference(this)
+        ReaderSeenWrites.offer(applicationContext, target, ReaderSeenQueue.Change(
+            seen, explicit,
+            allowImplicit = { owner.get()?.stillOwnsSeenAction(target, token) == true },
+            onFailure = { error ->
+                owner.get()?.takeIf { it.readerInForeground && it.stillOwnsSeenAction(target, token) }
+                    ?.reportMailFailure(error)
             }
-        }
+        ))
     }
 
     private fun move(delta: Int) {
@@ -897,6 +882,7 @@ class ReadActivity : SoftKeyActivity() {
         }
         val hint = when (error) {
             is ImapService.MailboxChanged -> R.string.mailbox_changed_refresh
+            is ReaderSeenWrites.RefreshRequired -> R.string.mailbox_mutation_refresh_before_retry
             is ImapService.SafeDeleteUnavailable -> R.string.mailbox_targeted_delete_unavailable
             else -> R.string.mailbox_flag_failed
         }
