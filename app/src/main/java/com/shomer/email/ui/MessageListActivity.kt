@@ -76,6 +76,14 @@ class MessageListActivity : SoftKeyActivity() {
     private var searchRevision = 0L
     private var searchServerValidity = 0L
     private var searchStatus: String? = null
+    private var searchReturn: MailboxSearchReturn? = null
+    private var searchCompletion: SearchCompletion? = null
+
+    private sealed interface SearchCompletion {
+        data object Restored : SearchCompletion
+        data class Success(val result: MailboxSearchResult) : SearchCompletion
+        data class Failed(val reason: Int) : SearchCompletion
+    }
     private var loading = false
     private var pendingLoadOlder = false
     private var cachedOffset = 0
@@ -169,6 +177,10 @@ class MessageListActivity : SoftKeyActivity() {
             renderedValidity = saved.getLong("savedValidity")
             cachedOffset = saved.getInt("cachedOffset").coerceIn(0, 5000)
             searchQuery = saved.getString("searchQuery")?.take(MAX_SEARCH_QUERY)
+            if (searchQuery != null) searchReturn = MailboxSearchReturn(
+                saved.getLong("searchReturnValidity"), saved.getInt("searchReturnOffset").coerceIn(0, 5000),
+                saved.getLong("searchReturnUid"), saved.getString("searchReturnDigits").orEmpty().take(MAX_FILTER)
+            ).takeIf { it.matches(renderedValidity) }
             t9.append(saved.getString("keypadDigits").orEmpty().take(MAX_FILTER))
             openThread = saved.getLongArray("conversation")?.take(DISPLAY_WINDOW)?.toSet()?.takeIf { it.isNotEmpty() }
             selected = saved.getLongArray("selection")?.take(DISPLAY_WINDOW)?.toMutableSet()
@@ -208,9 +220,9 @@ class MessageListActivity : SoftKeyActivity() {
         // Soft keys (when enabled): most-used actions for this screen.
         normalSoftKeys()
 
+        if (searchQuery != null) searchCompletion = SearchCompletion.Restored
         renderCache(focusFirst = true)
         if (searchQuery == null) autoOpen()
-        else searchStatus = getString(R.string.search_restored)
         if (selected != null) selectionSoftKeys()
     }
 
@@ -240,7 +252,8 @@ class MessageListActivity : SoftKeyActivity() {
             searchServerUids = emptySet()
             searchServerValidity = 0L
             updateTitle()
-            if (searchQuery == null) autoOpen() else searchStatus = getString(R.string.search_restored)
+            searchReturn = null
+            if (searchQuery == null) autoOpen() else searchCompletion = SearchCompletion.Restored
         }
         renderCache(focusFirst = false)
         scheduleAutoRefresh()
@@ -258,6 +271,12 @@ class MessageListActivity : SoftKeyActivity() {
             outState.putLong("savedValidity", renderedValidity)
             outState.putInt("cachedOffset", cachedOffset)
             outState.putString("searchQuery", searchQuery?.take(MAX_SEARCH_QUERY))
+            searchReturn?.takeIf { searchQuery != null && it.matches(renderedValidity) }?.let { anchor ->
+                outState.putLong("searchReturnValidity", anchor.validity)
+                outState.putInt("searchReturnOffset", anchor.offset)
+                outState.putLong("searchReturnUid", anchor.uid)
+                outState.putString("searchReturnDigits", anchor.digits)
+            }
             outState.putString("keypadDigits", t9.take(MAX_FILTER).toString())
             openThread?.let { outState.putLongArray("conversation", it.take(DISPLAY_WINDOW).toLongArray()) }
             selected?.let { outState.putLongArray("selection", it.take(DISPLAY_WINDOW).toLongArray()) }
@@ -325,12 +344,25 @@ class MessageListActivity : SoftKeyActivity() {
     private fun runSearch(q: String) {
         cancelOwnedRequests()
         val activeAccount = account
+        // Save the mailbox, not a row from a later query or a server-search refresh.
+        if (searchQuery == null) {
+            val currentKey = list.findFocus()?.let(list::findContainingViewHolder)
+                ?.bindingAdapterPosition?.let(adapter::keyAt)
+            val firstVisible = (list.layoutManager as? LinearLayoutManager)
+                ?.findFirstVisibleItemPosition()?.let(adapter::keyAt)
+            val key = (conversationReturn ?: currentKey ?: pendingReaderFocus ?: firstVisible)
+                ?.takeIf { it.accountId == account.id && it.folder == folder && it.generation == renderedValidity }
+            searchReturn = MailboxSearchReturn(renderedValidity, cachedOffset, key?.uid ?: 0L, t9.toString())
+                .takeIf { it.matches(renderedValidity) }
+        }
         cachedOffset = 0
         val revision = ++searchRevision
         val source = folder
         val visit = folderVisit
         searchQuery = q
         searchStatus = getString(R.string.search_server)
+        searchCompletion = null
+        searchServerValidity = 0L
         searchServerUids = emptySet()
         openThread = null
         conversationReturn = null
@@ -353,28 +385,16 @@ class MessageListActivity : SoftKeyActivity() {
             }
             if (searchQuery != q || visit != folderVisit || revision != searchRevision) return@launch
             result.onSuccess { page ->
-                if (page.uidValidity != db.mailboxUidValidity(account.id, source)) return@onSuccess
                 searchServerValidity = page.uidValidity
                 searchServerUids = page.envelopes.map { it.uid }.toSet()
-                renderCache(focusFirst = false) {
-                    if (searchRevision == revision) {
-                        searchStatus = getString(when {
-                            page.searchIncomplete -> R.string.search_incomplete_fmt
-                            page.searchTruncated || cachedHasMore -> R.string.search_limited_fmt
-                            else -> R.string.search_done_fmt
-                        }, index.rows.size)
-                        if (t9.isEmpty()) searchStatus?.let(::showStatus)
-                    }
-                }
+                searchCompletion = SearchCompletion.Success(
+                    MailboxSearchResult(page.uidValidity, page.searchIncomplete, page.searchTruncated))
             }.onFailure {
-                renderCache(focusFirst = false) {
-                    if (searchRevision == revision) {
-                        searchStatus = getString(R.string.search_cached_failure_fmt,
-                            getString(syncFailure(it)), index.rows.size)
-                        if (t9.isEmpty()) searchStatus?.let(::showStatus)
-                    }
-                }
+                searchCompletion = SearchCompletion.Failed(syncFailure(it))
             }
+            // Keep the result independent of this render job. Another render can
+            // replace it (e.g. after onResume) without leaving "Searching…" stuck.
+            renderCache(focusFirst = false)
         }
     }
 
@@ -408,10 +428,19 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun exitSearch() {
         cancelOwnedRequests()
-        cachedOffset = 0
+        val anchor = searchReturn?.takeIf { it.matches(db.mailboxUidValidity(account.id, folder)) }
+        searchReturn = null
+        cachedOffset = anchor?.offset ?: 0
+        pendingReaderFocus = anchor?.takeIf { it.uid > 0L }?.let {
+            MessageAdapter.MessageKey(account.id, folder, it.validity, it.uid)
+        }
+        t9.setLength(0)
+        t9.append(anchor?.digits.orEmpty())
         ++searchRevision
         searchQuery = null
         searchStatus = null
+        searchCompletion = null
+        searchServerValidity = 0L
         searchServerUids = emptySet()
         index = ListSnapshot(renderedValidity, emptyList(), emptyList())
         updateTitle()
@@ -449,6 +478,7 @@ class MessageListActivity : SoftKeyActivity() {
             if (visit != folderVisit || revision != renderRevision) return@launch
             if (snapshot.validity != renderedValidity) {
                 renderedValidity = snapshot.validity
+                searchReturn = searchReturn?.takeIf { it.matches(snapshot.validity) }
                 cachedOffset = 0
                 selected = null
                 selectionTarget = null
@@ -461,8 +491,6 @@ class MessageListActivity : SoftKeyActivity() {
                     return@launch
                 }
             }
-            val fallback = pendingReaderFocus
-            pendingReaderFocus = null
             val focused = list.findFocus()?.let(list::findContainingViewHolder)
                 ?.bindingAdapterPosition?.let(adapter::keyAt)
             if (offset > 0 && snapshot.rows.isEmpty()) {
@@ -470,13 +498,12 @@ class MessageListActivity : SoftKeyActivity() {
                 renderCache(focusFirst = true, after = after)
                 return@launch
             }
+            val fallback = pendingReaderFocus
+            pendingReaderFocus = null
             index = snapshot
             cachedHasMore = snapshot.hasMore
             show()
-            if (query != null && searchStatus == getString(R.string.search_restored)) {
-                searchStatus = getString(R.string.search_restored_fmt, index.rows.size)
-                if (t9.isEmpty()) searchStatus?.let(::showStatus)
-            }
+            if (query != null) renderSearchStatus(snapshot)
             updateLoadOlderVisibility()
             if (nav == navigationRevision) {
                 val returned = fallback?.takeIf { it.generation == snapshot.validity }?.let { key ->
@@ -493,6 +520,23 @@ class MessageListActivity : SoftKeyActivity() {
             if (adapter.itemCount > 0) initialFocusPending = false
             after?.invoke()
         }
+    }
+
+    private fun renderSearchStatus(snapshot: ListSnapshot) {
+        val count = snapshot.rows.size
+        searchStatus = when (val completion = searchCompletion) {
+            SearchCompletion.Restored -> getString(R.string.search_restored_fmt, count)
+            is SearchCompletion.Failed -> getString(R.string.search_cached_failure_fmt, getString(completion.reason), count)
+            is SearchCompletion.Success -> when (completion.result.summary(snapshot.validity, snapshot.hasMore)) {
+                MailboxSearchSummary.STALE -> getString(R.string.search_cached_failure_fmt,
+                    getString(R.string.mailbox_changed_refresh), count)
+                MailboxSearchSummary.PARTIAL -> getString(R.string.search_incomplete_fmt, count)
+                MailboxSearchSummary.CAPPED -> getString(R.string.search_limited_fmt, count)
+                MailboxSearchSummary.COMPLETE -> getString(R.string.search_done_fmt, count)
+            }
+            null -> searchStatus
+        }
+        if (t9.isEmpty()) searchStatus?.let(::showStatus)
     }
 
     private fun focusFirstRow() = requestRowFocus(null)
@@ -1142,6 +1186,9 @@ class MessageListActivity : SoftKeyActivity() {
                 openThread = null
                 searchQuery = null
                 searchStatus = null
+                searchReturn = null
+                searchCompletion = null
+                searchServerValidity = 0L
                 searchServerUids = emptySet()
                 windowLoaded = false
                 beforeUid = null
