@@ -28,13 +28,20 @@ fun isOk(keyCode: Int) = keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == K
  */
 class OkHold {
     private data class Target(val view: View, val rowId: Long?)
-    private data class Press(val target: Target, val key: Int, val downTime: Long, var consumed: Boolean = false)
+    private data class Press(val target: Target, val key: Int, val downTime: Long, val device: Int,
+                             var consumed: Boolean = false)
     private var press: Press? = null
 
     fun reset() { press = null }
 
-    fun handle(event: KeyEvent, focused: View?, rowId: Long? = null): Boolean {
+    fun handle(event: KeyEvent, focused: View?, rowId: Long? = null, allowed: Boolean = true): Boolean {
         if (!isOk(event.keyCode)) return false
+        if (!allowed) {
+            // A still-focused RecyclerView holder can be between snapshots.
+            // Consume the event rather than leaving a stale click to View.
+            reset()
+            return true
+        }
         val target = focused?.takeIf {
             it !is EditText && it.isAttachedToWindow && it.isEnabled && (it.isClickable || it.isLongClickable)
         }?.let { Target(it, rowId) }
@@ -42,12 +49,13 @@ class OkHold {
         return when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 if (event.repeatCount == 0) {
-                    press = target?.let { Press(it, event.keyCode, event.downTime) }
+                    press = target?.takeUnless { event.isCanceled }
+                        ?.let { Press(it, event.keyCode, event.downTime, event.deviceId) }
                     target != null
                 } else {
                     val p = press ?: return target != null
                     if (!p.consumed && p.target == target && p.key == event.keyCode &&
-                        p.downTime == event.downTime && !event.isCanceled
+                        p.downTime == event.downTime && p.device == event.deviceId && !event.isCanceled
                     ) {
                         p.consumed = true
                         p.target.view.performLongClick()
@@ -59,7 +67,8 @@ class OkHold {
                 val p = press
                 press = null
                 if (p != null && !p.consumed && p.target == target &&
-                    p.key == event.keyCode && p.downTime == event.downTime && !event.isCanceled
+                    p.key == event.keyCode && p.downTime == event.downTime && p.device == event.deviceId &&
+                    !event.isCanceled
                 ) p.target.view.performClick()
                 p != null || target != null
             }

@@ -31,6 +31,10 @@ open class SoftKeyActivity : ScaledActivity() {
     protected open val okClicksOnRelease = false
     private val okHold = OkHold()
     protected open fun focusedRowIdentity(view: View?): Long? = null
+    protected data class OkActivation(val token: Long?, val allowed: Boolean = true)
+    protected open fun focusedOkActivation(view: View?) = OkActivation(focusedRowIdentity(view))
+
+    protected fun cancelOkActivation() = okHold.reset()
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
@@ -77,6 +81,7 @@ open class SoftKeyActivity : ScaledActivity() {
     }
 
     override fun onPause() {
+        okHold.reset()
         leftPress = null
         super.onPause()
     }
@@ -124,8 +129,10 @@ open class SoftKeyActivity : ScaledActivity() {
                 return true // consume DOWN and UP so nothing else reacts
             }
         }
-        if (okClicksOnRelease && okHold.handle(event, currentFocus, focusedRowIdentity(currentFocus))) {
-            return true
+        if (okClicksOnRelease && com.shomer.email.dpad.isOk(event.keyCode)) {
+            val focused = currentFocus
+            val activation = focusedOkActivation(focused)
+            if (okHold.handle(event, focused, activation.token, activation.allowed)) return true
         }
         return super.dispatchKeyEvent(event)
     }

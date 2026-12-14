@@ -34,20 +34,33 @@ class MessageAdapter(
 
     private var items = emptyList<MailDb.CachedMessage>()
     private var keys = emptyList<MessageKey>()
+    private var activationIds = emptyList<Long?>()
+    private val activations = InboxActivationTokens<MessageKey, InboxAction<MessageKey>>()
     private val ids = mutableMapOf<MessageKey, Long>()
     private var nextId = 0L
     private val avatarDispatcher = Dispatchers.IO.limitedParallelism(2)
 
     init { setHasStableIds(true) }
 
-    fun submit(list: List<MailDb.CachedMessage>, conversationKeys: Map<Long, MessageKey> = emptyMap()) {
+    internal fun submit(
+        list: List<MailDb.CachedMessage>,
+        conversationKeys: Map<Long, MessageKey> = emptyMap(),
+        conversationMembers: Map<Long, List<MessageKey>> = emptyMap(),
+        scope: InboxActivationScope = InboxActivationScope.MAILBOX,
+        markedRows: Set<Long> = emptySet()
+    ) {
         val newKeys = list.map { conversationKeys[it.uid] ?: MessageKey.of(it) }
-        if (list == items && newKeys == keys) return
+        val nextActivations = activations.publish(list.mapIndexed { index, row ->
+            newKeys[index] to InboxAction(MessageKey.of(row), conversationMembers[row.uid].orEmpty(),
+                scope, row.uid in markedRows)
+        })
+        if (list == items && newKeys == keys && nextActivations == activationIds) return
         // The UI receives an already-bounded window. Avoid a quadratic/reordering
         // diff on the hardware keypad thread, while keeping currently visible stable IDs.
         ids.keys.retainAll(newKeys.toSet())
         items = list
         keys = newKeys
+        activationIds = nextActivations
         notifyDataSetChanged()
     }
 
@@ -61,7 +74,13 @@ class MessageAdapter(
 
     fun uidList(): LongArray = LongArray(items.size) { items[it].uid }
 
+    internal fun activationAt(position: Int): Long? = activationIds.getOrNull(position)
+
+    internal fun boundActivation(holder: Holder): Long? =
+        holder.activation?.takeIf { it == activationAt(holder.bindingAdapterPosition) }
+
     class Holder(v: View) : RecyclerView.ViewHolder(v) {
+        internal var activation: Long? = null
         val unreadDot: View = v.findViewById(R.id.unreadDot)
         var photoJob: Job? = null
         val avatar: ImageView = v.findViewById(R.id.avatar)
@@ -80,6 +99,7 @@ class MessageAdapter(
     }
 
     override fun onViewRecycled(holder: Holder) {
+        holder.activation = null
         holder.photoJob?.cancel()
         holder.photoJob = null
         holder.avatar.tag = null
@@ -103,6 +123,7 @@ class MessageAdapter(
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
+        holder.activation = activationAt(position)
         val e = items[position]
         holder.from.text = e.fromName
         holder.subject.text = e.subject
@@ -143,12 +164,12 @@ class MessageAdapter(
 
         holder.itemView.setOnClickListener {
             val pos = holder.bindingAdapterPosition
-            if (pos != RecyclerView.NO_POSITION) onOpen(pos)
+            if (pos != RecyclerView.NO_POSITION && boundActivation(holder) != null) onOpen(pos)
         }
         // Long-press (touch, or hold SELECT on a dpad) opens the actions menu.
         holder.itemView.setOnLongClickListener {
             val pos = holder.bindingAdapterPosition
-            if (pos != RecyclerView.NO_POSITION) onLongPress(pos)
+            if (pos != RecyclerView.NO_POSITION && boundActivation(holder) != null) onLongPress(pos)
             true
         }
     }

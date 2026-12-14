@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -69,6 +70,61 @@ class InboxKeypadTest {
         ok.handle(key(down + 1, KeyEvent.ACTION_DOWN), button, 3)
         ok.reset()
         ok.handle(key(down + 1, KeyEvent.ACTION_UP), button, 3)
+        assertEquals(0, clicks)
+    }
+
+    @Test fun sameStableConversationIdCannotOpenChangedMembershipOnReleaseOrHold() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val button = Button(activity)
+        activity.setContentView(LinearLayout(activity).apply { addView(button) })
+        var clicks = 0
+        var actions = 0
+        button.setOnClickListener { clicks++ }
+        button.setOnLongClickListener { actions++; true }
+        val adapter = MessageAdapter(CoroutineScope(SupervisorJob()), {}, {})
+        val head = row(5, 4)
+        val representative = MessageAdapter.MessageKey.of(head)
+        val oldest = MessageAdapter.MessageKey.of(row(1, 4))
+        adapter.submit(listOf(head), mapOf(5L to oldest), mapOf(5L to listOf(representative, oldest)))
+        val scrollId = adapter.getItemId(0)
+        val armed = checkNotNull(adapter.activationAt(0))
+        val ok = OkHold()
+        val down = SystemClock.uptimeMillis()
+        ok.handle(key(down, KeyEvent.ACTION_DOWN), button, armed)
+
+        val other = MessageAdapter.MessageKey.of(row(3, 4))
+        adapter.submit(listOf(head), mapOf(5L to oldest), mapOf(5L to listOf(representative, other, oldest)))
+        val live = checkNotNull(adapter.activationAt(0))
+        assertEquals(scrollId, adapter.getItemId(0))
+        assertNotEquals(armed, live)
+        ok.handle(key(down, KeyEvent.ACTION_DOWN, repeat = 1), button, live)
+        ok.handle(key(down, KeyEvent.ACTION_UP), button, live)
+        assertEquals(0, clicks)
+        assertEquals(0, actions)
+
+        ok.handle(key(down + 2, KeyEvent.ACTION_DOWN), button, live)
+        ok.handle(key(down + 2, KeyEvent.ACTION_UP), button, live)
+        assertEquals(1, clicks)
+    }
+
+    @Test fun invalidHolderConsumesBothEventsAndAnotherKeyboardCannotFinishThePress() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val button = Button(activity)
+        activity.setContentView(LinearLayout(activity).apply { addView(button) })
+        var clicks = 0
+        button.setOnClickListener { clicks++ }
+        val ok = OkHold()
+        val down = SystemClock.uptimeMillis()
+
+        assertTrue(ok.handle(key(down, KeyEvent.ACTION_DOWN), button, allowed = false))
+        assertTrue(ok.handle(key(down, KeyEvent.ACTION_UP), button, allowed = false))
+        assertEquals(0, clicks)
+
+        val later = down + 3
+        ok.handle(key(later, KeyEvent.ACTION_DOWN), button, 1)
+        val anotherKeyboardUp = KeyEvent(later, later + 1, KeyEvent.ACTION_UP,
+            KeyEvent.KEYCODE_DPAD_CENTER, 0, 0, 17, 0)
+        ok.handle(anotherKeyboardUp, button, 1)
         assertEquals(0, clicks)
     }
 

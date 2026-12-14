@@ -65,6 +65,9 @@ class MessageListActivity : SoftKeyActivity() {
     private lateinit var db: MailDb
     private lateinit var adapter: MessageAdapter
     private lateinit var list: RecyclerView
+    private val inboxFocusChanges = android.view.ViewTreeObserver.OnGlobalFocusChangeListener { before, after ->
+        if (before !== after) cancelOkActivation()
+    }
     private lateinit var status: TextView
     private lateinit var titleView: TextView
     private lateinit var loadOlder: Button
@@ -202,6 +205,7 @@ class MessageListActivity : SoftKeyActivity() {
         status = findViewById(R.id.listStatus)
         loadOlder = findViewById(R.id.loadOlderButton)
         list = findViewById(R.id.messageList)
+        list.viewTreeObserver.addOnGlobalFocusChangeListener(inboxFocusChanges)
         list.layoutManager = LinearLayoutManager(this)
         adapter = MessageAdapter(
             lifecycleScope,
@@ -572,6 +576,20 @@ class MessageListActivity : SoftKeyActivity() {
     override fun focusedRowIdentity(view: View?): Long? = if (::list.isInitialized && view != null)
         list.findContainingViewHolder(view)?.itemId?.takeUnless { it == RecyclerView.NO_ID } else null
 
+    override fun focusedOkActivation(view: View?): OkActivation {
+        if (!::list.isInitialized || view == null || list.findContainingItemView(view) == null)
+            return super.focusedOkActivation(view)
+        val holder = list.findContainingViewHolder(view) as? MessageAdapter.Holder
+        val token = holder?.let(adapter::boundActivation)
+        return OkActivation(token, allowed = token != null)
+    }
+
+    override fun onDestroy() {
+        if (::list.isInitialized && list.viewTreeObserver.isAlive)
+            list.viewTreeObserver.removeOnGlobalFocusChangeListener(inboxFocusChanges)
+        super.onDestroy()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
@@ -606,13 +624,25 @@ class MessageListActivity : SoftKeyActivity() {
             MessageAdapter.MessageKey.of(members.minBy { it.uid })
         }
         val sel = selected
+        val marked = if (sel == null) emptySet() else rows
+            .filter { row -> membersOf(row).all { it in sel } }.map { it.uid }.toSet()
         adapter.submit(
             if (sel == null) rows
             else rows.map { r ->
-                val on = membersOf(r).all { it in sel }
+                val on = r.uid in marked
                 r.copy(subject = getString(if (on) R.string.select_on_fmt else R.string.select_off_fmt, r.subject))
             },
-            conversationKeys = conversationKeys
+            conversationKeys = conversationKeys,
+            conversationMembers = threadOf.filterValues { it.size > 1 }.mapValues { (_, members) ->
+                members.map(MessageAdapter.MessageKey::of)
+            },
+            scope = when {
+                sel != null -> InboxActivationScope.SELECTION
+                inThread != null -> InboxActivationScope.CONVERSATION
+                searchQuery != null -> InboxActivationScope.SEARCH
+                else -> InboxActivationScope.MAILBOX
+            },
+            markedRows = marked
         )
         updateLoadOlderVisibility()
         if (digits.isNotEmpty()) {
@@ -627,6 +657,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
+            if (!com.shomer.email.dpad.isOk(event.keyCode)) cancelOkActivation()
             navigationRevision++
             if (event.repeatCount == 0) cancelOwnedRequests()
         }
