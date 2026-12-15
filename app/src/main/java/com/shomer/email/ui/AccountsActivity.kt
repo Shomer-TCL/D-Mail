@@ -175,24 +175,21 @@ class AccountsActivity : SoftKeyActivity() {
     }
 
     private fun longPress(account: MailAccount) {
+        val actions = accountMenuActions(rows.map { it.account.id }, account.id)
+        if (actions.isEmpty()) return
         lastAccountFocus = account.id
-        val items = arrayOf(
-            getString(R.string.account_move_up),
-            getString(R.string.account_move_down),
-            getString(R.string.account_edit),
-            getString(R.string.account_remove)
-        )
+        val items = actions.map { getString(it.label) }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(account.email)
             .setItems(items) { _, which ->
-                when (which) {
-                    0 -> reorder(account.id, -1)
-                    1 -> reorder(account.id, +1)
-                    2 -> startActivity(
+                when (actions[which]) {
+                    AccountMenuAction.MOVE_UP -> reorder(account.id, -1)
+                    AccountMenuAction.MOVE_DOWN -> reorder(account.id, +1)
+                    AccountMenuAction.EDIT -> startActivity(
                         Intent(this, SetupActivity::class.java)
                             .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, account.id)
                     )
-                    3 -> requestRemoval(account)
+                    AccountMenuAction.REMOVE -> requestRemoval(account)
                 }
             }
             .show()
