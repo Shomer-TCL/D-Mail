@@ -1,5 +1,6 @@
 package com.shomer.email.ui
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.DialogInterface
 import android.content.Intent
@@ -140,6 +141,8 @@ class ComposeActivity : SoftKeyActivity() {
     private val picker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> importUris(uris.orEmpty()) }
+
+    internal var launchSystemAttachmentPicker: () -> Unit = { picker.launch(arrayOf("*/*")) }
 
     /** GET_CONTENT chooser — lets the user pick a file manager app instead. */
     private val appPicker = registerForActivityResult(
@@ -1138,7 +1141,13 @@ class ComposeActivity : SoftKeyActivity() {
                 )
             ) { _, which ->
                 when (which) {
-                    0 -> picker.launch(arrayOf("*/*"))
+                    0 -> try {
+                        launchSystemAttachmentPicker()
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(this, R.string.compose_system_picker_failed, Toast.LENGTH_SHORT).show()
+                    } catch (_: SecurityException) {
+                        Toast.makeText(this, R.string.compose_system_picker_failed, Toast.LENGTH_SHORT).show()
+                    }
                     1 -> {
                         val get = Intent(Intent.ACTION_GET_CONTENT).apply {
                             type = "*/*"

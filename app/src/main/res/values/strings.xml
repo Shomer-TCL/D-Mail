@@ -238,6 +238,7 @@
     <string name="compose_attachment_limit_fmt">This draft has reached the %1$d-attachment limit.</string>
     <string name="compose_too_big">Attachments too large (20 MB total limit).</string>
     <string name="compose_attach_failed">Could not attach that file.</string>
+    <string name="compose_system_picker_failed">Could not open the system file picker.</string>
 
     <!-- v0.7: images (Pro) -->
     <string name="settings_view_mode">Default message view</string>
