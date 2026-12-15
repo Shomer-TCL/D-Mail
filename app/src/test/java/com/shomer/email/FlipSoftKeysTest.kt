@@ -88,4 +88,28 @@ class FlipSoftKeysTest {
         assertTrue(a.isFinishing)
         assertEquals(KeyEvent.KEYCODE_F1 to KeyEvent.KEYCODE_F2, SoftKeys.customCodes(a))
     }
+    @Test fun olderSameCodeUpDoesNotDisarmTheFreshCapture() {
+        val a = Robolectric.buildActivity(SoftKeyLearnActivity::class.java).setup().get()
+        val code = KeyEvent.KEYCODE_F1
+        val right = a.findViewById<TextView>(R.id.softRightLabel)
+        a.onKeyDown(code, KeyEvent(100L, 100L, KeyEvent.ACTION_DOWN, code, 0))
+        a.onKeyDown(code, KeyEvent(200L, 200L, KeyEvent.ACTION_DOWN, code, 0))
+        a.onKeyUp(code, KeyEvent(100L, 210L, KeyEvent.ACTION_UP, code, 0))
+        assertEquals("", right.text.toString())
+        a.onKeyUp(code, KeyEvent(200L, 220L, KeyEvent.ACTION_UP, code, 0))
+        assertEquals("Press this key", right.text.toString())
+        assertTrue(!a.isFinishing)
+    }
+
+    @Test fun matchingCanceledUpConsumesTheCapture() {
+        val a = Robolectric.buildActivity(SoftKeyLearnActivity::class.java).setup().get()
+        val code = KeyEvent.KEYCODE_F1
+        val right = a.findViewById<TextView>(R.id.softRightLabel)
+        a.onKeyDown(code, KeyEvent(100L, 100L, KeyEvent.ACTION_DOWN, code, 0))
+        val up = KeyEvent(100L, 110L, KeyEvent.ACTION_UP, code, 0)
+        a.onKeyUp(code, KeyEvent.changeFlags(up, KeyEvent.FLAG_CANCELED))
+        a.onKeyUp(code, up)
+        assertEquals("", right.text.toString())
+        assertTrue(!a.isFinishing)
+    }
 }

@@ -124,10 +124,11 @@ class SoftKeyLearnActivity : ScaledActivity() {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (SoftKeys.isReserved(keyCode)) return super.onKeyUp(keyCode, event)
-        val down = pressed
-        if (down?.code == keyCode) pressed = null
-        if (event == null || event.isCanceled ||
-            down != Press(keyCode, event.deviceId, event.source, event.downTime)) return true
+        if (event == null) return true
+        val up = Press(keyCode, event.deviceId, event.source, event.downTime)
+        if (pressed != up) return true
+        pressed = null
+        if (event.isCanceled) return true
         // The press that captured Right ends here; a distinct second press saves.
         if (leftCode != 0 && rightCode != 0) {
             when (keyCode) {
