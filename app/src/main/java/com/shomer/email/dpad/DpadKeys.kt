@@ -153,10 +153,7 @@ fun ViewGroup.pageStep(event: KeyEvent): Boolean {
     val direction = if (up) View.FOCUS_UP else View.FOCUS_DOWN
     val focused = findFocus()?.takeIf { it !== this }
     val next = FocusFinder.getInstance().findNextFocus(this, focused, direction)?.takeIf { it !== this }
-    if (next != null && gapTo(next, up) <= step) {
-        next.requestFocus(direction)
-        return true
-    }
+    if (next != null && gapTo(next, up) <= step && next.requestFocus(direction)) return true
 
     val before = scrollY
     scrollBy(0, if (up) -step else step)

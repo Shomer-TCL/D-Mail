@@ -19,8 +19,16 @@ internal object MessageComposeActions {
     fun needsFetch(source: MailDb.CachedMessage, replying: Boolean): Boolean =
         !source.bodyFetched || (replying && !source.hasReplyHeaders)
 
+    data class PreparedSource(val message: MailDb.CachedMessage, val bodyText: String?, val shortened: Boolean)
+
     fun loadSource(context: Context, db: MailDb, account: MailAccount, source: MailDb.CachedMessage,
-                   replying: Boolean, preferHeaders: Boolean = false): MailDb.CachedMessage? {
+                   replying: Boolean, preferHeaders: Boolean = false): MailDb.CachedMessage? =
+        loadPreparedSource(context, db, account, source, replying, preferHeaders)?.let {
+            it.message.copy(bodyPlain = it.bodyText)
+        }
+
+    fun loadPreparedSource(context: Context, db: MailDb, account: MailAccount, source: MailDb.CachedMessage,
+                           replying: Boolean, preferHeaders: Boolean = false): PreparedSource? {
         if (source.accountId != account.id || source.uidValidity <= 0) return null
         if (db.mailboxUidValidity(account.id, source.folder) != source.uidValidity) return null
         val cached = db.message(account.id, source.folder, source.uid, source.uidValidity) ?: return null
@@ -57,15 +65,19 @@ internal object MessageComposeActions {
     private fun needsFreshMailbox(db: MailDb, source: MailDb.CachedMessage) =
         db.mailboxUidValidity(source.accountId, source.folder) != source.uidValidity
 
-    private fun prepare(source: MailDb.CachedMessage): MailDb.CachedMessage =
-        if (!source.bodyTooLarge && source.bodyFetched && source.bodyPlain.isNullOrBlank() && !source.bodyHtml.isNullOrBlank())
-            source.copy(bodyPlain = MailText.htmlToPlain(source.bodyHtml))
-        else source
-
-    private fun text(source: MailDb.CachedMessage): String? = source.bodyPlain
+    private fun prepare(source: MailDb.CachedMessage): PreparedSource {
+        val copy = if (!source.bodyTooLarge && source.bodyFetched && source.bodyPlain.isNullOrBlank())
+            source.bodyHtml?.takeUnless { it.isBlank() }?.let(MailText::htmlToPlainCopy)
+        else null
+        return PreparedSource(source, copy?.text ?: source.bodyPlain, copy?.truncated == true)
+    }
 
     fun reply(context: Context, account: MailAccount, source: MailDb.CachedMessage, all: Boolean,
+              valid: () -> Boolean = { true }): AlertDialog? = reply(context, account, prepare(source), all, valid)
+
+    fun reply(context: Context, account: MailAccount, prepared: PreparedSource, all: Boolean,
               valid: () -> Boolean = { true }): AlertDialog? {
+        val source = prepared.message
         if (!source.hasReplyHeaders || !valid()) { unavailable(context); return null }
         val metadata = listOf(account.id, account.email, source.subject, source.fromEmail,
             source.replyToAddresses.orEmpty(), source.originalToAddresses.orEmpty(),
@@ -80,8 +92,9 @@ internal object MessageComposeActions {
             Toast.makeText(context, R.string.reply_recipient_missing, Toast.LENGTH_LONG).show()
             return null
         }
-        val unquoted = source.bodyTooLarge || !source.bodyFetched
-        val original = if (unquoted) null else text(source)?.takeIf { it.isNotBlank() }
+        val original = if (source.bodyTooLarge || !source.bodyFetched) null
+            else prepared.bodyText?.takeIf { it.isNotBlank() }
+        val unquoted = source.bodyTooLarge || !source.bodyFetched || (prepared.shortened && original == null)
         val refs = (source.refs.ifBlank { source.inReplyTo }.split(Regex("\\s+")) + source.messageId)
             .filter { it.isNotBlank() }.distinct().joinToString(" ")
         val draft = composer(context, account)
@@ -89,41 +102,48 @@ internal object MessageComposeActions {
             .putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Re:"))
             .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, source.messageId).putExtra(ComposeActivity.EXTRA_REFERENCES, refs)
         return launch(context, draft, if (original == null) "" else "\n\n", original.orEmpty(),
-            quote = original != null, attachmentsExcluded = false, unquoted = unquoted, valid = valid)
+            quote = original != null, attachmentsExcluded = false, unquoted = unquoted,
+            sourceShortened = prepared.shortened, valid = valid)
     }
 
     fun forward(context: Context, account: MailAccount, source: MailDb.CachedMessage,
+                valid: () -> Boolean = { true }): AlertDialog? = forward(context, account, prepare(source), valid)
+
+    fun forward(context: Context, account: MailAccount, prepared: PreparedSource,
                 valid: () -> Boolean = { true }): AlertDialog? {
+        val source = prepared.message
         if (needsFetch(source, false) || !valid()) { unavailable(context); return null }
         val metadata = listOf(account.id, source.subject, source.fromName, source.fromEmail)
         if (metadata.sumOf { it.length.toLong() } > ComposeSeed.MAX_HEADER_CHARS) {
             headerTooLarge(context)
             return null
         }
-        val body = text(source)
+        val body = prepared.bodyText
         if (body.isNullOrBlank()) {
-            Toast.makeText(context, R.string.forward_no_text, Toast.LENGTH_LONG).show()
+            val notice = if (prepared.shortened) R.string.forward_no_text_after_shortening else R.string.forward_no_text
+            Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
             return null
         }
         val header = context.getString(R.string.forward_header, source.fromName, source.fromEmail, source.subject)
         val draft = composer(context, account).putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Fwd:"))
         return launch(context, draft, "\n\n$header\n\n", body,
             quote = false, attachmentsExcluded = source.blockedParts > 0 || source.hasAttachment,
-            unquoted = false, valid = valid)
+            unquoted = false, sourceShortened = prepared.shortened, valid = valid)
     }
 
     private fun launch(context: Context, draft: Intent, prefix: String, text: String,
                        quote: Boolean, attachmentsExcluded: Boolean, unquoted: Boolean,
-                       valid: () -> Boolean): AlertDialog? {
+                       sourceShortened: Boolean, valid: () -> Boolean): AlertDialog? {
         if (!valid()) return null
         val body = ComposeSeed.putBody(draft, prefix, text, quote)
         if (body == null) {
             headerTooLarge(context)
             return null
         }
+        val shortened = sourceShortened || body.truncated
         val notes = buildList {
             if (unquoted) add(context.getString(R.string.compose_original_not_available))
-            if (body.truncated) add(context.getString(R.string.compose_quote_truncated))
+            if (shortened) add(context.getString(R.string.compose_quote_truncated))
             if (attachmentsExcluded) add(context.getString(R.string.forward_text_only_explanation))
         }
         if (notes.isEmpty()) {
@@ -133,7 +153,7 @@ internal object MessageComposeActions {
         return AlertDialog.Builder(context).setMessage(notes.joinToString("\n\n"))
             .setPositiveButton(when {
                 unquoted -> R.string.compose_reply_without_quote
-                body.truncated -> R.string.compose_use_shortened_text
+                shortened -> R.string.compose_use_shortened_text
                 else -> R.string.forward_without_attachments
             }) { _, _ -> if (valid()) context.startActivity(draft) }
             .setNegativeButton(android.R.string.cancel, null).show().apply {

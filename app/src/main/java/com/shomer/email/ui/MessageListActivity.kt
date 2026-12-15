@@ -980,7 +980,9 @@ class MessageListActivity : SoftKeyActivity() {
         val request = ++pendingDraftRequest
         lifecycleScope.launch {
             val (draftPage, recent) = withContext(Dispatchers.IO) {
-                val drafts = db.pendingLabels(PendingMail.DRAFTS, activeAccount.id, pendingPageSize + 1, before)
+                val drafts = if (shouldReadSavedDrafts(recoveryOffset))
+                    db.pendingLabels(PendingMail.DRAFTS, activeAccount.id, pendingPageSize + 1, before)
+                else emptyList()
                 val recovery = if (before == null) ComposerJournal(this@MessageListActivity).entries(activeAccount.id)
                     .filterNot { db.hasFinishedComposer(it.key) }.drop(recoveryOffset).take(pendingPageSize + 1).toList()
                     else emptyList()
@@ -1077,6 +1079,7 @@ class MessageListActivity : SoftKeyActivity() {
             startActivity(Intent(this@MessageListActivity, ComposeActivity::class.java)
                 .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, row.accountId)
                 .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)
+                .putExtra(ComposeActivity.EXTRA_DRAFT_REVISION, row.updatedMillis)
                 .putExtra(ComposeActivity.EXTRA_NO_SIGNATURE, true))
         }
     }
@@ -1695,7 +1698,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun withBody(
         source: MailDb.CachedMessage, replying: Boolean,
-        block: (MailDb.CachedMessage, () -> Boolean) -> AlertDialog?
+        block: (MessageComposeActions.PreparedSource, () -> Boolean) -> AlertDialog?
     ) {
         if (source.folder != folder) return
         cancelOwnedRequests()
@@ -1710,7 +1713,7 @@ class MessageListActivity : SoftKeyActivity() {
             lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         lifecycleScope.launch {
             val message = withContext(Dispatchers.IO) {
-                runCatching { MessageComposeActions.loadSource(this@MessageListActivity, db, activeAccount, source, replying) }.getOrNull()
+                runCatching { MessageComposeActions.loadPreparedSource(this@MessageListActivity, db, activeAccount, source, replying) }.getOrNull()
             }
             // A click started in a just-dismissed dialog can return before the Inbox regains focus.
             repeat(8) { if (current() && !hasWindowFocus()) delay(25) }
@@ -1841,3 +1844,6 @@ class MessageListActivity : SoftKeyActivity() {
         status.visibility = View.GONE
     }
 }
+
+/** A continuation of recovered drafts should not repopulate the first saved-draft page. */
+internal fun shouldReadSavedDrafts(recoveryOffset: Int): Boolean = recoveryOffset == 0

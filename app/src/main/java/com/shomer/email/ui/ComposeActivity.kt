@@ -65,6 +65,7 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_NO_SIGNATURE = "noSignature"
         /** Reopen a saved draft (MailDb "drafts" row id). */
         const val EXTRA_DRAFT_ID = "draftId"
+        internal const val EXTRA_DRAFT_REVISION = "draftRevision"
         internal const val EXTRA_SHARE_TEXT_TRUNCATED = "shareTextTruncated"
         internal const val EXTRA_SHARE_FILES_SKIPPED = "shareFilesSkipped"
         internal const val EXTRA_RECOVERY_ID = "composerRecoveryId"
@@ -214,11 +215,22 @@ class ComposeActivity : SoftKeyActivity() {
         claimedRecovery = true
         sharedCursor = recovered?.sharedCursor ?: 0
         val draftId = recovered?.draft?.id ?: intent.getLongExtra(EXTRA_DRAFT_ID, 0L)
+        val expectedRevision = if (draftId > 0L && intent.hasExtra(EXTRA_DRAFT_REVISION))
+            intent.getLongExtra(EXTRA_DRAFT_REVISION, Long.MIN_VALUE) else null
+        var revisionAccepted = true
         val saved = ComposerJournal.withPendingFiles {
             val saved = draftId.takeIf { it > 0L }?.let { MailDb.get(this).pending(PendingMail.DRAFTS, it) }
-            val files = (recovered?.draft ?: saved)?.files.orEmpty()
-            if (FlavorConfig.ATTACHMENTS && files.isNotEmpty() && existingSave == null) lease = journal.pinPending(files)
+            revisionAccepted = reviewedDraftAdmission(expectedRevision, saved?.updatedMillis, recovered != null)
+            if (revisionAccepted) {
+                val files = (recovered?.draft ?: saved)?.files.orEmpty()
+                if (FlavorConfig.ATTACHMENTS && files.isNotEmpty() && existingSave == null) lease = journal.pinPending(files)
+            }
             saved
+        }
+        if (!revisionAccepted) {
+            Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_LONG).show()
+            finish()
+            return
         }
         if (saved?.tooLarge == true && recovered == null) {
             Toast.makeText(this, R.string.compose_saved_too_large, Toast.LENGTH_LONG).show()
@@ -1179,3 +1191,7 @@ class ComposeActivity : SoftKeyActivity() {
             .show()
     }
 }
+
+/** A resumed edit uses its journal; a fresh reviewed admission must retain the selected revision. */
+internal fun reviewedDraftAdmission(expected: Long?, observed: Long?, recovered: Boolean): Boolean =
+    recovered || expected == null || observed == expected

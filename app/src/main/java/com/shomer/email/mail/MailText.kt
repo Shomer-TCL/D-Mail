@@ -13,7 +13,11 @@ object MailText {
     internal fun parsedBody(html: String): Element =
         Jsoup.parse(html.take(BodyExtractor.MAX_BODY_BYTES), "", Parser.htmlParser().setMaxDepth(64)).body()
 
-    fun htmlToPlain(html: String): String {
+    data class PlainCopy(val text: String, val truncated: Boolean)
+
+    fun htmlToPlain(html: String): String = htmlToPlainCopy(html).text
+
+    fun htmlToPlainCopy(html: String): PlainCopy {
         val root = parsedBody(html)
         val stack = ArrayDeque<Pair<Node, Boolean>>()
         val text = StringBuilder()
@@ -38,6 +42,10 @@ object MailText {
                 }
             }
         }
-        return text.toString().trim()
+        val budget = BodyExtractor.MAX_BODY_BYTES
+        val truncated = html.length > budget || stack.isNotEmpty() || text.length > budget
+        var end = minOf(text.length, budget)
+        if (end < text.length && end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+        return PlainCopy(text.substring(0, end).trim(), truncated)
     }
 }

@@ -30,6 +30,18 @@ object BodyExtractor {
     private const val MAX_DEPTH = 12
     class LimitExceeded : IOException("Message exceeds the reader limit")
 
+    /** Bound and classify the part as before; only recover from an unusable declared charset. */
+    internal fun declaredTextEncoding(label: String?): Charset {
+        if (label.isNullOrBlank()) return Charsets.US_ASCII
+        return try {
+            Charset.forName(MimeUtility.javaCharset(label))
+        } catch (_: java.nio.charset.UnsupportedCharsetException) {
+            Charsets.UTF_8
+        } catch (_: java.nio.charset.IllegalCharsetNameException) {
+            Charsets.UTF_8
+        }
+    }
+
     private class Walk {
         var visited = 0
         var blocked = 0
@@ -37,9 +49,7 @@ object BodyExtractor {
         var utf8Remaining = MAX_BODY_BYTES
 
         fun readText(part: Part): String {
-            val charset = ContentType(part.contentType).getParameter("charset")
-            val encoding = if (charset.isNullOrBlank()) Charsets.US_ASCII
-                else Charset.forName(MimeUtility.javaCharset(charset))
+            val encoding = declaredTextEncoding(ContentType(part.contentType).getParameter("charset"))
             val bytes = part.inputStream.use { input ->
                 val result = java.io.ByteArrayOutputStream(minOf(remaining, 8192))
                 val chunk = ByteArray(8192)

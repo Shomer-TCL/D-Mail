@@ -227,6 +227,8 @@
     <string name="compose_recovery_already_open">This recovered draft is already open.</string>
     <string name="compose_attachment_copy_failed">Could not make private working copies of the draft files. Free space and try reopening it.</string>
     <string name="compose_share_account">Choose the sending account</string>
+    <string name="compose_share_unavailable">Could not open this share.</string>
+    <string name="compose_share_files_unavailable">Some shared files could not be attached.</string>
     <string name="compose_share_text_truncated">Shared text was shortened. Review it before sending.</string>
     <plurals name="compose_files_skipped">
         <item quantity="one">%1$d file skipped. Limits: %2$d per selection, %3$d per draft.</item>
@@ -402,6 +404,7 @@
     <string name="compose_use_shortened_text">Use shortened text</string>
     <string name="compose_headers_too_large">This message has too much address or header information to open this draft safely.</string>
     <string name="forward_no_text">This message has no text to forward.</string>
+    <string name="forward_no_text_after_shortening">Could not recover any text from the limited copy of this message.</string>
     <string name="forward_text_only_explanation">D-Mail can forward the text, but the attachments won’t be included.</string>
     <string name="forward_without_attachments">Forward without attachments</string>
     <string name="compose_latest_edit_unavailable">Your latest edit could not be recovered. Check Drafts for saved or recovered copies.</string>

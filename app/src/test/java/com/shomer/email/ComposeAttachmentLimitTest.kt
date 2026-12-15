@@ -68,4 +68,31 @@ class ComposeAttachmentLimitTest {
         assertEquals(32, sanitized.clipData?.itemCount)
         assertEquals(3, sanitized.getIntExtra(ComposeActivity.EXTRA_SHARE_FILES_SKIPPED, 0))
     }
+
+    @Test fun rejectedShareFilesDoNotDiscardIntentionalBodyOrMisreportTheLimit() {
+        val body = "Synthetic draft text"
+        val bodyOnly = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, body)
+        val first = checkNotNull(ComposeShareActivity.sanitise(ctx, bodyOnly) { false })
+        assertEquals(body, first.getStringExtra(Intent.EXTRA_TEXT))
+        assertFalse(first.getBooleanExtra(ComposeShareActivity.EXTRA_SHARE_REJECTED_FILES, false))
+
+        val rejected = Uri.parse("content://example.test/synthetic")
+        val withFile = Intent(bodyOnly).putExtra(Intent.EXTRA_STREAM, rejected)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val partial = checkNotNull(ComposeShareActivity.sanitise(ctx, withFile) { false })
+        assertEquals(body, partial.getStringExtra(Intent.EXTRA_TEXT))
+        assertNull(partial.clipData)
+        assertTrue(partial.getBooleanExtra(ComposeShareActivity.EXTRA_SHARE_REJECTED_FILES, false))
+        assertEquals(0, partial.getIntExtra(ComposeActivity.EXTRA_SHARE_FILES_SKIPPED, 0))
+        withFile.removeExtra(Intent.EXTRA_TEXT)
+        assertNull(ComposeShareActivity.sanitise(ctx, withFile) { false })
+
+        val duplicated = Intent(bodyOnly).putExtra(Intent.EXTRA_STREAM, rejected)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply {
+                clipData = ClipData.newRawUri("Synthetic", rejected)
+            }
+        val accepted = checkNotNull(ComposeShareActivity.sanitise(ctx, duplicated) { true })
+        assertEquals(1, accepted.clipData?.itemCount)
+        assertFalse(accepted.getBooleanExtra(ComposeShareActivity.EXTRA_SHARE_REJECTED_FILES, false))
+    }
 }

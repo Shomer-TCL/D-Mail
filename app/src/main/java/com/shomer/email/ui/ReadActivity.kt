@@ -891,7 +891,7 @@ class ReadActivity : SoftKeyActivity() {
         composeReaderOwned = hasWindowFocus()
         composeJob = lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { MessageComposeActions.loadSource(this@ReadActivity, db, account, source, replying, headersOnly) }
+                runCatching { MessageComposeActions.loadPreparedSource(this@ReadActivity, db, account, source, replying, headersOnly) }
             }
             // The Reader Actions dialog may be relinquishing the window.
             val foreground = withTimeoutOrNull(750L) {

@@ -25,7 +25,11 @@ class ComposeShareActivity : AppCompatActivity() {
                     android.content.pm.PackageManager.PERMISSION_GRANTED
             }
         }.getOrNull()
-        if (handoff == null) { finish(); return }
+        if (handoff == null) {
+            android.widget.Toast.makeText(this, R.string.compose_share_unavailable, android.widget.Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         fun reportAccountFailure() {
             android.widget.Toast.makeText(this, R.string.account_store_unavailable,
                 android.widget.Toast.LENGTH_LONG).show()
@@ -48,7 +52,13 @@ class ComposeShareActivity : AppCompatActivity() {
                 reportAccountFailure()
                 return
             }
-            runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }
+            val rejectedFiles = handoff.getBooleanExtra(EXTRA_SHARE_REJECTED_FILES, false)
+            handoff.removeExtra(EXTRA_SHARE_REJECTED_FILES)
+            val opened = runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }.isSuccess
+            if (!opened || rejectedFiles) {
+                val notice = if (opened) R.string.compose_share_files_unavailable else R.string.compose_share_unavailable
+                android.widget.Toast.makeText(this, notice, android.widget.Toast.LENGTH_LONG).show()
+            }
             finish()
         }
         when (accounts.size) {
@@ -72,6 +82,7 @@ class ComposeShareActivity : AppCompatActivity() {
 
     companion object {
         private const val MAX_SHARED_TEXT = 48_000
+        internal const val EXTRA_SHARE_REJECTED_FILES = "com.shomer.email.shareRejectedFiles"
         @Suppress("DEPRECATION")
         internal fun sanitise(context: Context, source: Intent, allowed: (Uri) -> Boolean): Intent? {
             if (source.action !in setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) return null
@@ -83,7 +94,11 @@ class ComposeShareActivity : AppCompatActivity() {
             val streams = mutableListOf<Uri>()
             val limit = MailPartLimits.MAX_FILES_PER_PICK
             var overflow = 0
-            if (source.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
+            val granted = source.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0
+            val claimsFiles = source.hasExtra(Intent.EXTRA_STREAM) || source.clipData?.let { clip ->
+                (0 until minOf(clip.itemCount, limit)).any { clip.getItemAt(it).uri != null }
+            } == true
+            if (granted) {
                 source.clipData?.let { clip ->
                     val inspect = minOf(clip.itemCount, limit)
                     overflow = clip.itemCount - inspect
@@ -97,7 +112,8 @@ class ComposeShareActivity : AppCompatActivity() {
                     streams.addAll(extras.take(limit))
                 }
             }
-            val allowedUris = streams.distinct().filter {
+            val distinctStreams = streams.distinct()
+            val allowedUris = distinctStreams.filter {
                 it.scheme == "content" && it.authority != "${context.packageName}.fileprovider" && allowed(it)
             }
             val uris = allowedUris.take(limit)
@@ -108,6 +124,8 @@ class ComposeShareActivity : AppCompatActivity() {
                 .putExtra(Intent.EXTRA_TEXT, text)
                 .putExtra(ComposeActivity.EXTRA_SHARE_TEXT_TRUNCATED, truncated)
                 .putExtra(ComposeActivity.EXTRA_SHARE_FILES_SKIPPED, skipped)
+                .putExtra(EXTRA_SHARE_REJECTED_FILES, distinctStreams.size != allowedUris.size ||
+                    (claimsFiles && (!granted || distinctStreams.isEmpty())))
                 .apply {
                     if (uris.isNotEmpty()) {
                         clipData = ClipData.newRawUri("Attachments", uris.first()).apply {
