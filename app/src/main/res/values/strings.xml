@@ -210,6 +210,7 @@
         <item quantity="other">📎 %d attachments</item>
     </plurals>
     <string name="read_attachments_title">Attachments</string>
+    <string name="read_attachment_duplicate_fmt">%1$d/%2$d · %3$s</string>
     <string name="att_open">Open with another app</string>
     <string name="att_save">Save to Downloads</string>
     <string name="att_downloading">Downloading…</string>

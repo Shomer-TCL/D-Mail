@@ -409,10 +409,8 @@ class ReadActivity : SoftKeyActivity() {
         val token = messageScope.token
         val metas = AttachmentOps.metasFromJson(origin.attachmentsJson)
         if (metas.isEmpty()) return
-        val names = metas.map { m ->
-            val size = AttachmentOps.sizeLabel(m.sizeBytes)
-            val name = AttachmentOps.sanitize(m.name)
-            if (size.isBlank()) name else "$name ($size)"
+        val names = attachmentChoiceLabels(metas) { occurrence, total, label ->
+            getString(R.string.read_attachment_duplicate_fmt, occurrence, total, label)
         }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.read_attachments_title)
