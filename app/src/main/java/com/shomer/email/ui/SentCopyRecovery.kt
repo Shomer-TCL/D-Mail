@@ -3,6 +3,9 @@ package com.shomer.email.ui
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.shomer.email.R
 import com.shomer.email.mail.SentCopy
@@ -16,7 +19,9 @@ internal object SentCopyRecovery {
     fun show(activity: AppCompatActivity, accountId: String) {
         val ctx = activity.applicationContext
         activity.lifecycleScope.launch {
-            val copies = withContext(Dispatchers.IO) { SentCopy.localCopies(ctx, accountId) }
+            val copies = loadForStartedSentCopyOwner(activity, { activity.isFinishing || activity.isDestroyed }) {
+                withContext(Dispatchers.IO) { SentCopy.localCopies(ctx, accountId) }
+            } ?: return@launch
             if (copies.isEmpty()) {
                 Toast.makeText(activity, R.string.sent_copy_none, Toast.LENGTH_SHORT).show()
                 return@launch
@@ -65,5 +70,27 @@ internal object SentCopyRecovery {
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
         }
+    }
+}
+
+/** The same uninterrupted foreground visit owns either the empty or populated result. */
+internal suspend fun <T : Any> loadForStartedSentCopyOwner(
+    owner: LifecycleOwner,
+    isEnding: () -> Boolean,
+    load: suspend () -> T
+): T? {
+    val lifecycle = owner.lifecycle
+    if (isEnding() || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return null
+    var stopped = false
+    val observer = object : DefaultLifecycleObserver {
+        override fun onStop(owner: LifecycleOwner) { stopped = true }
+        override fun onDestroy(owner: LifecycleOwner) { stopped = true }
+    }
+    lifecycle.addObserver(observer)
+    return try {
+        val result = load()
+        result.takeIf { !stopped && !isEnding() && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
+    } finally {
+        lifecycle.removeObserver(observer)
     }
 }
