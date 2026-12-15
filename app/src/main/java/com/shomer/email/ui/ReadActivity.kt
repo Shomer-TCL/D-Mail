@@ -37,9 +37,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class ReadActivity : SoftKeyActivity() {
 
@@ -288,9 +285,7 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun dateLine(millis: Long): String {
         if (millis <= 0) return ""
-        val is24 = android.text.format.DateFormat.is24HourFormat(this)
-        val pattern = if (is24) "EEE, MMM d yyyy, HH:mm" else "EEE, MMM d yyyy, h:mm a"
-        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
+        return MessageDateLabel.reader(millis, android.text.format.DateFormat.is24HourFormat(this))
     }
 
     private fun show(msg: MailDb.CachedMessage) {

@@ -15,9 +15,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class MessageAdapter(
     private val scope: CoroutineScope,
@@ -111,16 +108,8 @@ class MessageAdapter(
 
     /** Follows the system 12/24-hour setting; shows the year once a message
      *  is more than a year old (and drops the time, which no longer matters). */
-    private fun formatDate(context: android.content.Context, millis: Long): String {
-        if (millis <= 0) return ""
-        val overAYear = System.currentTimeMillis() - millis > 365L * 24 * 60 * 60 * 1000
-        val pattern = when {
-            overAYear -> "MMM d, yyyy"
-            android.text.format.DateFormat.is24HourFormat(context) -> "MMM d, HH:mm"
-            else -> "MMM d, h:mm a"
-        }
-        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
-    }
+    private fun formatDate(context: android.content.Context, millis: Long): String =
+        MessageDateLabel.inbox(millis, System.currentTimeMillis(), { android.text.format.DateFormat.is24HourFormat(context) })
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         holder.activation = activationAt(position)
