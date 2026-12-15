@@ -64,6 +64,7 @@ class SetupActivity : SoftKeyActivity() {
     // presets.size == index of "Custom" in the spinner
 
     private lateinit var status: TextView
+    private var statusRevision = 0L
     private lateinit var providerHint: TextView
     private lateinit var serverSection: View
     private lateinit var provider: Spinner
@@ -205,13 +206,19 @@ class SetupActivity : SoftKeyActivity() {
             }
             val account = snapshot(editingId ?: newAccountId)
             if (account == null) {
-                showStatus(getString(R.string.setup_invalid_port))
+                val invalidPort = if (validPort(imapPort.text.toString()) == null) imapPort else smtpPort
+                showStatus(getString(R.string.setup_invalid_port), invalidPort)
                 return@setOnClickListener
             }
-            if (account.email.isBlank() || account.password.isBlank() ||
-                account.imapHost.isBlank() || account.smtpHost.isBlank()
-            ) {
-                showStatus(getString(R.string.setup_missing_fields))
+            val missingField = when {
+                account.email.isBlank() -> email
+                account.password.isBlank() -> password
+                account.imapHost.isBlank() -> imapHost
+                account.smtpHost.isBlank() -> smtpHost
+                else -> null
+            }
+            if (missingField != null) {
+                showStatus(getString(R.string.setup_missing_fields), missingField)
                 return@setOnClickListener
             }
             val validEmail = runCatching {
@@ -220,7 +227,7 @@ class SetupActivity : SoftKeyActivity() {
                 address.personal == null && address.address == account.email && !address.isGroup
             }.getOrDefault(false)
             if (!validEmail) {
-                showStatus(getString(R.string.setup_invalid_email))
+                showStatus(getString(R.string.setup_invalid_email), email)
                 return@setOnClickListener
             }
             val prior = runCatching { AccountStore.get(this, editingId) }.getOrElse {
@@ -365,11 +372,16 @@ class SetupActivity : SoftKeyActivity() {
         validation?.start()
     }
 
-    private fun showStatus(text: String) {
+    private fun showStatus(text: String, invalidField: EditText? = null) {
+        val revision = ++statusRevision
         status.visibility = View.VISIBLE
         status.text = text
+        if (invalidField != null) {
+            invalidField.error = text
+            if (invalidField.requestFocus()) return
+        }
         status.post {
-            if (!isFinishing && status.isShown && status.text == text) {
+            if (!isFinishing && status.isShown && statusRevision == revision && status.text == text) {
                 status.requestRectangleOnScreen(android.graphics.Rect(0, 0, status.width, status.height))
             }
         }

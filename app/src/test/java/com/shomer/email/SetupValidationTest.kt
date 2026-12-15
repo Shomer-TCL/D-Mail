@@ -93,7 +93,67 @@ class SetupValidationTest {
         activity.findViewById<Button>(R.id.saveButton).performClick()
         idle()
         assertEquals(ctx.getString(R.string.setup_invalid_port), status(activity))
+        assertTrue(activity.findViewById<EditText>(R.id.smtpPort).isFocused)
         assertEquals(custom, AccountStore.get(ctx, custom.id))
+    }
+
+    @Test fun invalidCustomPortsFocusTheFirstFieldWithoutCheckingTheServer() {
+        val activity = setup().get()
+        val provider = activity.findViewById<Spinner>(R.id.providerSpinner)
+        provider.setSelection(provider.count - 1)
+        activity.connectionCheck = { error("Invalid ports must never contact a server") }
+        val incoming = activity.findViewById<EditText>(R.id.imapPort)
+        val outgoing = activity.findViewById<EditText>(R.id.smtpPort)
+        val save = activity.findViewById<Button>(R.id.saveButton)
+        incoming.setText("0")
+        outgoing.setText("65536")
+
+        save.requestFocus()
+        save.performClick()
+        idle()
+        assertTrue(incoming.isFocused)
+        assertEquals(ctx.getString(R.string.setup_invalid_port), status(activity))
+        assertEquals(status(activity), incoming.error.toString())
+
+        incoming.setText("993")
+        save.requestFocus()
+        save.performClick()
+        idle()
+        assertTrue(outgoing.isFocused)
+        assertEquals(ctx.getString(R.string.setup_invalid_port), status(activity))
+        assertTrue(AccountStore.list(ctx).isEmpty())
+    }
+
+    @Test fun missingAndMalformedCredentialsFocusTheLocalCorrectionWithoutAConnection() {
+        val activity = setup().get()
+        activity.connectionCheck = { error("Local validation failures must never contact a server") }
+        val email = activity.findViewById<EditText>(R.id.email)
+        val password = activity.findViewById<EditText>(R.id.password)
+        val save = activity.findViewById<Button>(R.id.saveButton)
+        email.setText(" ")
+        password.setText("")
+
+        save.requestFocus()
+        save.performClick()
+        idle()
+        assertTrue(email.isFocused)
+        assertEquals(ctx.getString(R.string.setup_missing_fields), status(activity))
+
+        email.setText("test@example.test")
+        save.requestFocus()
+        save.performClick()
+        idle()
+        assertTrue(password.isFocused)
+        assertEquals(ctx.getString(R.string.setup_missing_fields), status(activity))
+
+        email.setText("bad@")
+        password.setText("fixture-secret")
+        save.requestFocus()
+        save.performClick()
+        idle()
+        assertTrue(email.isFocused)
+        assertEquals(ctx.getString(R.string.setup_invalid_email), status(activity))
+        assertTrue(AccountStore.list(ctx).isEmpty())
     }
 
     @Test fun passwordNeverEntersViewHierarchyState() {
