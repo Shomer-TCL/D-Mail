@@ -8,7 +8,6 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
-import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -335,23 +334,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun searchDialog() {
         cancelOwnedRequests()
-        val field = EditText(this).apply {
-            setSingleLine()
-            filters = arrayOf(android.text.InputFilter.LengthFilter(MAX_SEARCH_QUERY))
-            hint = getString(R.string.search_hint)
-            setText(searchQuery ?: "")
-            setSelection(text.length)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.search_title)
-            .setView(field)
-            .setPositiveButton(R.string.search_go) { _, _ ->
-                val q = field.text.toString().trim()
-                if (q.isNotEmpty()) runSearch(q)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-        field.requestFocus()
+        showInboxSearchDialog(this, searchQuery.orEmpty(), MAX_SEARCH_QUERY, ::runSearch)
     }
 
     private fun runSearch(q: String) {

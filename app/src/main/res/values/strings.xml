@@ -302,6 +302,7 @@
     <string name="search_title">Search all mail in this folder</string>
     <string name="search_hint">Words, name or address</string>
     <string name="search_go">Search</string>
+    <string name="search_empty">Enter something to search for</string>
     <string name="search_title_fmt">Search: %1$s (%2$s)</string>
     <string name="search_server">Searching the server… (saved mail shown first)</string>
     <string name="search_done_fmt">%1$d found. Back leaves the search.</string>
