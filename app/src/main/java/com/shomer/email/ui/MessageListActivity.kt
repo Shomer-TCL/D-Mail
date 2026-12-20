@@ -1004,15 +1004,15 @@ class MessageListActivity : SoftKeyActivity() {
                                         }
                                         if (!discarded) draftChanged()
                                     }
-                                }.setNegativeButton(android.R.string.cancel, null).show()
-                        }.setNegativeButton(android.R.string.cancel, null).show()
+                                }.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+                        }.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
             }
             if (draftPage.size > pendingPageSize) entries += getString(R.string.pending_more) to {
                 drafts.last().let { draftsList(it.updatedMillis to it.id) }
             }
             AlertDialog.Builder(this@MessageListActivity).setTitle(R.string.drafts_title)
                 .setItems(entries.map { it.first }.toTypedArray()) { _, chosen -> entries[chosen].second() }
-                .setNegativeButton(android.R.string.cancel, null).show()
+                .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
         }
     }
 
@@ -1042,8 +1042,8 @@ class MessageListActivity : SoftKeyActivity() {
                             if (!discarded) draftChanged()
                         }
                     }
-                    .setNegativeButton(android.R.string.cancel, null).show()
-            }.setNegativeButton(android.R.string.cancel, null).show()
+                    .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+            }.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
     private fun openDraft(id: Long, expectedRevision: Long? = null) {
@@ -1119,7 +1119,7 @@ class MessageListActivity : SoftKeyActivity() {
         }
         AlertDialog.Builder(this).setTitle(getString(R.string.outbox_title_fmt, sender))
             .setItems(entries.map { it.first }.toTypedArray()) { _, chosen -> entries[chosen].second() }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
     private fun openOutboxItem(id: Long) {
@@ -1154,7 +1154,7 @@ class MessageListActivity : SoftKeyActivity() {
                 }
             }
         }
-        dialog.setNegativeButton(android.R.string.cancel, null).show()
+        dialog.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
     private fun outboxEdit(id: Long) {
@@ -1179,7 +1179,7 @@ class MessageListActivity : SoftKeyActivity() {
                     runCatching { PendingMail.deleteFiles(this, p) }
                 }
             }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
     private fun outboxChanged() =
@@ -1338,7 +1338,7 @@ class MessageListActivity : SoftKeyActivity() {
             // without transferring the refresh to a later account/folder visit.
             list.post { if (ownsFolderChoices(owner)) pickFolder(forceRefresh = true) }
         }
-        val shown = dialog.show()
+        val shown = dialog.showWithSoftKeys()
         if (selectedFolder >= 0) shown.listView?.setSelection(selectedFolder)
     }
 
@@ -1373,7 +1373,7 @@ class MessageListActivity : SoftKeyActivity() {
                     SentCopyRecovery.show(this@MessageListActivity, accountId)
                 }
             }
-            dialog.show()
+            dialog.showWithSoftKeys()
         }
     }
 
@@ -1392,7 +1392,7 @@ class MessageListActivity : SoftKeyActivity() {
                 AlertDialog.Builder(this).setTitle(R.string.contacts_photos_permission)
                     .setMessage(R.string.contacts_photos_permission_reason)
                     .setPositiveButton(android.R.string.ok) { _, _ -> contactsPermission.launch(android.Manifest.permission.READ_CONTACTS) }
-                    .setNegativeButton(android.R.string.cancel, null).show()
+                    .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
             })
         }
         entries.add(getString(R.string.menu_search) to { searchDialog() })
@@ -1423,7 +1423,7 @@ class MessageListActivity : SoftKeyActivity() {
         })
         AlertDialog.Builder(this)
             .setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second() }
-            .show()
+            .showWithSoftKeys()
     }
 
     // ---- Long-press message actions ----
@@ -1445,7 +1445,7 @@ class MessageListActivity : SoftKeyActivity() {
                     else startSelect(msg, conversation.map { it.uid })
                 }
                 .setNegativeButton(android.R.string.cancel, null)
-                .show()
+                .showWithSoftKeys()
             return
         }
         val items = arrayOf(
@@ -1474,7 +1474,7 @@ class MessageListActivity : SoftKeyActivity() {
                     8 -> startSelect(msg)
                 }
             }
-            .show()
+            .showWithSoftKeys()
     }
 
     // ---- Multi-select and bulk actions ----
@@ -1522,7 +1522,7 @@ class MessageListActivity : SoftKeyActivity() {
                 .setMessage(R.string.select_none)
                 .setPositiveButton(R.string.select_done) { _, _ -> endSelect() }
                 .setNegativeButton(android.R.string.cancel, null)
-                .show()
+                .showWithSoftKeys()
             return
         }
         val items = arrayOf(
@@ -1555,7 +1555,7 @@ class MessageListActivity : SoftKeyActivity() {
                     8 -> endSelect()
                 }
             }
-            .show()
+            .showWithSoftKeys()
     }
 
     private var mutating = false
@@ -1641,7 +1641,7 @@ class MessageListActivity : SoftKeyActivity() {
                     if (!reconciled) throw MailboxChangeNeedsRefresh()
                     true
                 }
-            }.show()
+            }.showWithSoftKeys()
         dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
             isFocusableInTouchMode = true
             requestFocus()
@@ -1747,7 +1747,7 @@ class MessageListActivity : SoftKeyActivity() {
                     else actionError(ImapService.MailboxChanged())
                 }
                 .setNegativeButton(android.R.string.cancel, null)
-                .show()
+                .showWithSoftKeys()
         }
     }
 
@@ -1803,7 +1803,7 @@ class MessageListActivity : SoftKeyActivity() {
                 }) { it.deletePermanentBulk(this, uids) }
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
     }
 
     private fun syncFailure(error: Throwable): Int =

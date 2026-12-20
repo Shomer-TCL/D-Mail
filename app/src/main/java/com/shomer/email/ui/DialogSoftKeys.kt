@@ -1,0 +1,79 @@
+package com.shomer.email.ui
+
+import android.content.DialogInterface
+import android.view.KeyEvent
+import android.view.View
+import android.widget.Button
+import android.widget.ListView
+import androidx.appcompat.app.AlertDialog
+import com.shomer.email.input.SoftKeys
+
+private sealed interface DialogSoftTarget {
+    data class Cancel(val button: Button) : DialogSoftTarget
+    data class Choice(val list: ListView, val row: View, val position: Int, val id: Long) : DialogSoftTarget
+}
+
+private data class DialogSoftPress(
+    val key: Int,
+    val device: Int,
+    val source: Int,
+    val downTime: Long,
+    val target: DialogSoftTarget
+)
+
+/** Cancel or choose a focused list row; never turn a right soft key into blanket confirmation. */
+internal fun AlertDialog.Builder.showWithSoftKeys(): AlertDialog {
+    val dialog = show()
+    val keys = SoftKeys.resolve(dialog.context) ?: return dialog
+    val decor = dialog.window?.decorView ?: return dialog
+    var armed: DialogSoftPress? = null
+
+    fun target(key: Int): DialogSoftTarget? {
+        if (!dialog.isShowing || !decor.hasWindowFocus()) return null
+        if (key == keys.first) {
+            val button = dialog.getButton(DialogInterface.BUTTON_NEGATIVE) ?: return null
+            return if (button.isShown && button.isEnabled) DialogSoftTarget.Cancel(button) else null
+        }
+        val list = dialog.listView ?: return null
+        if (!list.hasFocus() || !list.isShown) return null
+        val position = list.selectedItemPosition
+        val adapter = list.adapter ?: return null
+        if (position !in 0 until adapter.count || !adapter.isEnabled(position)) return null
+        val row = list.selectedView ?: return null
+        if (!row.isShown || !row.isEnabled) return null
+        return DialogSoftTarget.Choice(list, row, position, adapter.getItemId(position))
+    }
+
+    decor.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
+        if (!focused) armed = null
+    }
+    dialog.setOnKeyListener { _, key, event ->
+        if (key != keys.first && key != keys.second) {
+            if (event.action == KeyEvent.ACTION_DOWN) armed = null
+            return@setOnKeyListener false
+        }
+        val current = target(key)
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                armed = if (event.repeatCount == 0 && !event.isCanceled && current != null)
+                    DialogSoftPress(key, event.deviceId, event.source, event.downTime, current)
+                else null
+                current != null
+            }
+            KeyEvent.ACTION_UP -> {
+                val press = armed
+                armed = null
+                if (!event.isCanceled && current != null &&
+                    press == DialogSoftPress(key, event.deviceId, event.source, event.downTime, current)) {
+                    when (current) {
+                        is DialogSoftTarget.Cancel -> current.button.performClick()
+                        is DialogSoftTarget.Choice -> current.list.performItemClick(current.row, current.position, current.id)
+                    }
+                }
+                current != null || press != null
+            }
+            else -> false
+        }
+    }
+    return dialog
+}
