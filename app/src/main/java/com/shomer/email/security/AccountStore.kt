@@ -21,20 +21,13 @@ object AccountStore {
     private const val LEGACY_CLEANUP = "legacy_cleanup_pending"
     private const val CLEANUP = "removed_pending_cleanup"
 
-    // Keep only the initialized preferences handles, not decoded accounts. Reads
-    // and compare-before-write still observe the most recent persisted values.
-    private val prefsHandles = HashMap<String, SharedPreferences>()
-
-    @Synchronized
-    private fun prefs(context: Context, name: String = "dmail_accounts"): SharedPreferences =
-        prefsHandles.getOrPut(name) {
-            val app = context.applicationContext
-            val key = MasterKey.Builder(app).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
-            EncryptedSharedPreferences.create(
-                app, name, key, EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        }
+    private fun prefs(context: Context, name: String = "dmail_accounts"): SharedPreferences {
+        val key = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+        return EncryptedSharedPreferences.create(
+            context, name, key, EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
 
     fun newId(): String = UUID.randomUUID().toString()
 
