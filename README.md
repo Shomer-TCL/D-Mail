@@ -48,6 +48,21 @@ without resending the message. The Drafts menu offers unfinished recovered
 edits without replacing the saved draft until you save them.
 See [Flip 2 acceptance](docs/FLIP2-ACCEPTANCE.md).
 
+## ROM requirements
+
+- All four package IDs above are ordinary Android apps. No default role, platform signing, or
+  `privapp-permissions` XML entry is required. Android Keystore must be available for account credentials.
+  IMAP/SMTP connection and certificate validation use the configured server and Android networking.
+- Contacts permission is optional for local names and recipient picking. Allow notifications on Android
+  13+ if using optional new-mail alerts. Microphone permission is only used for voice notes in Plus,
+  Pro, and Max; Kosher does not request it. Keep the Android document picker available where an edition
+  supports attachment import/export. Do not expose attachment or mail access to other apps by default.
+- **Soft keys are device-dependent.** The supplied Flip profiles map Android keycodes 1 and 2 to left and
+  right, and Automatic also recognizes standard `SOFT_LEFT` and `SOFT_RIGHT`. Reported model names,
+  keycodes, and lid behavior can differ by firmware. If the observed mapping differs, learn both keys in
+  **Settings → Soft keys → Custom** and inspect the device report before including a ROM profile.
+  D-pad focus and the visible actions are the fallback; platform signing does not fix a keymap.
+
 ## Building
 
 Needs JDK 17, the Android SDK (compileSdk 34) and Gradle 8.7 (the repo has no Gradle
@@ -62,6 +77,11 @@ gradle assembleKosherDebug      # debug build of the main edition
 Release signing reads `KEYSTORE_FILE` (default `/tmp/release.keystore`),
 `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`; without them release APKs are
 unsigned. More in [BUILDING.md](BUILDING.md).
+
+**Android end-to-end checks** builds all four debug editions and runs their stock unit/privacy suites.
+On a clean Android 11 emulator it launches each edition with networking off and verifies that setup
+focuses the missing email, then the missing password, using a synthetic address. It creates no account
+and does not send mail, test a real server, sign for release, upload APKs, or publish.
 
 ## Credits and license
 

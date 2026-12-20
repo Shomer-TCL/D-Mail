@@ -1,0 +1,105 @@
+"""Black-box Android 11 smoke on the ephemeral CI device, not a handset."""
+import os
+import re
+import sys
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+PACKAGE = sys.argv[1]
+assert PACKAGE in {"com.shomer.email", "com.shomer.email.plus", "com.shomer.email.pro", "com.shomer.email.gefilte"}
+DUMP_PATH = "/data/local/tmp/shomer-e2e.xml"
+assert os.environ.get("ANDROID_SERIAL") == "emulator-5554"
+
+
+def adb(*args):
+    return subprocess.check_output(("adb", *args), text=True, timeout=25).strip()
+
+
+def shell(*args):
+    return adb("shell", *args)
+
+
+def start(*args):
+    output = shell("am", "start", "-W", *args)
+    assert "Status: ok" in output and "Error:" not in output, output
+
+
+def key(name):
+    shell("input", "keyevent", "KEYCODE_" + name)
+
+
+def snapshot():
+    shell("rm", "-f", DUMP_PATH)
+    shell("uiautomator", "dump", DUMP_PATH)
+    return [
+        node.attrib for node in ET.fromstring(adb("exec-out", "cat", DUMP_PATH)).iter("node")
+        if node.get("package") == PACKAGE
+    ]
+
+
+def resource(nodes, name):
+    return [node for node in nodes if node.get("resource-id", "").endswith(":id/" + name)]
+
+
+def wait_until(what, condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            nodes = snapshot()
+        except (ET.ParseError, subprocess.SubprocessError):
+            time.sleep(0.4)
+            continue
+        if condition(nodes):
+            return nodes
+        time.sleep(0.4)
+    raise AssertionError(f"Timed out waiting for {what}")
+
+
+def launcher():
+    start("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", PACKAGE)
+
+
+def assert_installed():
+    assert shell("pm", "path", PACKAGE).startswith("package:"), f"Missing APK: {PACKAGE}"
+
+
+def tap(node):
+    match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+    assert match, "Missing screen bounds"
+    left, top, right, bottom = map(int, match.groups())
+    assert left < right and top < bottom, "Control is not visible"
+    shell("input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+
+
+ADDRESS = "ci-fixture@example.invalid"
+
+
+def focused(ui, name):
+    return any(field.get("focused") == "true" for field in resource(ui, name))
+
+
+def press_save():
+    nodes = wait_until("the setup Save button", lambda ui: resource(ui, "saveButton"))
+    button, = resource(nodes, "saveButton")
+    tap(button)
+
+
+def main():
+    assert_installed()
+    launcher()
+    wait_until("fresh account setup", lambda ui: resource(ui, "email") and resource(ui, "password"))
+    press_save()
+    wait_until("local validation focusing the empty email field", lambda ui: focused(ui, "email"))
+    shell("input", "text", ADDRESS)
+    wait_until("the synthetic address in setup", lambda ui: any(
+        node.get("text") == ADDRESS for node in resource(ui, "email")
+    ))
+    press_save()
+    wait_until("local validation focusing the empty password field", lambda ui: focused(ui, "password"))
+    # No password or usable account was entered; validation never contacts a server.
+    print(f"PASS: installed {PACKAGE}, opened offline setup and verified required-field focus")
+
+
+if __name__ == "__main__":
+    main()

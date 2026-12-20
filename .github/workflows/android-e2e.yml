@@ -1,0 +1,46 @@
+name: Android end-to-end checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-e2e.yml'
+      - 'tools/ci/**'
+
+permissions:
+  contents: read
+
+jobs:
+  android-11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      ANDROID_SERIAL: emulator-5554
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install checksum-verified Gradle and Android tools
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --show-error --silent --location --retry 2 \
+            https://downloads.gradle.org/distributions/gradle-8.7-bin.zip -o gradle-8.7.zip
+          printf '%s\n' '544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d  gradle-8.7.zip' | sha256sum --check
+          unzip -q gradle-8.7.zip
+          printf '%s\n' "$RUNNER_TEMP/gradle-8.7/bin" >> "$GITHUB_PATH"
+          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
+      - name: Run the privacy and unit suites; build all four debug editions
+        run: |
+          gradle --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
+            :app:testKosherDebugUnitTest :app:testPlusDebugUnitTest \
+            :app:testProDebugUnitTest :app:testGefilteDebugUnitTest :app:assembleDebug
+      - name: Exercise setup validation offline on every edition
+        run: bash tools/ci/android-e2e.sh

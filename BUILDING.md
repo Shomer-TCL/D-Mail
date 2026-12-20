@@ -4,10 +4,7 @@
 
 ## Verify an exact candidate
 
-GitHub Actions is intentionally disabled. The supplied workflow, if deliberately
-enabled later, is manual and read-only. It runs the full four-edition test suite
-and builds debug and unsigned review APKs. It accepts no signing secrets,
-does not trigger on a push or tag, and cannot publish a release.
+**Android end-to-end checks** is read-only. It runs the four-edition unit/privacy suite and builds debug APKs, then verifies offline account-setup validation for each on Android 11. It accepts no release credentials, does not upload APKs, and cannot publish a release. Run it from Actions when it is enabled.
 
 For local verification use JDK 17, Android platform 34, Android Build Tools
 34.0.0, and checksum-verified Gradle 8.7. There is no Gradle wrapper in this repo.
@@ -20,8 +17,7 @@ gradle --no-daemon :app:testKosherDebugUnitTest :app:testPlusDebugUnitTest \
 
 Check the APK package IDs and file hashes for that exact tree. Use the
 Flip 2 acceptance checklist before any production signing. Signing and
-distribution remain separate choices. Do not automate those steps from this
-review workflow.
+distribution remain separate choices. Do not automate those steps from the test workflow.
 
 ## Flavors
 
