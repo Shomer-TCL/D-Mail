@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailbox_newest_window">Back to newest messages</string>
+    <string name="search_incomplete_fmt">Only some server results could be verified. Showing %1$d matches.</string>
+    <string name="search_restored">Showing saved search results. Refresh to check the server.</string>
+    <string name="search_restored_fmt">Showing %1$d saved matches. Refresh to check the server.</string>
+    <string name="mailbox_mark_read_partial">Only some messages could be verified as read. Refresh the folder for the server’s current status.</string>
+    <string name="contacts_photos_permission">Show contact photos</string>
+    <string name="contacts_photos_permission_reason">Allow Contacts access to show photos saved on this phone beside messages. Email works without it.</string>
+    <string name="contacts_photos_permission_off">Contact photos are off. You can allow Contacts access in Android settings.</string>
+    <string name="settings_softkeys_relearn">Set up or relearn soft keys</string>
+    <string name="folders_limited_title">Folders (partial list)</string>
+    <string name="mailbox_move_limited">Move (partial folder list)</string>
+</resources>

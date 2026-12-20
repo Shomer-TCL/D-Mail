@@ -8,17 +8,22 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.core.view.doOnNextLayout
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
 import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
+import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -30,18 +35,37 @@ class AccountsActivity : SoftKeyActivity() {
     private val rows = ArrayList<Row>()
     private lateinit var adapter: Adapter
     private var list: RecyclerView? = null
+    private val stableIds = mutableMapOf<String, Long>()
+    private var nextStableId = 0L
+    private var lastAccountFocus: String? = null
+    private var reloadVersion = 0L
+    private var navigationVersion = 0L
+    private var counters: Job? = null
+
+    private fun accountAt(holder: RecyclerView.ViewHolder?): Row? {
+        holder ?: return null
+        return rows.getOrNull(holder.bindingAdapterPosition)
+            ?.takeIf { stableIds[it.account.id] == holder.itemId }
+    }
+
+    override fun focusedRowIdentity(view: View?): Long? =
+        if (view == null) null else list?.findContainingViewHolder(view)?.itemId
+            ?.takeUnless { it == RecyclerView.NO_ID }
 
     override val okClicksOnRelease = true
 
     // up/down: exactly one account per press
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (list?.stepRow(event) == true) return true
+        if (event.action == KeyEvent.ACTION_DOWN) navigationVersion++
+        val actionVersion = navigationVersion
+        if (list?.stepRow(event) { actionVersion == navigationVersion } == true) return true
         return super.dispatchKeyEvent(event)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_accounts)
+        lastAccountFocus = savedInstanceState?.getString("focusedAccount")
         com.shomer.email.input.SoftKeys.maybeOfferSetup(this)
         val list = findViewById<RecyclerView>(R.id.accountList)
         this.list = list
@@ -68,8 +92,33 @@ class AccountsActivity : SoftKeyActivity() {
         reload()
     }
 
-    private fun reload() {
-        val accounts = AccountStore.list(this)
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("focusedAccount", lastAccountFocus)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onPause() {
+        counters?.cancel()
+        ++reloadVersion
+        ++navigationVersion
+        super.onPause()
+    }
+
+    private fun reload(explicitFocus: String? = null) {
+        val recycler = list ?: return
+        val focus = currentFocus
+        val oldFocused = focus?.let(recycler::findContainingViewHolder)
+        val restore = explicitFocus ?: accountAt(oldFocused)?.account?.id ?: lastAccountFocus
+        val takeFocus = explicitFocus != null || focus == null || focus === recycler || oldFocused != null
+        val revision = ++reloadVersion
+        counters?.cancel()
+        val keyboard = navigationVersion
+        val accounts = runCatching { AccountStore.list(this) }.getOrElse {
+            rows.clear()
+            adapter.notifyDataSetChanged()
+            showUnavailable()
+            return
+        }
         if (accounts.isEmpty()) {
             startActivity(Intent(this, SetupActivity::class.java))
             finish()
@@ -79,25 +128,46 @@ class AccountsActivity : SoftKeyActivity() {
         rows.clear()
         for (a in accounts) rows.add(Row(a, db.unreadCount(a.id, "INBOX"), live = false))
         adapter.notifyDataSetChanged()
-        findViewById<RecyclerView>(R.id.accountList).post {
-            findViewById<RecyclerView>(R.id.accountList).getChildAt(0)?.requestFocus()
+        if (takeFocus) {
+            val position = rows.indexOfFirst { it.account.id == restore }.takeIf { it >= 0 } ?: 0
+            val chosen = adapter.getItemId(position)
+            recycler.doOnNextLayout {
+                if (revision == reloadVersion && keyboard == navigationVersion && !isFinishing) {
+                    recycler.findViewHolderForItemId(chosen)?.itemView?.requestFocus()
+                }
+            }
+            recycler.scrollToPosition(position)
         }
-        // Refresh counts from the server in the background; cached counts stay on failure.
-        for (row in rows) {
-            lifecycleScope.launch {
+        // Responses from previous visits/settings cannot update the new adapter.
+        val snapshot = rows.toList()
+        counters = lifecycleScope.launch {
+            for (row in snapshot) launch {
                 val live = withContext(Dispatchers.IO) {
                     runCatching { ImapService(row.account, "INBOX").unreadCount() }.getOrNull()
                 }
-                if (live != null) {
-                    row.unread = live
-                    row.live = true
-                    adapter.notifyItemChanged(rows.indexOf(row))
+                if (live != null && revision == reloadVersion &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    val position = rows.indexOfFirst { it === row }
+                    if (position != RecyclerView.NO_POSITION) {
+                        row.unread = live
+                        row.live = true
+                        adapter.notifyItemChanged(position)
+                    }
                 }
             }
         }
     }
 
     private fun open(account: MailAccount) {
+        val live = runCatching { AccountStore.get(this, account.id) }.getOrElse {
+            showUnavailable()
+            return
+        }
+        if (live == null) {
+            reload()
+            return
+        }
+        lastAccountFocus = account.id
         startActivity(
             Intent(this, MessageListActivity::class.java)
                 .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
@@ -105,37 +175,99 @@ class AccountsActivity : SoftKeyActivity() {
     }
 
     private fun longPress(account: MailAccount) {
-        val items = arrayOf(
-            getString(R.string.account_move_up),
-            getString(R.string.account_move_down),
-            getString(R.string.account_edit),
-            getString(R.string.account_remove)
-        )
+        val actions = accountMenuActions(rows.map { it.account.id }, account.id)
+        if (actions.isEmpty()) return
+        lastAccountFocus = account.id
+        val items = actions.map { getString(it.label) }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(account.email)
             .setItems(items) { _, which ->
-                when (which) {
-                    0 -> { AccountStore.move(this, account.id, -1); reload() }
-                    1 -> { AccountStore.move(this, account.id, +1); reload() }
-                    2 -> startActivity(
+                when (actions[which]) {
+                    AccountMenuAction.MOVE_UP -> reorder(account.id, -1)
+                    AccountMenuAction.MOVE_DOWN -> reorder(account.id, +1)
+                    AccountMenuAction.EDIT -> startActivity(
                         Intent(this, SetupActivity::class.java)
                             .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, account.id)
                     )
-                    3 -> AlertDialog.Builder(this)
-                        .setMessage(getString(R.string.confirm_remove_account, account.email))
-                        .setPositiveButton(android.R.string.ok) { _, _ ->
-                            AccountStore.remove(this, account.id)
-                            MailDb.get(this).clearAccount(account.id)
-                            reload()
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
+                    AccountMenuAction.REMOVE -> requestRemoval(account)
                 }
             }
             .show()
     }
 
+    private fun showUnavailable() {
+        if (!isFinishing) Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+    }
+
+    private fun reorder(accountId: String, delta: Int) {
+        lifecycleScope.launch {
+            val reordered = withContext(Dispatchers.IO) {
+                runCatching { AccountStore.move(applicationContext, accountId, delta) }
+            }
+            if (!isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                if (reordered.isSuccess) reload(accountId)
+                else Toast.makeText(this@AccountsActivity, R.string.account_order_failed, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private var removalInProgress = false
+
+    private fun requestRemoval(account: MailAccount) {
+        if (removalInProgress) return
+        val dialog = AlertDialog.Builder(this)
+            .setMessage(getString(R.string.confirm_remove_account, account.email))
+            .setPositiveButton(R.string.remove_account_confirm) { _, _ -> removeIfNoUnsent(account.id) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
+    }
+
+    private fun removeIfNoUnsent(id: String) {
+        if (removalInProgress) return
+        removalInProgress = true
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { AccountRemoval.tryRemove(applicationContext, id) }
+            removalInProgress = false
+            if (isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+            when (result) {
+                AccountRemoval.Result.Removed -> reload()
+                AccountRemoval.Result.CleanupPending -> {
+                    Toast.makeText(this@AccountsActivity, R.string.remove_account_cleanup_pending, Toast.LENGTH_LONG).show()
+                    reload()
+                }
+                AccountRemoval.Result.Failed -> AlertDialog.Builder(this@AccountsActivity)
+                    .setMessage(R.string.remove_account_failed)
+                    .setPositiveButton(android.R.string.ok, null).show()
+                is AccountRemoval.Result.Blocked -> {
+                    val detail = AlertDialog.Builder(this@AccountsActivity)
+                        .setTitle(R.string.remove_account_blocked)
+                        .setMessage(getString(R.string.remove_account_unsent_counts, result.drafts,
+                            result.outbox, result.recovered, result.openComposers, result.sentCopies,
+                            result.draftCleanups))
+                        .setPositiveButton(android.R.string.ok, null)
+                    if (result.sentCopies > 0) detail.setNeutralButton(R.string.sent_manage_copies) { _, _ ->
+                        SentCopyRecovery.show(this@AccountsActivity, id)
+                    }
+                    if (result.draftCleanups > 0) detail.setNegativeButton(R.string.draft_cleanup_title) { _, _ ->
+                        com.shomer.email.mail.PendingMail.showDraftCleanup(this@AccountsActivity, id)
+                    }
+                    detail.show()
+                }
+            }
+        }
+    }
+
     private inner class Adapter : RecyclerView.Adapter<Adapter.Holder>() {
+        init { setHasStableIds(true) }
+
+        override fun getItemId(position: Int): Long =
+            rows.getOrNull(position)?.let { stableIds.getOrPut(it.account.id) { nextStableId++ } }
+                ?: RecyclerView.NO_ID
+
         inner class Holder(v: View) : RecyclerView.ViewHolder(v) {
             val name: TextView = v.findViewById(R.id.accountName)
             val email: TextView = v.findViewById(R.id.accountEmail)
@@ -155,8 +287,13 @@ class AccountsActivity : SoftKeyActivity() {
                 R.plurals.unread_count, row.unread, row.unread
             )
             holder.unread.alpha = if (row.live) 1f else 0.6f
-            holder.itemView.setOnClickListener { open(row.account) }
-            holder.itemView.setOnLongClickListener { longPress(row.account); true }
+            holder.itemView.setOnFocusChangeListener { _, focused ->
+                if (focused) accountAt(holder)?.account?.let { lastAccountFocus = it.id }
+            }
+            holder.itemView.setOnClickListener { accountAt(holder)?.account?.let(::open) }
+            holder.itemView.setOnLongClickListener {
+                accountAt(holder)?.account?.let { longPress(it); true } ?: false
+            }
         }
     }
 }

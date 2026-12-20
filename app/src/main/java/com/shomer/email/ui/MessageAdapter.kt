@@ -12,11 +12,9 @@ import com.shomer.email.contacts.ContactPhotos
 import com.shomer.email.db.MailDb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class MessageAdapter(
     private val scope: CoroutineScope,
@@ -24,20 +22,64 @@ class MessageAdapter(
     private val onLongPress: (position: Int) -> Unit
 ) : RecyclerView.Adapter<MessageAdapter.Holder>() {
 
-    private val items = ArrayList<MailDb.CachedMessage>()
+    data class MessageKey(val accountId: String, val folder: String, val generation: Long, val uid: Long) {
+        companion object {
+            fun of(message: MailDb.CachedMessage) =
+                MessageKey(message.accountId, message.folder, message.uidValidity, message.uid)
+        }
+    }
 
-    fun submit(list: List<MailDb.CachedMessage>) {
-        items.clear()
-        items.addAll(list)
+    private var items = emptyList<MailDb.CachedMessage>()
+    private var keys = emptyList<MessageKey>()
+    private var activationIds = emptyList<Long?>()
+    private val activations = InboxActivationTokens<MessageKey, InboxAction<MessageKey>>()
+    private val ids = mutableMapOf<MessageKey, Long>()
+    private var nextId = 0L
+    private val avatarDispatcher = Dispatchers.IO.limitedParallelism(2)
+
+    init { setHasStableIds(true) }
+
+    internal fun submit(
+        list: List<MailDb.CachedMessage>,
+        conversationKeys: Map<Long, MessageKey> = emptyMap(),
+        conversationMembers: Map<Long, List<MessageKey>> = emptyMap(),
+        scope: InboxActivationScope = InboxActivationScope.MAILBOX,
+        markedRows: Set<Long> = emptySet()
+    ) {
+        val newKeys = list.map { conversationKeys[it.uid] ?: MessageKey.of(it) }
+        val nextActivations = activations.publish(list.mapIndexed { index, row ->
+            newKeys[index] to InboxAction(MessageKey.of(row), conversationMembers[row.uid].orEmpty(),
+                scope, row.uid in markedRows)
+        })
+        if (list == items && newKeys == keys && nextActivations == activationIds) return
+        // The UI receives an already-bounded window. Avoid a quadratic/reordering
+        // diff on the hardware keypad thread, while keeping currently visible stable IDs.
+        ids.keys.retainAll(newKeys.toSet())
+        items = list
+        keys = newKeys
+        activationIds = nextActivations
         notifyDataSetChanged()
     }
+
+    override fun getItemId(position: Int): Long =
+        keys.getOrNull(position)?.let { ids.getOrPut(it) { nextId++ } } ?: RecyclerView.NO_ID
+
+    fun keyAt(position: Int): MessageKey? = keys.getOrNull(position)
+    fun positionFor(key: MessageKey): Int = keys.indexOf(key)
 
     fun getItem(position: Int): MailDb.CachedMessage? = items.getOrNull(position)
 
     fun uidList(): LongArray = LongArray(items.size) { items[it].uid }
 
+    internal fun activationAt(position: Int): Long? = activationIds.getOrNull(position)
+
+    internal fun boundActivation(holder: Holder): Long? =
+        holder.activation?.takeIf { it == activationAt(holder.bindingAdapterPosition) }
+
     class Holder(v: View) : RecyclerView.ViewHolder(v) {
+        internal var activation: Long? = null
         val unreadDot: View = v.findViewById(R.id.unreadDot)
+        var photoJob: Job? = null
         val avatar: ImageView = v.findViewById(R.id.avatar)
         val monogram: TextView = v.findViewById(R.id.monogram)
         val from: TextView = v.findViewById(R.id.fromText)
@@ -53,22 +95,24 @@ class MessageAdapter(
         return Holder(v)
     }
 
+    override fun onViewRecycled(holder: Holder) {
+        holder.activation = null
+        holder.photoJob?.cancel()
+        holder.photoJob = null
+        holder.avatar.tag = null
+        holder.avatar.setImageBitmap(null)
+        super.onViewRecycled(holder)
+    }
+
     override fun getItemCount(): Int = items.size
 
     /** Follows the system 12/24-hour setting; shows the year once a message
      *  is more than a year old (and drops the time, which no longer matters). */
-    private fun formatDate(context: android.content.Context, millis: Long): String {
-        if (millis <= 0) return ""
-        val overAYear = System.currentTimeMillis() - millis > 365L * 24 * 60 * 60 * 1000
-        val pattern = when {
-            overAYear -> "MMM d, yyyy"
-            android.text.format.DateFormat.is24HourFormat(context) -> "MMM d, HH:mm"
-            else -> "MMM d, h:mm a"
-        }
-        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
-    }
+    private fun formatDate(context: android.content.Context, millis: Long): String =
+        MessageDateLabel.inbox(millis, System.currentTimeMillis(), { android.text.format.DateFormat.is24HourFormat(context) })
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
+        holder.activation = activationAt(position)
         val e = items[position]
         holder.from.text = e.fromName
         holder.subject.text = e.subject
@@ -94,10 +138,14 @@ class MessageAdapter(
         holder.monogram.visibility = View.VISIBLE
         holder.avatar.setImageBitmap(null)
         val email = e.fromEmail
+        holder.avatar.tag = email
         val ctx = holder.itemView.context.applicationContext
-        scope.launch {
-            val bmp = withContext(Dispatchers.IO) { ContactPhotos.lookup(ctx, email) }
-            if (holder.bindingAdapterPosition == position && bmp != null) {
+        val boundId = getItemId(position)
+        holder.photoJob?.cancel()
+        holder.photoJob = scope.launch {
+            val bmp = withContext(avatarDispatcher) { ContactPhotos.lookup(ctx, email) }
+            if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION &&
+                holder.itemId == boundId && holder.avatar.tag == email && bmp != null) {
                 holder.avatar.setImageBitmap(bmp)
                 holder.monogram.visibility = View.GONE
             }
@@ -105,12 +153,12 @@ class MessageAdapter(
 
         holder.itemView.setOnClickListener {
             val pos = holder.bindingAdapterPosition
-            if (pos != RecyclerView.NO_POSITION) onOpen(pos)
+            if (pos != RecyclerView.NO_POSITION && boundActivation(holder) != null) onOpen(pos)
         }
         // Long-press (touch, or hold SELECT on a dpad) opens the actions menu.
         holder.itemView.setOnLongClickListener {
             val pos = holder.bindingAdapterPosition
-            if (pos != RecyclerView.NO_POSITION) onLongPress(pos)
+            if (pos != RecyclerView.NO_POSITION && boundActivation(holder) != null) onLongPress(pos)
             true
         }
     }

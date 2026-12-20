@@ -5,7 +5,9 @@ import javax.mail.Authenticator
 import javax.mail.Message
 import javax.mail.PasswordAuthentication
 import javax.mail.Session
-import javax.mail.Transport
+import javax.mail.SendFailedException
+import com.sun.mail.smtp.SMTPSendFailedException
+import com.sun.mail.smtp.SMTPAddressFailedException
 import javax.activation.DataHandler
 import javax.activation.FileDataSource
 import javax.mail.internet.InternetAddress
@@ -21,6 +23,10 @@ class SmtpService(private val account: MailAccount) {
         props["mail.smtp.host"] = account.smtpHost
         props["mail.smtp.port"] = account.smtpPort.toString()
         props["mail.smtp.auth"] = "true"
+        props["mail.smtp.ssl.checkserveridentity"] = "true"
+        props["mail.smtp.sendpartial"] = "false"
+        props["mail.smtp.quitwait"] = "false"
+        props["mail.smtp.writetimeout"] = "30000"
         if (account.smtpSsl) {
             props["mail.smtp.ssl.enable"] = "true"
         } else {
@@ -31,36 +37,68 @@ class SmtpService(private val account: MailAccount) {
         props["mail.smtp.timeout"] = "30000"
         return Session.getInstance(props, object : Authenticator() {
             override fun getPasswordAuthentication() =
-                PasswordAuthentication(account.email, account.password)
+                PasswordAuthentication(account.smtpUsername, account.password)
         })
     }
 
     fun testConnection() {
         val t = session().getTransport("smtp")
-        t.connect(account.smtpHost, account.email, account.password)
+        t.connect(account.smtpHost, account.smtpUsername, account.password)
         t.close()
     }
 
     data class Attachment(val file: java.io.File, val name: String, val mime: String)
 
-    /**
-     * Plain-text body always (the app composes no HTML by design).
-     * Attachments are only ever passed in the Plus/Pro flavors — the compose
-     * UI that collects them is flavor-gated.
-     * Returns the mail as sent, so a copy can go to the Sent folder.
-     */
-    fun send(
-        to: String,
-        cc: String,
-        subject: String,
-        body: String,
-        attachments: List<Attachment> = emptyList(),
-        inReplyTo: String = "",
-        references: String = ""
-    ): MimeMessage {
-        val msg = buildMessage(to, cc, subject, body, attachments, inReplyTo, references)
-        Transport.send(msg)
-        return msg
+    /** Connect/authenticate first. The callback durably authorizes handoff of these MIME bytes. */
+    fun submit(raw: java.io.File, beforeSubmit: () -> Boolean): Boolean {
+        val session = session()
+        return javax.mail.util.SharedFileInputStream(raw).use { input ->
+            val message = MimeMessage(session, input)
+            val recipients = message.allRecipients
+            require(!recipients.isNullOrEmpty())
+            val transport = session.getTransport("smtp")
+            try {
+                transport.connect(account.smtpHost, account.smtpUsername, account.password)
+                if (!beforeSubmit()) return@use false
+                transport.sendMessage(message, recipients)
+                true
+            } finally {
+                // A QUIT failure after 250 is not a failed delivery.
+                runCatching { transport.close() }
+            }
+        }
+    }
+
+    companion object {
+        fun validateRecipients(to: String, cc: String) {
+            require(to.isNotBlank())
+            for (entry in listOf(to, cc).filter { it.isNotBlank() }) {
+                val addresses = InternetAddress.parse(entry.trim().trimEnd(','))
+                require(addresses.isNotEmpty())
+                addresses.forEach { it.validate() }
+            }
+        }
+
+        /** Explicit rejection before acceptance is the only reason to retry after handoff. */
+        internal fun rejection(error: Exception): Int? {
+            val failure = error as? SendFailedException ?: return null
+            if (!failure.validSentAddresses.isNullOrEmpty()) return null
+            if (failure is SMTPSendFailedException) {
+                val cmd = failure.command?.uppercase(java.util.Locale.ROOT) ?: return null
+                if (cmd != "." && cmd != "DATA" && !cmd.startsWith("MAIL FROM:") && !cmd.startsWith("RCPT TO:")) return null
+                return failure.returnCode.takeIf { it in 400..599 }
+            }
+            var next = failure.nextException
+            val codes = mutableListOf<Int>()
+            while (next != null && codes.size < 1024) {
+                val address = next as? SMTPAddressFailedException ?: return null
+                if (address.command?.startsWith("RCPT TO:", ignoreCase = true) != true || address.returnCode !in 400..599)
+                    return null
+                codes.add(address.returnCode)
+                next = address.nextException
+            }
+            return if (next == null) codes.maxOrNull() else null
+        }
     }
 
     /** The outgoing message; also used to store a draft (empty To allowed then). */
@@ -73,6 +111,7 @@ class SmtpService(private val account: MailAccount) {
         inReplyTo: String = "",
         references: String = ""
     ): MimeMessage {
+        MailPartLimits.requireOutgoingCount(attachments.size)
         val msg = MimeMessage(session())
         // The account's display name is for the APP's UI only. Outgoing mail
         // uses the bare address: a From name that doesn't match the provider's
@@ -98,8 +137,8 @@ class SmtpService(private val account: MailAccount) {
             for (a in attachments) {
                 val p = MimeBodyPart()
                 p.dataHandler = DataHandler(FileDataSource(a.file))
-                p.fileName = a.name
-                p.setHeader("Content-Type", a.mime)
+                p.fileName = AttachmentMetadata.name(a.name)
+                p.setHeader("Content-Type", AttachmentMetadata.type(a.mime))
                 multipart.addBodyPart(p)
             }
             msg.setContent(multipart)

@@ -6,9 +6,13 @@ import android.content.Intent
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.shomer.email.FlavorConfig
 import com.shomer.email.mail.BodyExtractor
+import com.shomer.email.mail.AttachmentMetadata
+import com.shomer.email.mail.MailAccount
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -45,11 +49,20 @@ object AttachmentOps {
         }.getOrDefault(emptyList())
     }
 
-    fun sanitize(name: String): String =
-        name.replace(Regex("""[/\\:*?"<>|]"""), "_").take(120).ifBlank { "attachment" }
+    fun sanitize(name: String): String = AttachmentMetadata.name(name)
 
-    fun cacheFile(context: Context, uid: Long, name: String): File =
-        File(context.cacheDir, "attachments/$uid/${sanitize(name)}")
+    fun clearAccountCache(context: Context, account: String) = AttachmentCache.clearAccount(context.cacheDir, account)
+
+    fun cacheFile(
+        context: Context, account: MailAccount, folder: String, validity: Long, uid: Long,
+        part: BodyExtractor.AttachmentMeta
+    ): File {
+        val key = AttachmentCache.accountKey(account.id)
+        val identity = AttachmentCache.identity(account.id, folder, validity, uid, part.index)
+        val endpoint = listOf(account.imapHost, account.imapPort.toString(), account.imapSsl.toString(), account.imapUsername)
+        val version = AttachmentCache.descriptorKey(endpoint, part.name, part.mime, part.sizeBytes)
+        return File(context.cacheDir, "attachments/v3/$key/$identity-$version/${sanitize(part.name)}")
+    }
 
     fun sizeLabel(bytes: Int): String = when {
         bytes < 0 -> ""
@@ -62,9 +75,10 @@ object AttachmentOps {
     fun open(context: Context, file: File, mime: String): Boolean {
         require(FlavorConfig.ATTACHMENTS)
         return runCatching {
+            check(file.isFile && file.canRead())
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
+                setDataAndType(uri, AttachmentMetadata.type(mime))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(intent, file.name))
@@ -73,28 +87,81 @@ object AttachmentOps {
     }
 
     /** Copy to the device Downloads collection. Returns a human-readable location, or null. */
-    fun saveToDownloads(context: Context, file: File, name: String, mime: String): String? {
+    internal fun saveToDownloads(context: Context, file: File, name: String, mime: String,
+                                 commitWhileOwned: (() -> Boolean) -> Boolean,
+                                 checkActive: () -> Unit = {}): String? {
         require(FlavorConfig.ATTACHMENTS)
         val clean = sanitize(name)
-        return runCatching {
+        return try {
+            checkActive()
             if (Build.VERSION.SDK_INT >= 29) {
                 val cv = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, clean)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.MIME_TYPE, AttachmentMetadata.type(mime))
+                    put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = context.contentResolver.insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv
                 ) ?: return null
-                context.contentResolver.openOutputStream(uri).use { out ->
-                    file.inputStream().use { it.copyTo(out!!) }
+                var complete = false
+                try {
+                    val out = context.contentResolver.openOutputStream(uri) ?: return null
+                    out.use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
+                    checkActive()
+                    val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                    if (!commitWhileOwned { context.contentResolver.update(uri, ready, null, null) == 1 }) return null
+                    complete = true
+                    val publishedName = runCatching {
+                        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                            ?.use { row -> if (row.moveToFirst()) row.getString(0)?.takeIf(String::isNotBlank) else null }
+                    }.getOrNull()
+                    publishedName?.let { "Downloads/$it" } ?: "Downloads"
+                } finally {
+                    if (!complete) runCatching { context.contentResolver.delete(uri, null, null) }
                 }
-                "Downloads/$clean"
             } else {
                 val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return null
-                val dest = File(dir, clean)
-                file.copyTo(dest, overwrite = true)
-                dest.absolutePath
+                if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return null
+                val temp = File.createTempFile(".save-", ".tmp", dir)
+                try {
+                    temp.outputStream().use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
+                    checkActive()
+                    val dest = reserveDownloadName(dir, clean) ?: return null
+                    if (!commitWhileOwned { temp.renameTo(dest) }) {
+                        dest.delete()
+                        return null
+                    }
+                    dest.absolutePath
+                } finally {
+                    temp.delete()
+                }
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun copyActive(input: java.io.InputStream, output: java.io.OutputStream, checkActive: () -> Unit) {
+        val bytes = ByteArray(16 * 1024)
+        while (true) {
+            checkActive()
+            val n = input.read(bytes)
+            if (n < 0) break
+            if (n == 0) continue
+            output.write(bytes, 0, n)
+        }
+    }
+
+    internal fun reserveDownloadName(dir: File, clean: String): File? {
+        val suffixAt = clean.lastIndexOf('.').takeIf { it > 0 } ?: clean.length
+        val base = clean.substring(0, suffixAt)
+        val extension = clean.substring(suffixAt)
+        for (i in 0..999) {
+            val candidate = File(dir, if (i == 0) clean else "$base ($i)$extension")
+            if (candidate.createNewFile()) return candidate
+        }
+        return null
     }
 }

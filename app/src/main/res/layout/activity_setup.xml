@@ -41,12 +41,21 @@
 
         <EditText android:id="@+id/password"
             android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:hint="@string/hint_password" android:inputType="textPassword" />
+            android:hint="@string/hint_password" android:inputType="textPassword"
+            android:saveEnabled="false" android:importantForAutofill="no"
+            android:importantForContentCapture="no" />
 
         <LinearLayout android:id="@+id/serverSection"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical">
+
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/setup_custom_auth_note" android:textSize="12sp" />
+
+            <EditText android:id="@+id/imapUsername"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:hint="@string/hint_imap_username" android:inputType="textNoSuggestions" />
 
             <EditText android:id="@+id/imapHost"
                 android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -60,6 +69,10 @@
                 android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:focusable="true" android:background="@drawable/focus_bg"
                 android:minHeight="48dp" />
+
+            <EditText android:id="@+id/smtpUsername"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:hint="@string/hint_smtp_username" android:inputType="textNoSuggestions" />
 
             <EditText android:id="@+id/smtpHost"
                 android:layout_width="match_parent" android:layout_height="wrap_content"

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pending_mail_too_large">This older message exceeds the safe editor size. The original was kept on this phone and has not been sent.</string>
+    <string name="pending_more">More messages…</string>
+    <string name="pending_more_recovered">More recovered drafts…</string>
+    <string name="outbox_send_page_fmt">Send this page (%1$d)</string>
+    <string name="outbox_error_route_legacy">This message was queued before the outgoing server could be checked. Edit it and review Send again.</string>
+    <string name="outbox_error_route_changed">The outgoing server or user name changed. Edit this message and review Send again.</string>
+    <string name="draft_cleanup_title">Server draft cleanup</string>
+    <string name="draft_cleanup_detail">Some removed or replaced drafts may still be in server Drafts. Retry checks the exact old copy, never a different message. If the folder changed, check its old copy in webmail.</string>
+    <string name="draft_cleanup_retry">Retry cleanup</string>
+    <string name="draft_cleanup_generation">Folder changed. Check the old copy in webmail.</string>
+    <string name="draft_cleanup_waiting">Waiting for cleanup.</string>
+    <string name="draft_cleanup_unconfirmed">Could not confirm the old copy. Check Drafts in webmail.</string>
+    <string name="pending_export_explanation">This older message is too large for the editor. Save a complete text copy to a location you choose. Attachments are not included. The original stays in D-Mail unchanged.</string>
+    <string name="pending_export_action">Save text copy…</string>
+    <string name="pending_export_saved">Text copy saved. The original is unchanged.</string>
+    <string name="pending_export_failed">Could not save the text copy. The original is unchanged.</string>
+    <string name="draft_cleanup_forget">Forget listed records</string>
+    <string name="draft_cleanup_forget_confirm">Forget these cleanup records only after checking Drafts in webmail, or if you accept that old copies may remain there. This does not delete anything on the server.</string>
+    <string name="draft_cleanup_none">No server draft cleanup records remain.</string>
+</resources>

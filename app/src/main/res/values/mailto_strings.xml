@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailto_invalid">This email link has an invalid address or unsupported fields.</string>
+    <string name="mailto_to">To: %1$s</string>
+    <string name="mailto_cc">Cc: %1$s</string>
+    <string name="mailto_subject">Subject: %1$s</string>
+</resources>

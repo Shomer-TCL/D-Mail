@@ -20,7 +20,7 @@ object Settings {
     fun setShowLinks(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("showLinks", v).apply()
 
     /** How many newest message bodies to prefetch for offline reading; 0 = off. */
-    fun prefetchBodies(ctx: Context): Int = p(ctx).getInt("prefetchBodies", 10)
+    fun prefetchBodies(ctx: Context): Int = p(ctx).getInt("prefetchBodies", 10).coerceIn(0, 25)
     fun setPrefetchBodies(ctx: Context, v: Int) = p(ctx).edit().putInt("prefetchBodies", v).apply()
 
     /** Text/app size multiplier applied to every screen and message bodies. */
@@ -39,29 +39,6 @@ object Settings {
     /** Reading font: "sans" | "serif" | "mono". */
     fun readFont(ctx: Context): String = p(ctx).getString("readFont", "sans") ?: "sans"
     fun setReadFont(ctx: Context, v: String) = p(ctx).edit().putString("readFont", v).apply()
-
-    /** Pro/Max: "never" (tap each time) or "always" auto-load images. */
-    fun imagesAuto(ctx: Context): String = p(ctx).getString("imagesAuto", "never") ?: "never"
-    fun setImagesAuto(ctx: Context, v: String) = p(ctx).edit().putString("imagesAuto", v).apply()
-
-    /** Pro/Max: senders whose images always load. */
-    fun imagesSenders(ctx: Context): Set<String> =
-        p(ctx).getStringSet("imagesSenders", emptySet()) ?: emptySet()
-    fun addImagesSender(ctx: Context, email: String) =
-        p(ctx).edit().putStringSet(
-            "imagesSenders", imagesSenders(ctx).toMutableSet().apply { add(email.lowercase()) }
-        ).apply()
-
-    /** Pro/Max: senders whose mail opens in full HTML view. */
-    fun htmlSenders(ctx: Context): Set<String> =
-        p(ctx).getStringSet("htmlSenders", emptySet()) ?: emptySet()
-    fun addHtmlSender(ctx: Context, email: String) =
-        p(ctx).edit().putStringSet(
-            "htmlSenders", htmlSenders(ctx).toMutableSet().apply { add(email.lowercase()) }
-        ).apply()
-
-    fun clearSenderRules(ctx: Context) =
-        p(ctx).edit().remove("imagesSenders").remove("htmlSenders").apply()
 
     /** Pro default message view: "text" | "textimg" | "html". */
     fun viewMode(ctx: Context): String = p(ctx).getString("viewMode", "textimg") ?: "textimg"
@@ -82,6 +59,17 @@ object Settings {
         p(ctx).getLong("lastRefresh_${accountId}_$folder", 0L)
     fun setLastRefresh(ctx: Context, accountId: String, folder: String) =
         p(ctx).edit().putLong("lastRefresh_${accountId}_$folder", System.currentTimeMillis()).apply()
+
+    /** Remove only state owned by this immutable account ID. Call off main. */
+    internal fun clearAccount(ctx: Context, id: String) {
+        val prefs = p(ctx)
+        val editor = prefs.edit().remove("signature_$id")
+        val refreshPrefix = "lastRefresh_${id}_"
+        prefs.all.keys.filter { it.startsWith(refreshPrefix) }.forEach(editor::remove)
+        val selected = prefs.getStringSet("notifyAccounts", emptySet()).orEmpty().filterNot { it == id }.toSet()
+        editor.putStringSet("notifyAccounts", selected)
+        check(editor.commit())
+    }
 
     /** true = email addresses & phone numbers in messages are tappable (copy dialog). */
     fun tapContacts(ctx: Context): Boolean = p(ctx).getBoolean("tapContacts", true)
@@ -104,7 +92,7 @@ object Settings {
     }
 
     /** true = notifications show sender & subject; false = count only. */
-    fun notifyShowHeader(ctx: Context): Boolean = p(ctx).getBoolean("notifyShowHeader", true)
+    fun notifyShowHeader(ctx: Context): Boolean = p(ctx).getBoolean("notifyShowHeader", false)
     fun setNotifyShowHeader(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("notifyShowHeader", v).apply()
 
     /** Theme: "system" | "light" | "dark". */

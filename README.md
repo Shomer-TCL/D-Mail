@@ -11,16 +11,22 @@ One codebase builds four editions (Gradle product flavors, dimension `policy`). 
 installs side by side with its own accounts and cache. What each may do is fixed at
 compile time in `app/src/<flavor>/java/com/shomer/email/FlavorConfig.kt`.
 
-| Flavor | App name | Package | Attachments | Images |
+| Edition | Flavor / package | Attachment bytes | Images in text view | Remote images in HTML view |
 | --- | --- | --- | --- | --- |
-| `kosher` (main) | D-Mail Kosher | `com.shomer.email` | never downloaded | never |
-| `plus` | D-Mail Plus | `com.shomer.email.plus` | open / save / send | never |
-| `pro` | D-Mail Pro | `com.shomer.email.pro` | open / save / send | on request, fetched by the app |
-| `gefilte` | D-Mail Max | `com.shomer.email.gefilte` | open / save / send | on request, loaded by the WebView |
+| **D-Mail Kosher** | `kosher` / `com.shomer.email` | Never downloaded; metadata only | Not available | Not available |
+| **D-Mail Plus** | `plus` / `com.shomer.email.plus` | Open, save or send on request | Not available | Not available |
+| **D-Mail Pro** | `pro` / `com.shomer.email.pro` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Fetched by the app after opt-in, within message limits |
+| **D-Mail Max** | `gefilte` / `com.shomer.email.gefilte` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Fetched by the app after opt-in, within message limits |
 
-In every edition message bodies are shown as plain text by default, remote content never
-loads on its own, and links never open by themselves. The enforcement lives in
-`mail/BodyExtractor.kt` and `ui/SafeWebView.kt`; do not weaken those files.
+All editions open messages as text by default (Pro/Max can show unloaded image
+placeholders or use a chosen default view). Remote images are off by default;
+Pro/Max can load them for one message or use an explicitly enabled automatic
+setting. A one-message approval never carries over to the next message. Links
+do not navigate automatically. The reader bounds combined message body size
+and the count, bytes and pixels of loaded images. The WebView receives only
+locally prepared images; its own networking, JavaScript and file/content
+access stay off. The four-edition privacy suite gates future
+CI builds and releases; see [BUILDING.md](BUILDING.md).
 
 ## Features
 
@@ -29,16 +35,23 @@ loads on its own, and links never open by themselves. The enforcement lives in
 - Folders, move between folders, offline cache of lists and bodies, paging
 - Optional new-mail check in the background (envelope data only)
 - Softkey labels, text size, themes, reading colors and fonts
-- Added for Shomer: T9 search on the message list, search of all mail (server IMAP
+- Added for Shomer: T9 search on the message list, search within the selected folder (server IMAP
   search plus the offline cache), per-account signature, To/Cc picker from the phone's
   contacts with a T9 filter, conversation view, mark all read and multi-select actions,
-  Drafts and Outbox, a copy of each sent mail saved in the IMAP Sent folder, and (in the
+  Drafts and Outbox, a recoverable copy of sent mail pending verified filing in IMAP Sent, and (in the
   attachment editions only) hold OK in the message body to record a voice note
+
+**Sending and recovery.** Send puts the message in the Outbox. If D-Mail
+can’t confirm that the mail server accepted a submission, it won’t send it
+again automatically. Check Sent first. More → Sent copies retries filing
+without resending the message. The Drafts menu offers unfinished recovered
+edits without replacing the saved draft until you save them.
+See [Flip 2 acceptance](docs/FLIP2-ACCEPTANCE.md).
 
 ## Building
 
-Needs JDK 17, the Android SDK (compileSdk 34) and Gradle 8.9 (the repo has no Gradle
-wrapper; CI uses `gradle-version: '8.9'`).
+Needs JDK 17, the Android SDK (compileSdk 34) and Gradle 8.7 (the repo has no Gradle
+wrapper).
 
 ```
 gradle assembleKosherRelease    # app/build/outputs/apk/kosher/release/app-kosher-release(-unsigned).apk

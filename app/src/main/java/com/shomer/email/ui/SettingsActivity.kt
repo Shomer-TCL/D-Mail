@@ -26,6 +26,7 @@ import com.shomer.email.dpad.pageStep
 import com.shomer.email.Settings
 import com.shomer.email.input.SoftKeys
 import com.shomer.email.notify.Notifier
+import com.shomer.email.notify.MailCheckStatus
 import com.shomer.email.security.AccountStore
 
 class SettingsActivity : SoftKeyActivity() {
@@ -41,7 +42,7 @@ class SettingsActivity : SoftKeyActivity() {
     private val pageSizes = listOf(25, 50, 100, 200)
     // -1 = refresh on open only when stale (>15 min); 0 = off; 1440 = daily.
     private val refreshMinutes = listOf(0, -1, 1, 5, 15, 30, 60, 1440)
-    private val prefetchCounts = listOf(0, 10, 25, 50)
+    private val prefetchCounts = listOf(0, 10, 25)
     private val textScales = listOf(0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f)
     private val viewModes = listOf("text", "textimg", "html")
     private val readBgs = listOf(
@@ -49,7 +50,6 @@ class SettingsActivity : SoftKeyActivity() {
         "#000000", "#1E1E1E", "#101828"
     )
     private val readFonts = listOf("sans", "serif", "mono")
-    private val imagesAutoVals = listOf("never", "always")
     private val themes = listOf("system", "light", "dark")
     private val softkeyModes = listOf("off", "auto", "custom")
     private val notifyModes = listOf("off", "all", "selected")
@@ -158,18 +158,6 @@ class SettingsActivity : SoftKeyActivity() {
                 viewModes.indexOf(Settings.viewMode(this)).coerceAtLeast(0)
             ) { Settings.setViewMode(this, viewModes[it]) }
 
-            findViewById<View>(R.id.imagesAutoLabel).visibility = View.VISIBLE
-            findViewById<View>(R.id.imagesAutoSpinner).visibility = View.VISIBLE
-            findViewById<View>(R.id.resetSendersButton).visibility = View.VISIBLE
-            bindSpinner(
-                R.id.imagesAutoSpinner,
-                listOf(getString(R.string.images_auto_never), getString(R.string.images_auto_always)),
-                imagesAutoVals.indexOf(Settings.imagesAuto(this)).coerceAtLeast(0)
-            ) { Settings.setImagesAuto(this, imagesAutoVals[it]) }
-            findViewById<android.widget.Button>(R.id.resetSendersButton).setOnClickListener {
-                Settings.clearSenderRules(this)
-                Toast.makeText(this, R.string.senders_cleared, Toast.LENGTH_SHORT).show()
-            }
         }
 
         bindSpinner(
@@ -187,41 +175,40 @@ class SettingsActivity : SoftKeyActivity() {
             ),
             notifyModes.indexOf(Settings.notifyMode(this)).coerceAtLeast(0)
         ) {
-            val m = notifyModes[it]
-            if (m == "selected") {
-                Settings.setNotifyMode(this, m)
-                pickNotifyAccounts()
-            } else if (m != Settings.notifyMode(this)) {
-                Settings.setNotifyMode(this, m)
+            val mode = notifyModes[it]
+            val changed = mode != Settings.notifyMode(this)
+            if (changed) {
+                Notifier.updatePolicy(this) { Settings.setNotifyMode(this, mode) }
+                if (mode != "off") requestNotifyPermission()
             }
-            if (m != "off") requestNotifyPermission()
+            updateNotificationControls()
             Notifier.ensureScheduled(this)
         }
+        findViewById<View>(R.id.notifyAccountsButton).setOnClickListener { pickNotifyAccounts() }
+        findViewById<View>(R.id.notifyStatusButton).setOnClickListener { showMailCheckStatus() }
+        findViewById<View>(R.id.notifySystemButton).setOnClickListener {
+            if (Build.VERSION.SDK_INT >= 26) {
+                startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
+            } else {
+                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:$packageName")))
+            }
+        }
+        updateNotificationControls()
 
         bindSpinner(
             R.id.notifyContentSpinner,
             listOf(getString(R.string.settings_notify_show), getString(R.string.settings_notify_hide)),
             if (Settings.notifyShowHeader(this)) 0 else 1
-        ) { Settings.setNotifyShowHeader(this, it == 0) }
-
-        bindSpinner(
-            R.id.softkeySpinner,
-            listOf(
-                getString(R.string.settings_softkeys_off),
-                getString(R.string.settings_softkeys_auto),
-                getString(R.string.settings_softkeys_custom)
-            ),
-            softkeyModes.indexOf(SoftKeys.mode(this)).coerceAtLeast(0)
         ) {
-            val m = softkeyModes[it]
-            if (m == "custom") {
-                if (SoftKeys.mode(this) != "custom") {
-                    // Learn screen stores the codes and switches the mode on save.
-                    startActivity(Intent(this, SoftKeyLearnActivity::class.java))
-                }
-            } else if (m != SoftKeys.mode(this)) {
-                SoftKeys.setMode(this, m)
-            }
+            if (Settings.notifyShowHeader(this) != (it == 0))
+                Notifier.updatePolicy(this) { Settings.setNotifyShowHeader(this, it == 0) }
+        }
+
+        bindSoftkeyMode()
+        findViewById<View>(R.id.relearnSoftkeysButton).setOnClickListener {
+            configureSoftkeys.launch(Intent(this, SoftKeyLearnActivity::class.java))
         }
 
         bindSpinner(
@@ -241,9 +228,14 @@ class SettingsActivity : SoftKeyActivity() {
         findViewById<android.widget.Button>(R.id.signatureButton).setOnClickListener { pickSignatureAccount() }
     }
 
+    private fun accountListOrWarn() = runCatching { AccountStore.list(this) }.getOrElse {
+        Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+        null
+    }
+
     /** Signatures: choose the account (if more than one), then edit its text. */
     private fun pickSignatureAccount() {
-        val accounts = AccountStore.list(this)
+        val accounts = accountListOrWarn() ?: return
         when (accounts.size) {
             0 -> Toast.makeText(this, R.string.signature_no_account, Toast.LENGTH_SHORT).show()
             1 -> editSignature(accounts[0].id, accounts[0].email)
@@ -280,6 +272,45 @@ class SettingsActivity : SoftKeyActivity() {
     override fun onResume() {
         super.onResume()
         updateKeyInfoVisibility() // appears once custom keys have been learned
+        updateNotificationControls()
+    }
+
+    private fun showMailCheckStatus() {
+        val accounts = accountListOrWarn() ?: return
+        val available = Notifier.canPost(this)
+        val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+        val rows = accounts.map { account ->
+            val entry = MailCheckStatus.read(this, account.id)
+            val result = entry.visible(Settings.accountNotifiable(this, account.id), available)
+            val lastSuccess = if (entry.lastSuccess > 0)
+                getString(R.string.mailcheck_last_success, date.format(java.util.Date(entry.lastSuccess)))
+            else getString(R.string.mailcheck_no_success)
+            buildString {
+                append(account.email).append('\n').append(getString(result.label)).append('\n').append(lastSuccess)
+                if (entry.lastAttempt > 0 && entry.lastAttempt != entry.lastSuccess) {
+                    append('\n').append(getString(R.string.mailcheck_last_attempt,
+                        date.format(java.util.Date(entry.lastAttempt))))
+                }
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(R.string.mailcheck_title)
+            .setPositiveButton(android.R.string.ok, null)
+        if (rows.isEmpty()) dialog.setMessage(R.string.mailcheck_no_accounts)
+        else dialog.setItems(rows.toTypedArray(), null)
+        dialog.show()
+    }
+
+    private fun updateNotificationControls() {
+        val mode = Settings.notifyMode(this)
+        findViewById<View>(R.id.notifyAccountsButton).visibility =
+            if (mode == "selected") View.VISIBLE else View.GONE
+        findViewById<View>(R.id.notifySystemButton).visibility =
+            if (mode != "off" && !Notifier.canPost(this)) View.VISIBLE else View.GONE
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == 77) updateNotificationControls()
     }
 
     /** The report entry only exists after custom soft keys are set up. */
@@ -293,7 +324,7 @@ class SettingsActivity : SoftKeyActivity() {
 
     /** Multi-choice picker for which accounts should notify. */
     private fun pickNotifyAccounts() {
-        val accounts = AccountStore.list(this)
+        val accounts = accountListOrWarn() ?: return
         if (accounts.isEmpty()) return
         val names = accounts.map { it.email }.toTypedArray()
         val selected = Settings.notifyAccountIds(this).toMutableSet()
@@ -304,7 +335,7 @@ class SettingsActivity : SoftKeyActivity() {
                 if (checked) selected.add(accounts[i].id) else selected.remove(accounts[i].id)
             }
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                Settings.setNotifyAccountIds(this, selected)
+                Notifier.updatePolicy(this) { Settings.setNotifyAccountIds(this, selected) }
                 Notifier.ensureScheduled(this)
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -317,6 +348,29 @@ class SettingsActivity : SoftKeyActivity() {
             != PackageManager.PERMISSION_GRANTED
         ) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 77)
+        }
+    }
+
+    private val configureSoftkeys = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { bindSoftkeyMode() }
+
+    private fun bindSoftkeyMode() {
+        bindSpinner(
+            R.id.softkeySpinner,
+            listOf(getString(R.string.settings_softkeys_off), getString(R.string.settings_softkeys_auto),
+                getString(R.string.settings_softkeys_custom)),
+            softkeyModes.indexOf(SoftKeys.mode(this)).coerceAtLeast(0)
+        ) {
+            val m = softkeyModes[it]
+            if (m == SoftKeys.mode(this)) return@bindSpinner
+            if (m == "custom" && SoftKeys.customCodes(this) == null) {
+                val saved = softkeyModes.indexOf(SoftKeys.mode(this)).coerceAtLeast(0)
+                findViewById<Spinner>(R.id.softkeySpinner).setSelection(saved, false)
+                configureSoftkeys.launch(Intent(this, SoftKeyLearnActivity::class.java))
+            } else {
+                SoftKeys.setMode(this, m)
+            }
         }
     }
 

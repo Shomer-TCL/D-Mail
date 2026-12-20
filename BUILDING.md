@@ -2,30 +2,26 @@
 
 (Developer notes.)
 
-## CI
+## Verify an exact candidate
 
-GitHub Actions (`.github/workflows/build.yml`) builds on every push:
+GitHub Actions is intentionally disabled. The supplied workflow, if deliberately
+enabled later, is manual and read-only. It runs the full four-edition test suite
+and builds debug and unsigned review APKs. It accepts no signing secrets,
+does not trigger on a push or tag, and cannot publish a release.
 
-- Always: unsigned **debug APKs** for all four flavors, as an Actions artifact.
-- With signing secrets configured: signed **release APKs** for all four.
-- Pushing a tag starting with `v` (e.g. `v0.7.1`) publishes a GitHub Release
-  with `D-Mail-Kosher-…`, `D-Mail-Plus-…`, `D-Mail-Pro-…`, and
-  `D-Mail-Max-…` APKs attached automatically.
+For local verification use JDK 17, Android platform 34, Android Build Tools
+34.0.0, and checksum-verified Gradle 8.7. There is no Gradle wrapper in this repo.
 
-Signing secrets (repo Settings → Secrets and variables → **Actions**):
+```sh
+unset KEYSTORE_FILE KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD
+gradle --no-daemon :app:testKosherDebugUnitTest :app:testPlusDebugUnitTest \
+  :app:testProDebugUnitTest :app:testGefilteDebugUnitTest :app:assembleDebug :app:assembleRelease
+```
 
-| Secret | Value |
-| --- | --- |
-| `KEYSTORE_BASE64` | `base64 -w0 your.keystore` |
-| `KEYSTORE_PASSWORD` | keystore password |
-| `KEY_ALIAS` | key alias |
-| `KEY_PASSWORD` | key password |
-
-## Local build
-
-`gradle assembleDebug` with JDK 17, the Android SDK (compileSdk 34) and Gradle 8.9
-(there is no Gradle wrapper in this repo).
-Per-flavor: `gradle assembleKosherDebug`, `assembleProRelease`, etc.
+Check the APK package IDs and file hashes for that exact tree. Use the
+Flip 2 acceptance checklist before any production signing. Signing and
+distribution remain separate choices. Do not automate those steps from this
+review workflow.
 
 ## Flavors
 
@@ -33,9 +29,11 @@ Per-flavor: `gradle assembleKosherDebug`, `assembleProRelease`, etc.
 kosher, plus, pro, gefilte. Each has its own `applicationId`, display name
 (via `resValue`), and a `FlavorConfig.kt` in `app/src/<flavor>/java/…`
 declaring compile-time capabilities (`ATTACHMENTS`, `IMAGES`,
-`WEBVIEW_IMAGES`). Kosher-critical enforcement lives in
-`mail/BodyExtractor.kt` and `ui/SafeWebView.kt`, both gated on those
-constants. **Do not weaken those two files.**
+`WEBVIEW_IMAGES`). Privacy enforcement lives in `mail/BodyExtractor.kt`,
+`ui/ReadPrivacyPolicy.kt`, `ui/SafeWebView.kt` and the per-message reader state.
+`EditionPrivacyTest` checks compile-time capabilities, metadata-only handling of
+blocked MIME parts, opt-in defaults, and isolation between messages. It is not
+a device-level WebView or IMAP integration test.
 
 ## Adding a soft-key device profile
 

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="remove_account_confirm">Remove account</string>
+    <string name="remove_account_blocked">Account not removed</string>
+    <string name="remove_account_failed">Couldn’t remove this account. Your unsent mail was not deleted.</string>
+    <string name="remove_account_unsent_counts">Saved drafts: %1$d\nOutbox messages: %2$d\nRecovered edits: %3$d\nOpen composers: %4$d\nUnfiled Sent copies: %5$d\nServer draft cleanup records: %6$d\n\nResolve Drafts and Outbox, close any open composer, and review pending Sent copies and server draft cleanup before trying again. If delivery is uncertain, check Sent before deciding what to do.</string>
+</resources>

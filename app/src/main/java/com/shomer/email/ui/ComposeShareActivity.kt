@@ -1,0 +1,139 @@
+package com.shomer.email.ui
+
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.Process
+import android.content.DialogInterface
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
+import com.shomer.email.R
+import com.shomer.email.security.AccountStore
+import com.shomer.email.FlavorConfig
+import com.shomer.email.mail.MailPartLimits
+
+/** External share intents cannot choose an account, load a draft, or set recipients. */
+class ComposeShareActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (!FlavorConfig.ATTACHMENTS) { finish(); return }
+        val handoff = runCatching {
+            sanitise(this, intent) { uri ->
+                checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+            }
+        }.getOrNull()
+        if (handoff == null) {
+            android.widget.Toast.makeText(this, R.string.compose_share_unavailable, android.widget.Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        fun reportAccountFailure() {
+            android.widget.Toast.makeText(this, R.string.account_store_unavailable,
+                android.widget.Toast.LENGTH_LONG).show()
+            finish()
+        }
+        val accounts = try { AccountStore.list(this) } catch (_: AccountStore.Unavailable) {
+            reportAccountFailure()
+            return
+        }
+        fun open(id: String) {
+            if (isFinishing) return
+            try {
+                if (AccountStore.get(this, id) == null) {
+                    android.widget.Toast.makeText(this, R.string.compose_account_unavailable,
+                        android.widget.Toast.LENGTH_LONG).show()
+                    finish()
+                    return
+                }
+            } catch (_: AccountStore.Unavailable) {
+                reportAccountFailure()
+                return
+            }
+            val rejectedFiles = handoff.getBooleanExtra(EXTRA_SHARE_REJECTED_FILES, false)
+            handoff.removeExtra(EXTRA_SHARE_REJECTED_FILES)
+            val opened = runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }.isSuccess
+            if (!opened || rejectedFiles) {
+                val notice = if (opened) R.string.compose_share_files_unavailable else R.string.compose_share_unavailable
+                android.widget.Toast.makeText(this, notice, android.widget.Toast.LENGTH_LONG).show()
+            }
+            finish()
+        }
+        when (accounts.size) {
+            0 -> {
+                android.widget.Toast.makeText(this, R.string.compose_account_unavailable,
+                    android.widget.Toast.LENGTH_LONG).show()
+                finish()
+            }
+            1 -> open(accounts.single().id)
+            else -> AlertDialog.Builder(this)
+                .setTitle(R.string.compose_share_account)
+                .setItems(accounts.map { it.email }.toTypedArray()) { _, which -> open(accounts[which].id) }
+                .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show().getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                    isFocusableInTouchMode = true
+                    requestFocus()
+                }
+        }
+    }
+
+    companion object {
+        private const val MAX_SHARED_TEXT = 48_000
+        internal const val EXTRA_SHARE_REJECTED_FILES = "com.shomer.email.shareRejectedFiles"
+        @Suppress("DEPRECATION")
+        internal fun sanitise(context: Context, source: Intent, allowed: (Uri) -> Boolean): Intent? {
+            if (source.action !in setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) return null
+            val originalText = source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            val truncated = (originalText?.length ?: 0) > MAX_SHARED_TEXT
+            var end = minOf(originalText?.length ?: 0, MAX_SHARED_TEXT)
+            if (truncated && end > 0 && Character.isHighSurrogate(checkNotNull(originalText)[end - 1])) end--
+            val text = originalText?.substring(0, end)
+            val streams = mutableListOf<Uri>()
+            val limit = MailPartLimits.MAX_FILES_PER_PICK
+            var overflow = 0
+            val granted = source.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0
+            val claimsFiles = source.hasExtra(Intent.EXTRA_STREAM) || source.clipData?.let { clip ->
+                (0 until minOf(clip.itemCount, limit)).any { clip.getItemAt(it).uri != null }
+            } == true
+            if (granted) {
+                source.clipData?.let { clip ->
+                    val inspect = minOf(clip.itemCount, limit)
+                    overflow = clip.itemCount - inspect
+                    repeat(inspect) { clip.getItemAt(it).uri?.let(streams::add) }
+                }
+                if (source.action == Intent.ACTION_SEND) {
+                    (source.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.let(streams::add)
+                } else source.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { extras ->
+                    // Android can represent the same selection in both ClipData and EXTRA_STREAM.
+                    overflow = maxOf(overflow, extras.size - limit)
+                    streams.addAll(extras.take(limit))
+                }
+            }
+            val distinctStreams = streams.distinct()
+            val allowedUris = distinctStreams.filter {
+                it.scheme == "content" && it.authority != "${context.packageName}.fileprovider" && allowed(it)
+            }
+            val uris = allowedUris.take(limit)
+            val skipped = maxOf(overflow, allowedUris.size - uris.size)
+            if (text.isNullOrBlank() && uris.isEmpty()) return null
+            return Intent(context, ComposeActivity::class.java)
+                .setAction(Intent.ACTION_SEND)
+                .putExtra(Intent.EXTRA_TEXT, text)
+                .putExtra(ComposeActivity.EXTRA_SHARE_TEXT_TRUNCATED, truncated)
+                .putExtra(ComposeActivity.EXTRA_SHARE_FILES_SKIPPED, skipped)
+                .putExtra(EXTRA_SHARE_REJECTED_FILES, distinctStreams.size != allowedUris.size ||
+                    (claimsFiles && (!granted || distinctStreams.isEmpty())))
+                .apply {
+                    if (uris.isNotEmpty()) {
+                        clipData = ClipData.newRawUri("Attachments", uris.first()).apply {
+                            uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+                        }
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+        }
+    }
+}

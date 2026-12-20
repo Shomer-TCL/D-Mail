@@ -15,10 +15,8 @@ android {
         versionName = "0.8.2"
     }
 
-    // Three apps, one codebase. The dial is "how much of the message gets
-    // through": kosher = text only; plus = + attachments; pro = + images.
-    // Each flavor supplies its own FlavorConfig.kt (src/<flavor>/java/...)
-    // and its own applicationId so all three install side by side.
+    // Four installable editions. Each supplies a separate FlavorConfig.kt
+    // (src/<flavor>/java/...) and applicationId. See the privacy matrix in README.md.
     flavorDimensions += "policy"
     productFlavors {
         create("kosher") {
@@ -106,6 +104,11 @@ dependencies {
     // attachment bytes are never requested from the server at all.
     implementation("com.sun.mail:android-mail:1.6.7")
     implementation("com.sun.mail:android-activation:1.6.7")
+
+    // Parse reader HTML without loading network resources, then emit only our own markup.
+    implementation("org.jsoup:jsoup:1.24.1")
+    // Route remote raster fetching through a DNS policy applied to the actual connection.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.13")

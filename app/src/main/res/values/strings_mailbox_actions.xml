@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailbox_change_busy">Another mailbox change is still running. Try again when it finishes.</string>
+    <string name="mailbox_confirm_mark_all">Mark every message in %1$s for %2$s as read? This includes messages not shown on this screen.</string>
+</resources>

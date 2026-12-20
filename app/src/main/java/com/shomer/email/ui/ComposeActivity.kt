@@ -1,8 +1,16 @@
 package com.shomer.email.ui
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.InputFilter
+import android.text.TextWatcher
 import android.provider.OpenableColumns
 import android.view.KeyEvent
 import android.view.View
@@ -12,28 +20,44 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.shomer.email.FlavorConfig
 import com.shomer.email.R
 import com.shomer.email.Settings
-import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.contacts.ContactEmails
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.PendingMail
+import com.shomer.email.mail.PendingTextBudget
+import com.shomer.email.mail.AccountRemoval
+import com.shomer.email.mail.AttachmentMetadata
+import com.shomer.email.mail.ComposerJournal
+import com.shomer.email.mail.ComposerResumePolicy
+import com.shomer.email.mail.ComposerDraftSave
 import com.shomer.email.mail.MailAccount
-import com.shomer.email.mail.SentCopy
+import com.shomer.email.mail.MailPartLimits
 import com.shomer.email.mail.SmtpService
+import com.shomer.email.mail.SmtpRoute
 import com.shomer.email.security.AccountStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import javax.mail.internet.InternetAddress
 
 class ComposeActivity : SoftKeyActivity() {
 
     companion object {
         const val EXTRA_ACCOUNT_ID = "accountId"
         const val EXTRA_TO = "to"
+        const val EXTRA_CC = "cc"
         const val EXTRA_SUBJECT = "subject"
         const val EXTRA_BODY = "body"
         const val EXTRA_IN_REPLY_TO = "inReplyTo"
@@ -42,7 +66,11 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_NO_SIGNATURE = "noSignature"
         /** Reopen a saved draft (MailDb "drafts" row id). */
         const val EXTRA_DRAFT_ID = "draftId"
-        private const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
+        internal const val EXTRA_DRAFT_REVISION = "draftRevision"
+        internal const val EXTRA_SHARE_TEXT_TRUNCATED = "shareTextTruncated"
+        internal const val EXTRA_SHARE_FILES_SKIPPED = "shareFilesSkipped"
+        internal const val EXTRA_RECOVERY_ID = "composerRecoveryId"
+        private const val MAX_TOTAL_BYTES = ComposerDraftSave.MAX_BYTES
     }
 
     private data class Attached(val name: String, val mime: String, val file: File, val size: Long)
@@ -56,6 +84,10 @@ class ComposeActivity : SoftKeyActivity() {
     private lateinit var bodyField: EditText
     /** The draft being edited, if any. */
     private var draft: MailDb.Pending? = null
+    private var originalDraftMatches = true
+    private var sourceDraftId = 0L
+    private var sourceRevision: Long? = null
+    private var staleSend = false
     private var inReplyTo = ""
     private var references = ""
     /** Hold OK in the message body = voice note (attachment flavors only). */
@@ -66,11 +98,51 @@ class ComposeActivity : SoftKeyActivity() {
 
     /** What the form held when it opened; Back asks to save only if it changed. */
     private var startState = ""
+    private var lastJournalState = ""
+    private var closed = false
+    private var journalFailureShown = false
+    private lateinit var recoveryId: String
+    private lateinit var journal: ComposerJournal
+    private val autosave = Handler(Looper.getMainLooper())
+    private val saveRecovery = Runnable { writeRecovery() }
+    private var importJob: Job? = null
+    private var ownershipJob: Job? = null
+    private var lease: ComposerJournal.PendingLease? = null
+    private var claimedRecovery = false
+    private var sharedCursor = 0
+    private var resumeCheckpoint: String? = null
+    private var rejoinedRecovery = false
+    private data class WaitingRecovery(val token: String, val checkpoint: String?, val required: Boolean)
+    private var waitingRecovery: WaitingRecovery? = null
+    private class ContactRequest(val field: EditText, val text: String)
+    private var contactRequest: ContactRequest? = null
+    private var contactLookupJob: Job? = null
+    private data class ContactPermissionRequest(val fieldId: Int, val fieldState: String, val title: String)
+    private var permissionContact: ContactPermissionRequest? = null
+    private var permissionContactResult: Boolean? = null
+    private val contactPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (permissionContact != null) {
+            permissionContactResult = granted
+            continueContactPermission()
+        }
+    }
+    private var contactDialog: AlertDialog? = null
+    internal var loadContactEmails: suspend () -> List<ContactEmails.Entry> = {
+        withContext(Dispatchers.IO) { ContactEmails.all(this@ComposeActivity) }
+    }
+    private var sendConfirmation: AlertDialog? = null
+    private var draftSaveDialog: AlertDialog? = null
+    private var savingDraft = false
+    private val editorBusy get() = savingDraft || queueing
+    override val leftSoftKeyOnRelease = true
+    private val fields get() = listOf(toField, ccField, subjectField, bodyField)
 
     /** System document picker — no storage permissions, dpad-friendly. */
     private val picker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris -> uris?.forEach { importUri(it) }; refreshAttachedLabel() }
+    ) { uris -> importUris(uris.orEmpty()) }
+
+    internal var launchSystemAttachmentPicker: () -> Unit = { picker.launch(arrayOf("*/*")) }
 
     /** GET_CONTENT chooser — lets the user pick a file manager app instead. */
     private val appPicker = registerForActivityResult(
@@ -78,20 +150,133 @@ class ComposeActivity : SoftKeyActivity() {
     ) { result ->
         val data = result.data ?: return@registerForActivityResult
         val clip = data.clipData
-        if (clip != null) {
-            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { importUri(it) }
-        } else {
-            data.data?.let { importUri(it) }
-        }
-        refreshAttachedLabel()
+        if (clip == null) importUris(listOfNotNull(data.data)) else importClip(clip)
+    }
+
+    private fun putComposeRecoveryState(state: Bundle, token: String, checkpoint: String?, required: Boolean) {
+        state.putString(EXTRA_RECOVERY_ID, token)
+        state.putString("composeRecoveryCheckpoint", checkpoint)
+        state.putBoolean("composeRecoveryRequired", required)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val loaded = AccountStore.get(this, intent.getStringExtra(EXTRA_ACCOUNT_ID))
-            ?: AccountStore.list(this).firstOrNull()
-        if (loaded == null) { finish(); return }
+        journal = ComposerJournal(this)
+        if (savedInstanceState?.getBoolean("composeEditorClosed") == true) {
+            closed = true
+            finish()
+            return
+        }
+        val requested = savedInstanceState?.getString(EXTRA_RECOVERY_ID) ?: intent.getStringExtra(EXTRA_RECOVERY_ID)
+        val expectedCheckpoint = savedInstanceState?.getString("composeRecoveryCheckpoint")
+        val recoveryRequired = savedInstanceState?.getBoolean("composeRecoveryRequired") == true
+        val freeze = requested?.let(journal::queueFreeze)
+        if (requested != null && freeze != null) {
+            // Keep the same exact token if this activity itself rotates while waiting.
+            intent.putExtra(EXTRA_RECOVERY_ID, requested)
+            waitingRecovery = WaitingRecovery(requested, expectedCheckpoint, recoveryRequired)
+            setContentView(TextView(this).apply { setText(R.string.compose_finishing_queue) })
+            lifecycleScope.launch {
+                if (freeze.await()) {
+                    Toast.makeText(this@ComposeActivity, R.string.outbox_queued, Toast.LENGTH_LONG).show()
+                    closed = true
+                    finish()
+                } else if (!isFinishing) recreate()
+            }
+            return
+        }
+        val existingSave = requested?.let(ComposerDraftSave::active)
+        if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
+            journal.retire(requested)
+            closed = true
+            finish()
+            return
+        }
+        val recovered = existingSave?.edit ?: requested?.let(journal::get)
+        if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
+            closed = true
+            finish()
+            return
+        }
+        if (ComposerResumePolicy.decide(intent.hasExtra(EXTRA_RECOVERY_ID), recoveryRequired, expectedCheckpoint,
+                recovered != null, recovered?.resumeCheckpoint) == ComposerResumePolicy.Decision.UNAVAILABLE) {
+            val message = if (recoveryRequired || expectedCheckpoint != null)
+                R.string.compose_latest_edit_unavailable else R.string.draft_unavailable
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            closed = true
+            finish()
+            return
+        }
+        resumeCheckpoint = recovered?.resumeCheckpoint
+        rejoinedRecovery = recovered != null
+        recoveryId = recovered?.key ?: ComposerJournal.newKey()
+        if (!journal.claim(recoveryId, this)) {
+            Toast.makeText(this, R.string.compose_recovery_already_open, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        claimedRecovery = true
+        sharedCursor = recovered?.sharedCursor ?: 0
+        val draftId = recovered?.draft?.id ?: intent.getLongExtra(EXTRA_DRAFT_ID, 0L)
+        val expectedRevision = if (draftId > 0L && intent.hasExtra(EXTRA_DRAFT_REVISION))
+            intent.getLongExtra(EXTRA_DRAFT_REVISION, Long.MIN_VALUE) else null
+        var revisionAccepted = true
+        val saved = ComposerJournal.withPendingFiles {
+            val saved = draftId.takeIf { it > 0L }?.let { MailDb.get(this).pending(PendingMail.DRAFTS, it) }
+            revisionAccepted = reviewedDraftAdmission(expectedRevision, saved?.updatedMillis, recovered != null)
+            if (revisionAccepted) {
+                val files = (recovered?.draft ?: saved)?.files.orEmpty()
+                if (FlavorConfig.ATTACHMENTS && files.isNotEmpty() && existingSave == null) lease = journal.pinPending(files)
+            }
+            saved
+        }
+        if (!revisionAccepted) {
+            Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        if (saved?.tooLarge == true && recovered == null) {
+            Toast.makeText(this, R.string.compose_saved_too_large, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        if (draftId > 0L && saved == null && recovered == null) {
+            Toast.makeText(this, R.string.draft_unavailable, Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        val explicit = intent.getStringExtra(EXTRA_ACCOUNT_ID)
+        val expected = saved?.accountId ?: recovered?.draft?.accountId ?: explicit
+        val loaded = try {
+            if (expected != null) AccountStore.get(this, expected) else AccountStore.list(this).firstOrNull()
+        } catch (_: AccountStore.Unavailable) {
+            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        if (loaded == null || (explicit != null && explicit != loaded.id) ||
+            (recovered != null && recovered.draft.accountId != loaded.id)) {
+            Toast.makeText(this, R.string.compose_account_unavailable, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        if (!runCatching { AccountRemoval.openComposer(this, loaded.id, this) }.getOrDefault(false)) {
+            Toast.makeText(this, R.string.compose_account_unavailable, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         account = loaded
+        draft = saved
+        sourceDraftId = draftId
+        sourceRevision = if (recovered != null) recovered.sourceRevision else saved?.updatedMillis
+        if (recovered != null && sourceDraftId > 0L) {
+            originalDraftMatches = false
+        }
+        if (recovered != null && saved != null) {
+            // The monotonic local revision identifies the source; private attachment copies
+            // intentionally have different paths from the saved row.
+            originalDraftMatches = recovered.sourceRevision == saved.updatedMillis
+        }
 
         setContentView(R.layout.activity_compose)
         findViewById<TextView>(R.id.composeTitle).text =
@@ -104,24 +289,25 @@ class ComposeActivity : SoftKeyActivity() {
         val attach = findViewById<Button>(R.id.attachButton)
         attachedLabel = findViewById(R.id.attachedLabel)
         toField = to; ccField = cc; subjectField = subject; bodyField = body
+        if (FlavorConfig.ATTACHMENTS) {
+            body.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) holdToRecord.cancel() }
+        }
         inReplyTo = intent.getStringExtra(EXTRA_IN_REPLY_TO) ?: ""
         references = intent.getStringExtra(EXTRA_REFERENCES) ?: ""
 
-        val draftId = intent.getLongExtra(EXTRA_DRAFT_ID, 0L)
-        val d = if (draftId > 0) MailDb.get(this).pending(PendingMail.DRAFTS, draftId) else null
-        draft = d
+        val d = recovered?.draft ?: saved
         to.setText(d?.to ?: intent.getStringExtra(EXTRA_TO) ?: "")
+        cc.setText(d?.cc ?: intent.getStringExtra(EXTRA_CC) ?: "")
         subject.setText(d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT) ?: "")
         val given = intent.getStringExtra(EXTRA_BODY) ?: ""
         val sig = Settings.signature(this, account.id)
         if (d != null) {
-            cc.setText(d.cc)
             body.setText(d.body)
             inReplyTo = d.inReplyTo
             references = d.refs
-            for (f in d.files) {
+            if (FlavorConfig.ATTACHMENTS) for (f in d.files) {
                 val file = File(f.path)
-                if (file.exists()) attached.add(Attached(f.name, f.mime, file, file.length()))
+                attached.add(Attached(f.name, f.mime, file, file.length()))
             }
         } else if (sig.isNotBlank() && !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false)) {
             // Signature sits above any quoted text; the cursor stays at the top.
@@ -136,13 +322,53 @@ class ComposeActivity : SoftKeyActivity() {
             attach.visibility = View.VISIBLE
             attach.setOnClickListener { attachSourceDialog() }
             attachedLabel.setOnClickListener { removeDialog() }
-            handleShareIntent(body)
         } else {
             attach.visibility = View.GONE
         }
         refreshAttachedLabel()
-        startState = formState()
+        startState = recovered?.baseline ?: formState()
+        lastJournalState = formState()
+        fields.forEach { field ->
+            field.isSaveEnabled = false
+            field.filters = field.filters + textBudgetFilter(
+                if (field === bodyField) PendingTextBudget.MAX_BODY_BYTES else PendingTextBudget.MAX_HEADER_BYTES)
+            field.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = scheduleRecovery()
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+        }
+        if (FlavorConfig.ATTACHMENTS && intent.action == Intent.ACTION_SEND) {
+            if (recovered == null) {
+                intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotEmpty() }?.let { shared ->
+                    body.setText(shared + body.text.toString())
+                    body.setSelection(0)
+                }
+                if (intent.getBooleanExtra(EXTRA_SHARE_TEXT_TRUNCATED, false)) {
+                    Toast.makeText(this, R.string.compose_share_text_truncated, Toast.LENGTH_LONG).show()
+                }
+            }
+            // Later rotations resume from the next uncommitted intent item. Completed
+            // shares (including failed/omitted items) are not added a second time.
+            handleShareIntent()
+        } else if (existingSave == null) {
+            acquireEditorAttachments()
+        }
+        savedInstanceState?.let { state ->
+            restoreSelection(state)
+            val fieldId = state.getInt("contactPermissionField", View.NO_ID)
+            val digest = state.getString("contactPermissionState")
+            val title = state.getString("contactPermissionTitle")
+            if (fieldId in setOf(R.id.composeTo, R.id.composeCc) && digest != null && title != null) {
+                permissionContact = ContactPermissionRequest(fieldId, digest, title)
+                if (state.containsKey("contactPermissionResult"))
+                    permissionContactResult = state.getBoolean("contactPermissionResult")
+            }
+        }
 
+        window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
+            if (old !== new) cancelContactLookup()
+        }
         findViewById<Button>(R.id.contactsToButton).setOnClickListener {
             pickContact(to, getString(R.string.contacts_add_to))
         }
@@ -160,141 +386,529 @@ class ComposeActivity : SoftKeyActivity() {
             setSoftKeys(getString(R.string.compose_send), { send.performClick() })
         }
 
-        send.setOnClickListener {
-            val toValue = to.text.toString().trim()
-            if (toValue.isBlank()) {
-                Toast.makeText(this, R.string.compose_missing_to, Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+        send.setOnClickListener { confirmSend() }
+        existingSave?.let(::observeDraftSave)
+        // Rejoining in-process can see an enqueued checkpoint before it reaches
+        // disk. Retry that local write from the new editor, not the old Activity.
+        if (existingSave == null && resumeCheckpoint != null) writeRecovery(strict = true, force = true)
+    }
+
+    private fun confirmSend() {
+        if (sendConfirmation != null || queueing || !canSendCurrentDraft()) return
+        val message = snapshot()
+        if (message.to.isBlank()) {
+            Toast.makeText(this, R.string.compose_missing_to, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val recipients = runCatching {
+            SmtpService.validateRecipients(message.to, message.cc)
+            fun addresses(raw: String) = if (raw.isBlank()) "" else
+                InternetAddress.parse(raw.trim().trimEnd(',')).joinToString("\n") { it.address }
+            addresses(message.to) to addresses(message.cc)
+        }.getOrElse {
+            Toast.makeText(this, R.string.outbox_invalid_recipient, Toast.LENGTH_LONG).show()
+            return
+        }
+        // Snapshot the fields before opening the dialog. A late edit or attachment
+        // callback must not send a different draft than the one just confirmed.
+        val reviewed = formState()
+        val summary = buildString {
+            append(getString(R.string.send_review_from, account.email))
+            append("\n\n")
+            append(getString(R.string.send_review_to, recipients.first))
+            if (recipients.second.isNotBlank()) {
+                append("\n\n")
+                append(getString(R.string.send_review_cc, recipients.second))
             }
-            if (!PendingMail.isOnline(this)) {
-                queueInOutbox(getString(R.string.outbox_queued_offline))
-                return@setOnClickListener
-            }
-            send.isEnabled = false
-            lifecycleScope.launch {
-                val error: String? = withContext(Dispatchers.IO) {
-                    try {
-                        val sent = SmtpService(account).send(
-                            to = toValue,
-                            cc = cc.text.toString(),
-                            subject = subject.text.toString(),
-                            body = body.text.toString(),
-                            attachments = attached.map {
-                                SmtpService.Attachment(it.file, it.name, it.mime)
-                            },
-                            inReplyTo = inReplyTo,
-                            references = references
-                        )
-                        SentCopy.queue(this@ComposeActivity, account, sent)
-                        null
-                    } catch (e: Exception) {
-                        (e.message ?: e.javaClass.simpleName).take(200)
-                    }
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.send_review_title)
+            .setMessage(summary)
+            .setNegativeButton(R.string.compose_keep_editing, null)
+            .setPositiveButton(R.string.send_review_queue) { _, _ ->
+                if (queueing || !canSendCurrentDraft()) return@setPositiveButton
+                if (formState() != reviewed) {
+                    Toast.makeText(this, R.string.send_review_changed, Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
                 }
-                if (error == null) {
-                    draft?.let { PendingMail.discardDraft(this@ComposeActivity, it) }
-                    Toast.makeText(this@ComposeActivity, R.string.compose_sent, Toast.LENGTH_SHORT).show()
-                    finish()
-                } else {
-                    send.isEnabled = true
-                    AlertDialog.Builder(this@ComposeActivity)
-                        .setMessage(getString(R.string.outbox_send_failed_fmt, error))
-                        .setPositiveButton(R.string.outbox_put) { _, _ ->
-                            queueInOutbox(getString(R.string.outbox_queued))
-                        }
-                        .setNegativeButton(R.string.compose_keep_editing, null)
-                        .show()
-                }
+                queueInOutbox()
             }
+            .create()
+        dialog.setOnDismissListener { if (sendConfirmation === dialog) sendConfirmation = null }
+        sendConfirmation = dialog
+        holdToRecord.cancel()
+        dialog.show()
+        // First OK after opening is safe. Directional movement is needed to Queue.
+        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+            isFocusableInTouchMode = true
+            requestFocus()
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) cancelContactLookup()
+        if (editorBusy) return true
         if (FlavorConfig.ATTACHMENTS && holdToRecord.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // The picker itself takes window focus, so only cancel lookups here.
+        if (!hasFocus) cancelContactLookup()
+        if (!hasFocus && FlavorConfig.ATTACHMENTS) holdToRecord.cancel()
+        if (hasFocus) continueContactPermission()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        continueContactPermission()
+    }
+
     override fun onPause() {
+        cancelContactLookup()
+        contactDialog?.dismiss()
+        contactDialog = null
+        sendConfirmation?.dismiss()
+        sendConfirmation = null
         holdToRecord.cancel()
+        autosave.removeCallbacks(saveRecovery)
+        writeRecovery()
         super.onPause()
     }
 
-    private fun attachRecording(file: File, mime: String, name: String) {
-        val size = file.length()
-        if (attached.sumOf { it.size } + size > MAX_TOTAL_BYTES) {
-            file.delete()
-            Toast.makeText(this, R.string.compose_too_big, Toast.LENGTH_LONG).show()
+    override fun onDestroy() {
+        draftSaveDialog?.dismiss()
+        draftSaveDialog = null
+        AccountRemoval.closeComposer(this)
+        if (claimedRecovery) journal.release(recoveryId, this)
+        // A launched acquisition owns and releases its lease even on cancellation.
+        if (ownershipJob == null) lease?.close()
+        autosave.removeCallbacks(saveRecovery)
+        super.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        // Save/queue completion can beat recreation. An empty bundle here
+        // would otherwise seed another editor after the durable terminal result.
+        if (closed) {
+            outState.putBoolean("composeEditorClosed", true)
+            super.onSaveInstanceState(outState)
             return
         }
-        attached.add(Attached(name, mime, file, size))
+        val waiting = waitingRecovery
+        if (waiting != null) putComposeRecoveryState(outState, waiting.token, waiting.checkpoint, waiting.required)
+        if (::recoveryId.isInitialized && ::bodyField.isInitialized) {
+            val needsRecovery = editorBusy || rejoinedRecovery || resumeCheckpoint != null ||
+                sharedCursor > 0 || formState() != startState
+            if (needsRecovery && !editorBusy) {
+                resumeCheckpoint = ComposerJournal.newKey()
+                writeRecovery(strict = true, force = true)
+            }
+            putComposeRecoveryState(outState, recoveryId, resumeCheckpoint, needsRecovery)
+            outState.putInt("focus", currentFocus?.id ?: View.NO_ID)
+            fields.forEach { outState.putIntArray("selection:${it.id}", intArrayOf(it.selectionStart, it.selectionEnd)) }
+            permissionContact?.let {
+                outState.putInt("contactPermissionField", it.fieldId)
+                outState.putString("contactPermissionState", it.fieldState)
+                outState.putString("contactPermissionTitle", it.title)
+                permissionContactResult?.let { granted -> outState.putBoolean("contactPermissionResult", granted) }
+            }
+        }
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        if (::bodyField.isInitialized) restoreSelection(savedInstanceState)
+    }
+
+    private fun restoreSelection(state: Bundle) {
+        val id = state.getInt("focus", View.NO_ID)
+        if (id != View.NO_ID) findViewById<View>(id)?.requestFocus()
+        fields.forEach { view ->
+            val saved = state.getIntArray("selection:${view.id}") ?: return@forEach
+            if (saved.size == 2 && saved.all { it >= 0 }) {
+                view.setSelection(saved[0].coerceAtMost(view.length()), saved[1].coerceAtMost(view.length()))
+            }
+        }
+    }
+
+    private fun scheduleRecovery() {
+        if (closed || savingDraft) return
+        autosave.removeCallbacks(saveRecovery)
+        autosave.postDelayed(saveRecovery, 350)
+    }
+
+    private fun writeRecovery(strict: Boolean = false, force: Boolean = false): CompletableDeferred<Boolean>? {
+        if (closed || editorBusy || !::bodyField.isInitialized) return null
+        val state = formState()
+        if (!force && state == lastJournalState) return null
+        lastJournalState = state
+        val saved = journal.enqueue(ComposerJournal.Edit(recoveryId, startState, snapshot(), sourceRevision,
+            sharedCursor, resumeCheckpoint), strict = strict)
+        lifecycleScope.launch {
+            if (saved.await()) {
+                journalFailureShown = false
+            } else {
+                if (lastJournalState == state) lastJournalState = ""
+                if (!closed && !isFinishing && !journalFailureShown) {
+                    journalFailureShown = true
+                    Toast.makeText(this@ComposeActivity, R.string.draft_recovery_failed, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        return saved
+    }
+
+    private fun acquireEditorAttachments() {
+        val pinned = lease ?: return
+        if (attached.none { it.file.isFile && !journal.owns(recoveryId, it.file) }) {
+            pinned.close()
+            lease = null
+            return
+        }
+        ownershipJob = lifecycleScope.launch {
+            val staged = mutableListOf<File>()
+            val originals = attached.toList()
+            try {
+                val clones = withContext(Dispatchers.IO) {
+                    var left = MAX_TOTAL_BYTES
+                    val job = coroutineContext
+                    originals.map { original ->
+                        if (!original.file.isFile || journal.owns(recoveryId, original.file)) {
+                            left = (left - original.size).coerceAtLeast(0)
+                            original
+                        } else {
+                            job.ensureActive()
+                            val owned = journal.copyAttachment(recoveryId, left, { original.file.inputStream() }) {
+                                job.ensureActive()
+                            }
+                            staged.add(owned)
+                            val length = owned.length()
+                            check(length == original.size)
+                            left -= length
+                            original.copy(file = owned)
+                        }
+                    }
+                }
+                val pristine = formState() == startState
+                attached.clear()
+                attached.addAll(clones)
+                val previousBaseline = startState
+                if (pristine) startState = formState()
+                if (writeRecovery(strict = true, force = true)?.await() == false) {
+                    attached.clear()
+                    attached.addAll(originals)
+                    startState = previousBaseline
+                    lastJournalState = ""
+                }
+                refreshAttachedLabel()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (!closed && !isFinishing)
+                    Toast.makeText(this@ComposeActivity, R.string.compose_attachment_copy_failed, Toast.LENGTH_LONG).show()
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    staged.forEach { journal.finishStage(recoveryId, it) }
+                    pinned.close()
+                }
+                lease = null
+                ownershipJob = null
+            }
+        }
+    }
+
+    private fun reportTextLimit() {
+        Toast.makeText(this, R.string.compose_text_limit, Toast.LENGTH_LONG).show()
+    }
+
+    private fun textBudgetFilter(max: Int) = InputFilter { source, start, end, dest, from, to ->
+        val expected = dest.length - (to - from) + end - start
+        val fits = if (expected > max) false else if (expected <= max / 3) true else {
+            val proposed = buildString(expected) {
+                append(dest, 0, from)
+                append(source, start, end)
+                append(dest, to, dest.length)
+            }
+            proposed.toByteArray(Charsets.UTF_8).size <= max
+        }
+        // A legacy oversized editor can always remove text without silently dropping it.
+        if (fits || end == start) null else {
+            reportTextLimit()
+            dest.subSequence(from, to)
+        }
+    }
+
+    private fun canSendCurrentDraft(): Boolean {
+        if (closed || editorBusy) return false
+        if (attached.size > MailPartLimits.MAX_DRAFT_ATTACHMENTS) {
+            Toast.makeText(this, getString(R.string.compose_remove_excess_attachments_fmt,
+                MailPartLimits.MAX_DRAFT_ATTACHMENTS), Toast.LENGTH_LONG).show()
+            return false
+        }
+        if (importJob?.isActive == true || ownershipJob?.isActive == true) {
+            Toast.makeText(this, R.string.compose_importing, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        if (!PendingTextBudget.accepts(snapshot())) {
+            reportTextLimit()
+            return false
+        }
+        if (attached.any { !it.file.isFile || !it.file.canRead() || it.file.length() != it.size }) {
+            Toast.makeText(this, R.string.compose_missing_attachment, Toast.LENGTH_LONG).show()
+            return false
+        }
+        return true
+    }
+
+    private fun closeComposer() {
+        closed = true
+        holdToRecord.cancel()
+        autosave.removeCallbacks(saveRecovery)
+        importJob?.cancel()
+        ownershipJob?.cancel()
+        journal.retire(recoveryId)
+        finish()
+    }
+
+    private fun attachRecording(file: File, mime: String, name: String) {
+        if (closed || editorBusy || importJob?.isActive == true || ownershipJob?.isActive == true) {
+            lifecycleScope.launch(Dispatchers.IO) { file.delete() }
+            return
+        }
+        if (!MailPartLimits.canAddAttachment(attached.size)) {
+            lifecycleScope.launch(Dispatchers.IO) { file.delete() }
+            reportSkippedAttachments(1)
+            return
+        }
+        val budget = MAX_TOTAL_BYTES - attached.sumOf { it.size }
+        importJob = lifecycleScope.launch {
+            var staged: File? = null
+            try {
+                val item = withContext(Dispatchers.IO) {
+                    val size = file.length()
+                    val owner = coroutineContext
+                    val dest = journal.copyAttachment(recoveryId, budget, { file.inputStream() }) { owner.ensureActive() }
+                    staged = dest
+                    check(dest.length() == size)
+                    Attached(AttachmentMetadata.name(name), AttachmentMetadata.type(mime), dest, size)
+                }
+                if (keepAttachment(item)) Toast.makeText(this@ComposeActivity,
+                    getString(R.string.hold_rec_attached_fmt, item.name), Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: ComposerJournal.TooLarge) {
+                Toast.makeText(this@ComposeActivity, R.string.compose_too_big, Toast.LENGTH_LONG).show()
+            } catch (_: ComposerJournal.StorageFull) {
+                Toast.makeText(this@ComposeActivity, R.string.compose_attachment_storage_full, Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(this@ComposeActivity, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show()
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    staged?.let { journal.finishStage(recoveryId, it) }
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    /** Do not show the part or advance an incoming share until its reference is durable. */
+    private suspend fun keepAttachment(item: Attached, cursorAfter: Int = sharedCursor): Boolean {
+        if (closed || isFinishing) return false
+        val prior = sharedCursor
+        attached.add(item)
+        sharedCursor = cursorAfter
+        val committed = withContext(NonCancellable) {
+            writeRecovery(strict = true, force = true)?.await() == true
+        }
+        if (!committed) {
+            attached.remove(item)
+            sharedCursor = prior
+            lastJournalState = ""
+            return false
+        }
         refreshAttachedLabel()
-        Toast.makeText(this, getString(R.string.hold_rec_attached_fmt, name), Toast.LENGTH_SHORT).show()
+        return true
     }
 
     // ---- Drafts and Outbox ----
 
-    private fun formState(): String = listOf(
-        toField.text, ccField.text, subjectField.text, bodyField.text,
-        attached.joinToString("|") { it.file.path }
-    ).joinToString("\u0000")
+    private fun formState(): String =
+        editorFingerprint(fields.map { it.text.toString() } + attached.map { it.file.path })
 
-    /** The form as a pending mail; attachments copied where they will last. */
-    private fun currentPending(): MailDb.Pending {
-        val files = attached.map {
-            val kept = PendingMail.keep(this, it.file)
-            MailDb.PendingFile(kept.path, it.name, it.mime)
+    private fun editorFingerprint(values: List<String>): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        values.forEach {
+            val bytes = it.toByteArray(Charsets.UTF_8)
+            digest.update(bytes.size.toString().toByteArray(Charsets.US_ASCII))
+            digest.update(0.toByte())
+            digest.update(bytes)
         }
-        return MailDb.Pending(
-            id = draft?.id ?: 0,
-            accountId = account.id,
-            to = toField.text.toString().trim(),
-            cc = ccField.text.toString().trim(),
-            subject = subjectField.text.toString(),
-            body = bodyField.text.toString(),
-            inReplyTo = inReplyTo,
-            refs = references,
-            files = files,
-            serverUid = draft?.serverUid ?: -1,
-            serverFolder = draft?.serverFolder ?: ""
-        )
+        return digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 255) }
     }
+
+    private fun snapshot(): MailDb.Pending = MailDb.Pending(
+        id = sourceDraftId, accountId = account.id,
+        to = toField.text.toString().trim(), cc = ccField.text.toString().trim(),
+        subject = subjectField.text.toString(), body = bodyField.text.toString(),
+        inReplyTo = inReplyTo, refs = references,
+        files = attached.map { MailDb.PendingFile(it.file.path, it.name, it.mime) },
+        serverUid = draft?.serverUid ?: -1, serverFolder = draft?.serverFolder ?: "",
+        serverUidValidity = draft?.serverUidValidity ?: 0
+    )
 
     private fun saveDraft() {
-        val p = runCatching { currentPending() }.getOrElse {
-            Toast.makeText(this, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show(); return
+        if (closed || editorBusy || importJob?.isActive == true || ownershipJob?.isActive == true) return
+        holdToRecord.cancel()
+        autosave.removeCallbacks(saveRecovery)
+        val pending = snapshot()
+        if (!PendingTextBudget.accepts(pending)) {
+            reportTextLimit()
+            return
         }
-        val db = MailDb.get(this)
-        // Files the old version had and this one dropped.
-        draft?.files?.filter { old -> p.files.none { it.path == old.path } }?.forEach { File(it.path).delete() }
-        val id = db.savePending(PendingMail.DRAFTS, p)
-        PendingMail.syncDraft(this, id)
-        Toast.makeText(this, R.string.draft_saved, Toast.LENGTH_SHORT).show()
-        finish()
+        resumeCheckpoint = ComposerJournal.newKey()
+        val edit = ComposerJournal.Edit(recoveryId, startState, pending, sourceRevision, sharedCursor, resumeCheckpoint)
+        observeDraftSave(ComposerDraftSave.start(applicationContext, edit, attached.map { it.size },
+            draft.takeIf { originalDraftMatches }))
     }
 
-    private fun queueInOutbox(message: String) {
-        val p = runCatching { currentPending() }.getOrElse {
-            Toast.makeText(this, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show(); return
+    private fun observeDraftSave(operation: ComposerDraftSave.Operation) {
+        val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
+            findViewById(R.id.sendButton), findViewById(R.id.attachButton),
+            findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
+        val enabled = controls.map { it.isEnabled }
+        savingDraft = true
+        controls.forEach { it.isEnabled = false }
+        // Visible even when Back was pressed while the bottom of a long message was in view.
+        draftSaveDialog = AlertDialog.Builder(this)
+            .setMessage(R.string.draft_saving_local)
+            .setCancelable(false)
+            .show()
+        lifecycleScope.launch {
+            val result = operation.result.await()
+            draftSaveDialog?.dismiss()
+            draftSaveDialog = null
+            savingDraft = false
+            when (result) {
+                is ComposerDraftSave.Outcome.Saved -> {
+                    Toast.makeText(this@ComposeActivity,
+                        if (result.separately) R.string.draft_saved_separately else R.string.draft_saved,
+                        Toast.LENGTH_LONG).show()
+                    // The worker has already retired the journal off the UI thread.
+                    closed = true
+                    finish()
+                }
+                else -> {
+                    controls.zip(enabled).forEach { (view, wasEnabled) -> view.isEnabled = wasEnabled }
+                    Toast.makeText(this@ComposeActivity, when (result) {
+                        ComposerDraftSave.Outcome.MissingAttachment -> R.string.compose_missing_attachment
+                        ComposerDraftSave.Outcome.TooLarge -> R.string.compose_too_big
+                        else -> R.string.draft_recovery_failed
+                    }, Toast.LENGTH_LONG).show()
+                }
+            }
         }
-        val db = MailDb.get(this)
-        db.savePending(PendingMail.OUTBOX, p.copy(id = 0, serverUid = -1, serverFolder = "", attempts = 0, lastError = ""))
-        draft?.let { d ->
-            // The outbox row now owns the files; drop only the draft row and its server copy.
-            draft?.files?.filter { old -> p.files.none { it.path == old.path } }?.forEach { File(it.path).delete() }
-            db.deletePending(PendingMail.DRAFTS, d.id)
-            PendingMail.deleteServerDraft(this, d.accountId, d.serverFolder, d.serverUid)
+    }
+
+    private var queueing = false
+
+    private fun queueInOutbox() {
+        val message = snapshot()
+        val token = recoveryId
+        val freeze = journal.beginQueueFreeze(token, this) ?: return
+        val expected = draft.takeIf { originalDraftMatches }
+        resumeCheckpoint = ComposerJournal.newKey()
+        val recovery = ComposerJournal.Edit(token, startState, message, sourceRevision, sharedCursor, resumeCheckpoint)
+        val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
+            findViewById(R.id.sendButton), findViewById(R.id.attachButton),
+            findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
+        holdToRecord.cancel()
+        val enabled = controls.map { it.isEnabled }
+        queueing = true
+        controls.forEach { it.isEnabled = false }
+        val ctx = applicationContext
+        lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val result = withContext(Dispatchers.IO + NonCancellable) {
+                val copied = mutableListOf<MailDb.PendingFile>()
+                var queued = false
+                try {
+                    ComposerJournal(ctx).awaitWrites()
+                    ComposerJournal(ctx).put(recovery)
+                    MailDb.get(ctx).validateDraftForSend(message, expected)
+                    MailPartLimits.requireOutgoingCount(message.files.size)
+                    var bytes = 0L
+                    for (entry in message.files) {
+                        val file = PendingMail.freezeAttachment(ctx, File(entry.path))
+                        copied.add(entry.copy(path = file.path))
+                        bytes += file.length()
+                        check(bytes <= MAX_TOTAL_BYTES)
+                    }
+                    val record = PendingMail.queue(ctx,
+                        message.copy(files = copied), token, expected, expectedRoute = SmtpRoute.from(account))
+                    queued = true
+                    record.replaced?.let { old -> runCatching {
+                        PendingMail.deleteFiles(ctx, old)
+                        PendingMail.deleteServerDraft(ctx, old.accountId, old.serverFolder, old.serverUid, old.serverUidValidity)
+                    } }
+                    null
+                } catch (e: Exception) {
+                    runCatching { PendingMail.deleteFiles(ctx, message.copy(files = copied)) }
+                    e
+                } finally {
+                    journal.finishQueueFreeze(token, freeze, queued)
+                }
+            }
+            queueing = false
+            if (result == null) {
+                val status = if (PendingMail.isOnline(ctx)) R.string.outbox_queued else R.string.outbox_queued_offline
+                Toast.makeText(this@ComposeActivity, status, Toast.LENGTH_LONG).show()
+                closeComposer()
+            } else {
+                controls.zip(enabled).forEach { (view, wasEnabled) -> view.isEnabled = wasEnabled }
+                if (result is MailDb.StaleDraft) {
+                    staleSend = true
+                    originalDraftMatches = false
+                    if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || isFinishing) {
+                        Toast.makeText(this@ComposeActivity, R.string.stale_send_detail, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    val conflict = AlertDialog.Builder(this@ComposeActivity)
+                        .setTitle(R.string.stale_send_title)
+                        .setMessage(R.string.stale_send_detail)
+                        .setPositiveButton(R.string.draft_save) { _, _ -> saveDraft() }
+                        .setNegativeButton(R.string.compose_keep_editing, null)
+                        .show()
+                    conflict.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                        isFocusableInTouchMode = true
+                        requestFocus()
+                    }
+                } else {
+                    Toast.makeText(this@ComposeActivity, R.string.outbox_queue_failed, Toast.LENGTH_LONG).show()
+                }
+            }
         }
-        PendingMail.kickOutbox(this)
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-        finish()
     }
 
     @Deprecated("Back on the keypad")
     override fun onBackPressed() {
+        if (editorBusy) return
+        if (!::bodyField.isInitialized) { finish(); return }
+        if (ownershipJob?.isActive == true) {
+            Toast.makeText(this, R.string.compose_importing, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (importJob?.isActive == true) {
+            importJob?.cancel()
+            Toast.makeText(this, R.string.compose_import_cancelled, Toast.LENGTH_SHORT).show()
+            return
+        }
         val empty = toField.text.isBlank() && ccField.text.isBlank() && subjectField.text.isBlank() &&
             bodyField.text.isBlank() && attached.isEmpty()
-        if (formState() == startState || (empty && draft == null)) {
-            @Suppress("DEPRECATION") super.onBackPressed()
+        if (!staleSend && (sourceDraftId == 0L || originalDraftMatches) &&
+            (formState() == startState || (empty && draft == null))) {
+            closeComposer()
             return
         }
         AlertDialog.Builder(this)
@@ -306,96 +920,218 @@ class ComposeActivity : SoftKeyActivity() {
                     getString(R.string.compose_keep_editing)
                 )
             ) { _, which ->
+                if (editorBusy) return@setItems
                 when (which) {
                     0 -> saveDraft()
-                    1 -> finish()
+                    1 -> closeComposer()
                 }
             }
             .show()
     }
 
-    /** Phone contacts -> T9 picker -> append "Name <addr>" to the field. */
-    private fun pickContact(field: EditText, title: String) {
-        if (!ContactEmails.hasPermission(this)) {
-            requestPermissions(arrayOf(android.Manifest.permission.READ_CONTACTS), 73)
+    private fun cancelContactLookup() {
+        contactRequest = null
+        contactLookupJob?.cancel()
+        contactLookupJob = null
+    }
+
+    private fun canUseContactPicker() = !closed && !isFinishing && !isDestroyed &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        !editorBusy && sendConfirmation == null && draftSaveDialog == null && importJob?.isActive != true
+
+    private fun continueContactPermission() {
+        val pending = permissionContact ?: return
+        val granted = permissionContactResult ?: return
+        if (!hasWindowFocus() || !::bodyField.isInitialized || !canUseContactPicker()) return
+        permissionContact = null
+        permissionContactResult = null
+        val field = findViewById<EditText>(pending.fieldId) ?: return
+        if (!field.isEnabled || editorFingerprint(listOf(field.text.toString())) != pending.fieldState) return
+        if (granted && ContactEmails.hasPermission(this)) {
+            pickContact(field, pending.title)
+        } else if (shouldShowRequestPermissionRationale(android.Manifest.permission.READ_CONTACTS)) {
             Toast.makeText(this, R.string.contacts_need_permission, Toast.LENGTH_LONG).show()
+        } else {
+            val dialog = AlertDialog.Builder(this)
+                .setMessage(R.string.contacts_permission_settings)
+                .setPositiveButton(R.string.contacts_permission_open_settings) { _, _ ->
+                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null))) }
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+            dialog.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                isFocusableInTouchMode = true
+                requestFocus()
+            }
+        }
+    }
+
+    /** The exact field and unedited recipient list are bound to this request. */
+    private fun pickContact(field: EditText, title: String) {
+        if (!canUseContactPicker() || contactDialog != null || !hasWindowFocus()) return
+        cancelContactLookup()
+        if (!ContactEmails.hasPermission(this)) {
+            if (permissionContact != null) return
+            permissionContact = ContactPermissionRequest(field.id, editorFingerprint(listOf(field.text.toString())), title)
+            permissionContactResult = null
+            contactPermission.launch(android.Manifest.permission.READ_CONTACTS)
             return
         }
-        lifecycleScope.launch {
-            val all = withContext(Dispatchers.IO) { ContactEmails.all(this@ComposeActivity) }
-            if (all.isEmpty()) {
-                Toast.makeText(this@ComposeActivity, R.string.contacts_none, Toast.LENGTH_LONG).show()
-                return@launch
+        val request = ContactRequest(field, field.text.toString())
+        contactRequest = request
+        contactLookupJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val entries = loadContactEmails()
+                if (contactRequest !== request || !canUseContactPicker() || !hasWindowFocus() ||
+                    !request.field.isEnabled || request.field.text.toString() != request.text ||
+                    !ContactEmails.hasPermission(this@ComposeActivity)) return@launch
+                // Disarm the lookup BEFORE showing a separate window. Its normal
+                // focus transition must not cancel the dialog we just opened.
+                contactRequest = null
+                contactLookupJob = null
+                if (entries.isEmpty()) {
+                    Toast.makeText(this@ComposeActivity, R.string.contacts_none, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                lateinit var dialog: AlertDialog
+                dialog = ContactPickerDialog.create(this@ComposeActivity, title, entries) { entry ->
+                    if (contactDialog !== dialog || !dialog.isShowing ||
+                        dialog.window?.decorView?.hasWindowFocus() != true ||
+                        !canUseContactPicker() || !request.field.isEnabled ||
+                        !ContactEmails.hasPermission(this@ComposeActivity) ||
+                        request.field.text.toString() != request.text) return@create
+                    val address = runCatching {
+                        InternetAddress(entry.email, true).apply {
+                            require(!isGroup && address.none { it == '\r' || it == '\n' })
+                            validate()
+                            if (entry.name.isNotBlank() && entry.name != entry.email) {
+                                setPersonal(entry.name.replace(Regex("[\r\n]"), " "), "UTF-8")
+                            }
+                        }.toUnicodeString()
+                    }.getOrElse {
+                        Toast.makeText(this@ComposeActivity, R.string.outbox_invalid_recipient,
+                            Toast.LENGTH_SHORT).show()
+                        return@create
+                    }
+                    val recipients = request.text.trim().trimEnd(',')
+                    val next = if (recipients.isEmpty()) "$address, " else "$recipients, $address, "
+                    request.field.setText(next)
+                    request.field.setSelection(next.length)
+                    request.field.requestFocus()
+                }
+                contactDialog = dialog
+                dialog.setOnDismissListener { if (contactDialog === dialog) contactDialog = null }
+                dialog.show()
+            } finally {
+                if (contactRequest === request) {
+                    contactRequest = null
+                    contactLookupJob = null
+                }
             }
-            ContactPickerDialog.show(this@ComposeActivity, title, all) { e ->
-                val addr = if (e.name.isBlank() || e.name == e.email) e.email
-                else "\"" + e.name.replace("\"", "") + "\" <" + e.email + ">"
-                val cur = field.text.toString().trim().trimEnd(',')
-                val next = if (cur.isEmpty()) "$addr, " else "$cur, $addr, "
-                field.setText(next)
-                field.setSelection(next.length)
-                field.requestFocus()
-            }
+        }
+        contactLookupJob?.start()
+    }
+
+    private fun handleShareIntent() {
+        if (intent.action != Intent.ACTION_SEND) return
+        val skipped = intent.getIntExtra(EXTRA_SHARE_FILES_SKIPPED, 0).coerceAtLeast(0)
+        val clip = intent.clipData
+        if (clip == null) reportSkippedAttachments(skipped) else {
+            val inspect = minOf(clip.itemCount, MailPartLimits.MAX_FILES_PER_PICK)
+            if (sharedCursor < inspect) importUris((0 until inspect).mapNotNull { clip.getItemAt(it).uri },
+                skipped + clip.itemCount - inspect, shared = true)
         }
     }
 
-    /** Arriving via "Share" from a file manager (Plus/Pro only — the intent
-     *  filter exists only in those flavors' manifests). */
-    private fun handleShareIntent(bodyField: EditText) {
-        when (intent.action) {
-            Intent.ACTION_SEND -> {
-                intent.getStringExtra(Intent.EXTRA_TEXT)?.let {
-                    if (bodyField.text.isNullOrBlank()) bodyField.setText(it)
-                }
-                @Suppress("DEPRECATION")
-                (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)?.let { importUri(it) }
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                @Suppress("DEPRECATION")
-                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-                    ?.forEach { importUri(it) }
-            }
-        }
-        refreshAttachedLabel()
+    private fun importClip(clip: ClipData, skipped: Int = 0) {
+        val inspect = minOf(clip.itemCount, MailPartLimits.MAX_FILES_PER_PICK)
+        importUris((0 until inspect).mapNotNull { clip.getItemAt(it).uri },
+            skipped + (clip.itemCount - inspect))
     }
 
-    /** Copy the picked/shared file into our cache immediately so URI
-     *  permissions can't expire before send. */
-    private fun importUri(uri: Uri) {
-        if (!FlavorConfig.ATTACHMENTS) return
-        runCatching {
-            var name = "file"
-            var size = -1L
-            contentResolver.query(uri, null, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val si = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (ni >= 0) name = c.getString(ni) ?: name
-                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+    private fun reportSkippedAttachments(skipped: Int) {
+        if (skipped <= 0 || closed || isFinishing) return
+        val message = resources.getQuantityString(R.plurals.compose_files_skipped, skipped, skipped,
+            MailPartLimits.MAX_FILES_PER_PICK, MailPartLimits.MAX_DRAFT_ATTACHMENTS)
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun importUris(uris: List<Uri>, alreadySkipped: Int = 0, shared: Boolean = false) {
+        if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true ||
+            ownershipJob?.isActive == true) return
+        val candidates = uris.distinct().filter { it.scheme == "content" }
+        val offset = if (shared) sharedCursor else 0
+        val safe = candidates.take(MailPartLimits.MAX_FILES_PER_PICK).drop(offset)
+        var skipped = alreadySkipped + (candidates.size - MailPartLimits.MAX_FILES_PER_PICK).coerceAtLeast(0)
+        if (safe.isEmpty()) { reportSkippedAttachments(skipped); return }
+        if (!shared && !MailPartLimits.canAddAttachment(attached.size)) {
+            reportSkippedAttachments(skipped + safe.size)
+            return
+        }
+        importJob = lifecycleScope.launch {
+            suspend fun advance(next: Int): Boolean {
+                if (!shared) return true
+                val prior = sharedCursor
+                sharedCursor = next
+                val saved = withContext(NonCancellable) { writeRecovery(strict = true, force = true)?.await() == true }
+                if (!saved) {
+                    sharedCursor = prior
+                    lastJournalState = ""
+                }
+                return saved
+            }
+
+            for ((index, uri) in safe.withIndex()) {
+                if (!MailPartLimits.canAddAttachment(attached.size)) {
+                    skipped += safe.size - index
+                    advance(offset + safe.size)
+                    break
+                }
+                val budget = MAX_TOTAL_BYTES - attached.sumOf { it.size }
+                val next = if (shared) offset + index + 1 else sharedCursor
+                var staged: File? = null
+                try {
+                    val imported = withContext(Dispatchers.IO) {
+                        val scope = coroutineContext
+                        val name = AttachmentMetadata.name(contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+                            null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null })
+                        val mime = AttachmentMetadata.type(contentResolver.getType(uri))
+                        val dest = journal.copyAttachment(recoveryId, budget,
+                            { checkNotNull(contentResolver.openInputStream(uri)) }) { scope.ensureActive() }
+                        staged = dest
+                        Attached(name, mime, dest, dest.length())
+                    }
+                    if (!keepAttachment(imported, next)) break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: ComposerJournal.TooLarge) {
+                    Toast.makeText(this@ComposeActivity, R.string.compose_too_big, Toast.LENGTH_LONG).show()
+                    if (!advance(next)) break
+                } catch (_: ComposerJournal.StorageFull) {
+                    Toast.makeText(this@ComposeActivity, R.string.compose_attachment_storage_full, Toast.LENGTH_LONG).show()
+                    break
+                } catch (_: Exception) {
+                    Toast.makeText(this@ComposeActivity, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show()
+                    if (!advance(next)) break
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        staged?.let { journal.finishStage(recoveryId, it) }
+                    }
                 }
             }
-            val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-            val dest = File(cacheDir, "compose/${System.currentTimeMillis()}_${AttachmentOps.sanitize(name)}")
-            dest.parentFile?.mkdirs()
-            contentResolver.openInputStream(uri).use { input ->
-                dest.outputStream().use { output -> input!!.copyTo(output) }
-            }
-            val actualSize = if (size >= 0) size else dest.length()
-            val total = attached.sumOf { it.size } + actualSize
-            if (total > MAX_TOTAL_BYTES) {
-                dest.delete()
-                Toast.makeText(this, R.string.compose_too_big, Toast.LENGTH_LONG).show()
-            } else {
-                attached.add(Attached(name, mime, dest, actualSize))
-            }
-        }.onFailure {
-            Toast.makeText(this, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show()
+            reportSkippedAttachments(skipped)
         }
     }
 
     /** Pick where to pick from: the system picker, or any installed file app. */
     private fun attachSourceDialog() {
-        if (!FlavorConfig.ATTACHMENTS) return
+        if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true ||
+            ownershipJob?.isActive == true) return
+        if (!MailPartLimits.canAddAttachment(attached.size)) {
+            Toast.makeText(this, getString(R.string.compose_attachment_limit_fmt,
+                MailPartLimits.MAX_DRAFT_ATTACHMENTS), Toast.LENGTH_LONG).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.attach_source_title)
             .setItems(
@@ -405,7 +1141,13 @@ class ComposeActivity : SoftKeyActivity() {
                 )
             ) { _, which ->
                 when (which) {
-                    0 -> picker.launch(arrayOf("*/*"))
+                    0 -> try {
+                        launchSystemAttachmentPicker()
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(this, R.string.compose_system_picker_failed, Toast.LENGTH_SHORT).show()
+                    } catch (_: SecurityException) {
+                        Toast.makeText(this, R.string.compose_system_picker_failed, Toast.LENGTH_SHORT).show()
+                    }
                     1 -> {
                         val get = Intent(Intent.ACTION_GET_CONTENT).apply {
                             type = "*/*"
@@ -435,21 +1177,30 @@ class ComposeActivity : SoftKeyActivity() {
         attachedLabel.text = getString(
             R.string.compose_attached_fmt,
             attached.size,
-            attached.joinToString(", ") { it.name }
+            attached.joinToString(", ") { if (it.file.isFile) it.name else getString(R.string.compose_attachment_missing_fmt, it.name) }
         )
     }
 
     private fun removeDialog() {
-        if (attached.isEmpty()) return
-        val names = attached.map { "${it.name} (${AttachmentOps.sizeLabel(it.size.toInt())})" }.toTypedArray()
+        if (closed || editorBusy || attached.isEmpty() || importJob?.isActive == true ||
+            ownershipJob?.isActive == true) return
+        val names = attached.map { "${it.name} (${com.shomer.email.attach.AttachmentOps.sizeLabel(it.size.toInt())})" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.compose_remove_title)
             .setItems(names) { _, which ->
-                attached[which].file.delete()
+                if (closed || editorBusy || importJob?.isActive == true || ownershipJob?.isActive == true ||
+                    which !in attached.indices) return@setItems
                 attached.removeAt(which)
+                // The serialized journal reclaims private copies only after this removal
+                // is durable. It can never unlink a saved draft's independent files.
                 refreshAttachedLabel()
+                writeRecovery(strict = true)
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 }
+
+/** A resumed edit uses its journal; a fresh reviewed admission must retain the selected revision. */
+internal fun reviewedDraftAdmission(expected: Long?, observed: Long?, recovered: Boolean): Boolean =
+    recovered || expected == null || observed == expected

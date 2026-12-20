@@ -19,7 +19,7 @@
         android:layout_width="match_parent" android:layout_height="wrap_content"
         android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingBottom="2dp"
         android:textSize="11sp" android:alpha="0.7"
-        android:focusable="true" android:clickable="true"
+        android:focusable="false" android:clickable="false"
         android:background="@drawable/focus_bg" />
 
     <!-- Attachments and (Pro) images live at the TOP — no scrolling to the bottom. -->
@@ -54,7 +54,7 @@
             android:text="@string/read_forward" />
         <Button android:id="@+id/deleteButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-            android:text="@string/read_delete" />
+            android:text="@string/select_actions" />
         <Button android:id="@+id/prevButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
             android:text="@string/read_prev" />

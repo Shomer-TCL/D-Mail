@@ -6,6 +6,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import androidx.core.view.doOnNextLayout
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.roundToInt
@@ -26,47 +27,55 @@ fun isOk(keyCode: Int) = keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == K
  * never clicks.
  */
 class OkHold {
-    private var pressed = false
-    private var held = false
+    private data class Target(val view: View, val rowId: Long?)
+    private data class Press(val target: Target, val key: Int, val downTime: Long, val device: Int,
+                             var consumed: Boolean = false)
+    private var press: Press? = null
 
-    fun handle(event: KeyEvent, focused: View?): Boolean {
-        if (!isOk(event.keyCode)) {
-            return false
+    fun reset() { press = null }
+
+    fun handle(event: KeyEvent, focused: View?, rowId: Long? = null, allowed: Boolean = true): Boolean {
+        if (!isOk(event.keyCode)) return false
+        if (!allowed) {
+            // A still-focused RecyclerView holder can be between snapshots.
+            // Consume the event rather than leaving a stale click to View.
+            reset()
+            return true
         }
+        val target = focused?.takeIf {
+            it !is EditText && it.isAttachedToWindow && it.isEnabled && (it.isClickable || it.isLongClickable)
+        }?.let { Target(it, rowId) }
 
-        val handles = focused != null && focused !is EditText && focused.isEnabled && (focused.isClickable || focused.isLongClickable)
-        if (!handles) {
-            if (event.action == KeyEvent.ACTION_UP) {
-                pressed = false
-                held = false
-            }
-            return false
-        }
-
-        when (event.action) {
+        return when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 if (event.repeatCount == 0) {
-                    pressed = true
-                    held = false
-                } else if (pressed && !held) {
-                    held = true
-                    focused!!.performLongClick()
+                    press = target?.takeUnless { event.isCanceled }
+                        ?.let { Press(it, event.keyCode, event.downTime, event.deviceId) }
+                    target != null
+                } else {
+                    val p = press ?: return target != null
+                    if (!p.consumed && p.target == target && p.key == event.keyCode &&
+                        p.downTime == event.downTime && p.device == event.deviceId && !event.isCanceled
+                    ) {
+                        p.consumed = true
+                        p.target.view.performLongClick()
+                    } else if (p.target != target || event.isCanceled) p.consumed = true
+                    true
                 }
-                return true
             }
-
             KeyEvent.ACTION_UP -> {
-                val click = pressed && !held && !event.isCanceled
-                pressed = false
-                held = false
-                if (click) {
-                    focused!!.performClick()
-                }
-                return true
+                val p = press
+                press = null
+                if (p != null && !p.consumed && p.target == target &&
+                    p.key == event.keyCode && p.downTime == event.downTime && p.device == event.deviceId &&
+                    !event.isCanceled
+                ) p.target.view.performClick()
+                p != null || target != null
             }
+            else -> false
         }
-        return false
     }
+
 }
 
 /**
@@ -75,7 +84,7 @@ class OkHold {
  * and nothing creeps. A row not laid out yet is scrolled in at the edge it comes from, then focused. Returns false
  * for other keys, at either end and when no row has the focus, so the platform moves on to the buttons around the list.
  */
-fun RecyclerView.stepRow(event: KeyEvent): Boolean {
+fun RecyclerView.stepRow(event: KeyEvent, relevant: () -> Boolean = { true }): Boolean {
     val delta = when (event.keyCode) {
         KeyEvent.KEYCODE_DPAD_UP -> -1
         KeyEvent.KEYCODE_DPAD_DOWN -> 1
@@ -107,9 +116,21 @@ fun RecyclerView.stepRow(event: KeyEvent): Boolean {
 
     // offsets are measured from the top padding
     val offset = if (delta < 0) 0 else (bottom - top - focusedRow.height).coerceAtLeast(0)
+    val startAdapter = adapter ?: return false
+    val oldId = startAdapter.getItemId(current)
+    val targetId = startAdapter.getItemId(target)
+    val oldFocus = findFocus()
+    doOnNextLayout {
+        if (!hasWindowFocus() || !isAttachedToWindow || adapter !== startAdapter || !relevant()) return@doOnNextLayout
+        val focused = findFocus()
+        if (focused != null && (focused !== oldFocus ||
+                (startAdapter.hasStableIds() && findContainingViewHolder(focused)?.itemId != oldId))
+        ) return@doOnNextLayout
+        val holder = if (startAdapter.hasStableIds()) findViewHolderForItemId(targetId)
+            else findViewHolderForAdapterPosition(target)
+        holder?.takeIf { it.bindingAdapterPosition != RecyclerView.NO_POSITION }?.itemView?.requestFocus()
+    }
     manager.scrollToPositionWithOffset(target, offset)
-    // runs after the layout the scroll asked for
-    post { findViewHolderForAdapterPosition(target)?.itemView?.requestFocus() }
     return true
 }
 
@@ -132,10 +153,7 @@ fun ViewGroup.pageStep(event: KeyEvent): Boolean {
     val direction = if (up) View.FOCUS_UP else View.FOCUS_DOWN
     val focused = findFocus()?.takeIf { it !== this }
     val next = FocusFinder.getInstance().findNextFocus(this, focused, direction)?.takeIf { it !== this }
-    if (next != null && gapTo(next, up) <= step) {
-        next.requestFocus(direction)
-        return true
-    }
+    if (next != null && gapTo(next, up) <= step && next.requestFocus(direction)) return true
 
     val before = scrollY
     scrollBy(0, if (up) -step else step)

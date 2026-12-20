@@ -65,17 +65,51 @@ class FlipSoftKeysTest {
         val l = a.findViewById<TextView>(R.id.softLeftLabel)
         val r = a.findViewById<TextView>(R.id.softRightLabel)
         assertEquals("Press this key", l.text.toString())
-        a.onKeyDown(KeyEvent.KEYCODE_F1, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F1))
+        fun press(code: Int, time: Long, cancel: Boolean = false) {
+            a.onKeyDown(code, KeyEvent(time, time, KeyEvent.ACTION_DOWN, code, 0))
+            a.onKeyDown(code, KeyEvent(time, time + 500, KeyEvent.ACTION_DOWN, code, 1))
+            assertTrue(!a.isFinishing)
+            val up = KeyEvent(time, time + 510, KeyEvent.ACTION_UP, code, 0)
+            a.onKeyUp(code, if (cancel) KeyEvent.changeFlags(up, KeyEvent.FLAG_CANCELED) else up)
+        }
+        press(KeyEvent.KEYCODE_F1, 100, cancel = true)
+        assertEquals("Press this key", l.text.toString())
+        press(KeyEvent.KEYCODE_F1, 700)
         assertEquals("Press this key", r.text.toString())
-        a.onKeyDown(KeyEvent.KEYCODE_F2, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F2))
+        press(KeyEvent.KEYCODE_F2, 1300)
         assertEquals("Retry", l.text.toString())
         assertEquals("Save", r.text.toString())
-        a.onKeyDown(KeyEvent.KEYCODE_F1, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F1))
+        assertTrue(!a.isFinishing)
+        press(KeyEvent.KEYCODE_F1, 1900)
         assertEquals("Press this key", l.text.toString())
-        a.onKeyDown(KeyEvent.KEYCODE_F1, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F1))
-        a.onKeyDown(KeyEvent.KEYCODE_F2, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F2))
-        a.onKeyDown(KeyEvent.KEYCODE_F2, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F2))
+        press(KeyEvent.KEYCODE_F1, 2500)
+        press(KeyEvent.KEYCODE_F2, 3100)
+        press(KeyEvent.KEYCODE_F2, 3700)
         assertTrue(a.isFinishing)
         assertEquals(KeyEvent.KEYCODE_F1 to KeyEvent.KEYCODE_F2, SoftKeys.customCodes(a))
+    }
+    @Test fun olderSameCodeUpDoesNotDisarmTheFreshCapture() {
+        val a = Robolectric.buildActivity(SoftKeyLearnActivity::class.java).setup().get()
+        val code = KeyEvent.KEYCODE_F1
+        val right = a.findViewById<TextView>(R.id.softRightLabel)
+        a.onKeyDown(code, KeyEvent(100L, 100L, KeyEvent.ACTION_DOWN, code, 0))
+        a.onKeyDown(code, KeyEvent(200L, 200L, KeyEvent.ACTION_DOWN, code, 0))
+        a.onKeyUp(code, KeyEvent(100L, 210L, KeyEvent.ACTION_UP, code, 0))
+        assertEquals("", right.text.toString())
+        a.onKeyUp(code, KeyEvent(200L, 220L, KeyEvent.ACTION_UP, code, 0))
+        assertEquals("Press this key", right.text.toString())
+        assertTrue(!a.isFinishing)
+    }
+
+    @Test fun matchingCanceledUpConsumesTheCapture() {
+        val a = Robolectric.buildActivity(SoftKeyLearnActivity::class.java).setup().get()
+        val code = KeyEvent.KEYCODE_F1
+        val right = a.findViewById<TextView>(R.id.softRightLabel)
+        a.onKeyDown(code, KeyEvent(100L, 100L, KeyEvent.ACTION_DOWN, code, 0))
+        val up = KeyEvent(100L, 110L, KeyEvent.ACTION_UP, code, 0)
+        a.onKeyUp(code, KeyEvent.changeFlags(up, KeyEvent.FLAG_CANCELED))
+        a.onKeyUp(code, up)
+        assertEquals("", right.text.toString())
+        assertTrue(!a.isFinishing)
     }
 }

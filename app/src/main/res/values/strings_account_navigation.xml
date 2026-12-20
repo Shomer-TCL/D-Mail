@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inbox_account_removed">That mail account is no longer available on this phone.</string>
+</resources>

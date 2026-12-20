@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="draft_sync_menu">Draft sync status</string>
+    <string name="draft_sync_pending">Saved on this phone. Server sync pending.</string>
+    <string name="draft_sync_synced">Saved on this phone and synced to server Drafts.</string>
+    <string name="draft_sync_unconfirmed">Saved on this phone. Could not confirm a server copy. Check Drafts in webmail; retry checks for the existing copy without uploading it again.</string>
+    <string name="draft_sync_no_folder">Saved on this phone. No server Drafts folder was found.</string>
+    <string name="draft_sync_unsafe_delete">Saved on this phone. The server could not safely remove the previous copy.</string>
+    <string name="draft_sync_sign_in">Saved on this phone. Check the account sign-in before retrying.</string>
+    <string name="draft_sync_failed">Saved on this phone. Server sync failed; check the connection and retry.</string>
+    <string name="draft_sync_retry">Retry server sync</string>
+    <string name="draft_sync_no_subject">(No subject)</string>
+</resources>

@@ -1,15 +1,28 @@
 package com.shomer.email.notify
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.net.Uri
+import com.shomer.email.db.MailDb
+import com.shomer.email.notify.MailCheckStatus.success
+import com.shomer.email.notify.MailCheckStatus.failedWrite
+import com.shomer.email.security.AccountStore
+import java.util.concurrent.Executors
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.workDataOf
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -36,6 +49,21 @@ object Notifier {
                 )
             )
         }
+        // On process restart Android may retain the previous shade surface.
+        // Memory-only previews have not been revalidated in this process.
+        val ctx = context.applicationContext
+        acknowledgements.execute {
+            runCatching {
+                synchronized(lock) {
+                    for (account in AccountStore.list(ctx)) {
+                        val state = pending(ctx, account.id) ?: continue
+                        if (verifiedHeaders[account.id] == null && !render(ctx, account, state, alert = false)) {
+                            cancelSurface(ctx, account.id)
+                        }
+                    }
+                }
+            }
+        }
         ensureScheduled(context)
     }
 
@@ -54,37 +82,295 @@ object Notifier {
         wm.enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
     }
 
-    /** Post one notification per account summarizing its new messages. */
-    fun notifyNewMail(context: Context, account: MailAccount, messages: List<ImapService.Envelope>) {
-        if (messages.isEmpty()) return
-        val showHeader = Settings.notifyShowHeader(context)
-        val count = messages.size
+    internal fun enqueueAccountCheck(context: Context, id: String, continuation: Boolean = false) {
+        val work = OneTimeWorkRequestBuilder<MailNoticeBatchWorker>()
+            .setInputData(workDataOf(MailNoticeBatchWorker.ACCOUNT_ID to id))
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(accountWork(id),
+            if (continuation) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP, work)
+    }
 
+    private fun accountWork(id: String) = "$WORK_NAME-account-$id"
+
+    fun canPost(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return false
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= 26) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val channel = manager?.getNotificationChannel(CHANNEL_ID) ?: return false
+            if (channel.importance == NotificationManager.IMPORTANCE_NONE) return false
+            if (Build.VERSION.SDK_INT >= 28 && channel.group != null &&
+                manager.getNotificationChannelGroup(channel.group)?.isBlocked == true) return false
+        }
+        return true
+    }
+
+    // Callers holding AccountRemoval's local commit gate may acquire this lock.
+    // Do not enter that gate from this lock or do network I/O here.
+    private val lock = Any()
+    private var selectionRevision = 0L
+    private val headerRevisions = mutableMapOf<String, Long>()
+    private val verifiedHeaders = mutableMapOf<String, Map<Long, ImapService.NoticeHeader>>()
+    private val acknowledgements = Executors.newSingleThreadExecutor()
+    private fun pendingKey(id: String) = "pendingNotice_$id"
+
+    internal data class Ticket(
+        val cursor: NotificationCatchUp.Cursor?, val revision: Long,
+        val headerRevision: Long, val showPreviews: Boolean, val previewUids: List<Long>
+    )
+    private fun cursor(context: Context, id: String): NotificationCatchUp.Cursor? {
+        val prefs = MailCheckStatus.state(context)
+        val validity = prefs.getLong("uidValidity_$id", 0)
+        val uid = prefs.getLong("lastUid_$id", 0)
+        return if (validity in 1..0xffff_ffffL && uid in 0..0xffff_ffffL)
+            NotificationCatchUp.Cursor(validity, uid) else null
+    }
+
+    internal fun begin(context: Context, id: String): Ticket = synchronized(lock) {
+        val show = Settings.notifyShowHeader(context)
+        val cursor = cursor(context, id)
+        val previews = if (show) pending(context, id)?.takeIf { it.validity == cursor?.validity }
+            ?.previews.orEmpty() else emptyList()
+        Ticket(cursor, selectionRevision, headerRevisions[id] ?: 0L, show, previews)
+    }
+
+    private fun pending(context: Context, id: String) =
+        PendingMailNotice.decode(MailCheckStatus.state(context).getString(pendingKey(id), null))
+
+    internal fun acceptBatch(
+        context: Context, account: MailAccount, ticket: Ticket, batch: ImapService.NotificationBatch,
+        persist: (android.content.SharedPreferences.Editor) -> Boolean = { it.commit() },
+        current: () -> Boolean
+    ): Boolean = synchronized(lock) {
+        val id = account.id
+        if (ticket.revision != selectionRevision || ticket.cursor != cursor(context, id) || !current()) return false
+
+        val prior = ticket.cursor
+        val generationChanged = prior?.validity != batch.uidValidity
+        val old = pending(context, id)?.takeIf { !generationChanged && it.validity == batch.uidValidity }
+            ?: PendingMailNotice.empty(batch.uidValidity)
+        val newUids = if (generationChanged) emptyList() else batch.unreadUids
+            .filter { it > prior!!.through && it <= batch.through }
+        val next = old.add(newUids)
+        val outcome = when {
+            generationChanged -> MailCheckStatus.Outcome.READY
+            batch.hasMore -> MailCheckStatus.Outcome.CATCHING_UP
+            newUids.isNotEmpty() -> MailCheckStatus.Outcome.NEW
+            else -> MailCheckStatus.Outcome.NO_NEW
+        }
+        val prefs = MailCheckStatus.state(context)
+        val now = System.currentTimeMillis()
+        val beforeNotice = prefs.getString(pendingKey(id), null)
+        val beforeStatus = MailCheckStatus.read(context, id)
+        // Persist discovery and the cursor together before involving Android's
+        // notification service. A failed post can retry without double-counting.
+        val staged = prefs.edit().putString(pendingKey(id), next.encode())
+            .putLong("uidValidity_$id", batch.uidValidity).putLong("lastUid_$id", batch.through)
+            .success(id, now, outcome)
+        if (!persist(staged)) {
+            // Android may already have applied a failed disk commit in memory.
+            // Restore the previous logical cursor and count before any later check.
+            val rollback = prefs.edit().putString(pendingKey(id), beforeNotice)
+            if (prior == null) rollback.remove("uidValidity_$id").remove("lastUid_$id")
+            else rollback.putLong("uidValidity_$id", prior.validity).putLong("lastUid_$id", prior.through)
+            rollback.failedWrite(id, now, beforeStatus.lastSuccess).commit()
+            return false
+        }
+        if (generationChanged) {
+            verifiedHeaders.remove(id)
+            cancelSurface(context, id)
+        } else if (ticket.headerRevision == (headerRevisions[id] ?: 0L) &&
+            ticket.showPreviews && Settings.notifyShowHeader(context)) {
+            replaceHeaders(id, batch.headers.filterKeys { it in next.previews })
+        }
+        if (!render(context, account, next, alert = newUids.isNotEmpty())) {
+            MailCheckStatus.failed(context, id, now, MailCheckStatus.Outcome.LOCAL)
+        }
+        return true
+    }
+
+    private fun cancelSurface(context: Context, id: String) =
+        NotificationManagerCompat.from(context).cancel(id, 0)
+
+    fun cancelAccount(context: Context, accountId: String) = synchronized(lock) {
+        cancelSurface(context, accountId)
+        verifiedHeaders.remove(accountId)
+        headerRevisions.remove(accountId)
+        cancelAccountWork(context, accountId)
+        MailCheckStatus.forget(context, accountId, pendingKey(accountId))
+    }
+
+    /** Apply settings and retire now-ineligible notifications under the same gate as posting. */
+    internal fun updatePolicy(context: Context, change: () -> Unit) = synchronized(lock) {
+        val accounts = AccountStore.list(context)
+        val before = accounts.filter { Settings.accountNotifiable(context, it.id) }.map { it.id }.toSet()
+        val previewWasOn = Settings.notifyShowHeader(context)
+        change()
+        val after = accounts.filter { Settings.accountNotifiable(context, it.id) }.map { it.id }.toSet()
+        if (before != after) selectionRevision++
+        for (account in accounts) {
+            val id = account.id
+            if (id !in after) {
+                val prefs = MailCheckStatus.state(context)
+                prefs.edit().remove(pendingKey(id)).remove("lastUid_$id").remove("uidValidity_$id").commit()
+                verifiedHeaders.remove(id)
+                headerRevisions.remove(id)
+                cancelSurface(context, id)
+                if (id in before) cancelAccountWork(context, id)
+            } else if (previewWasOn && !Settings.notifyShowHeader(context)) {
+                // Redact immediately: cancel first, even when a replacement cannot be posted.
+                invalidateHeaders(id, null)
+                cancelSurface(context, id)
+                pending(context, id)?.let { render(context, account, it, alert = false) }
+            }
+        }
+    }
+
+    private fun cancelAccountWork(context: Context, id: String) {
+        // Some tests render notifications without initializing WorkManager.
+        runCatching { WorkManager.getInstance(context).cancelUniqueWork(accountWork(id)) }
+    }
+
+    private fun replaceHeaders(id: String, headers: Map<Long, ImapService.NoticeHeader>) {
+        if (headers.isEmpty()) verifiedHeaders.remove(id) else verifiedHeaders[id] = headers
+    }
+
+    private fun invalidateHeaders(id: String, affected: Collection<Long>?) {
+        headerRevisions[id] = (headerRevisions[id] ?: 0L) + 1
+        replaceHeaders(id, if (affected == null) emptyMap()
+            else verifiedHeaders[id].orEmpty().filterKeys { it !in affected })
+    }
+
+    /** A read/move/delete is not a shade acknowledgement. Remove its detail, not its arrival ordinal. */
+    internal fun reconcileKnownMailboxChanges(
+        context: Context, accountId: String, uidValidity: Long, affectedUids: Collection<Long>? = null
+    ) = synchronized(lock) {
+        if (!Settings.notifyShowHeader(context)) return@synchronized
+        val account = AccountStore.get(context, accountId) ?: return@synchronized
+        val state = pending(context, accountId)?.takeIf { it.validity == uidValidity } ?: return@synchronized
+        if (affectedUids != null && affectedUids.none { it in state.previews }) {
+            // A background check may have observed this UID but not yet accepted it.
+            invalidateHeaders(accountId, affectedUids)
+            return@synchronized
+        }
+        invalidateHeaders(accountId, affectedUids)
+        if (!render(context, account, state, alert = false)) cancelSurface(context, accountId)
+    }
+
+    internal fun redactAfterCheckFailure(context: Context, account: MailAccount) = synchronized(lock) {
+        if (!Settings.notifyShowHeader(context)) return@synchronized
+        invalidateHeaders(account.id, null)
+        val state = pending(context, account.id)
+        if (state == null || !render(context, account, state, alert = false)) {
+            cancelSurface(context, account.id)
+        }
+    }
+
+    internal fun acknowledgeAsync(context: Context, intent: Intent, action: String, done: () -> Unit = {}) {
+        val uri = intent.data
+        val parts = uri?.pathSegments.orEmpty()
+        if (uri?.scheme != "dmail" || uri.authority != "notification" ||
+            parts.size != 4 || parts[0] != action) {
+            done()
+            return
+        }
+        val through = parts[3].toLongOrNull()
+        if (through == null) {
+            done()
+            return
+        }
+        val ctx = context.applicationContext
+        acknowledgements.execute {
+            try {
+                runCatching { acknowledge(ctx, parts[1], parts[2], through) }
+            } finally {
+                done()
+            }
+        }
+    }
+
+    internal fun acknowledge(context: Context, id: String, epoch: String, through: Long) = synchronized(lock) {
+        val account = AccountStore.get(context, id) ?: return@synchronized
+        if (!Settings.accountNotifiable(context, id)) return@synchronized
+        val old = pending(context, id) ?: return@synchronized
+        val next = old.acknowledge(epoch, through)
+        if (old == next) return@synchronized
+        if (!MailCheckStatus.state(context).edit().putString(pendingKey(id), next.encode()).commit()) return@synchronized
+        replaceHeaders(id, verifiedHeaders[id].orEmpty().filterKeys { it in next.previews })
+        if (MailDb.get(context).mailboxUidValidity(id, "INBOX") != next.validity) cancelSurface(context, id)
+        else render(context, account, next, alert = false)
+    }
+
+    private fun noticeUri(action: String, id: String, state: PendingMailNotice): Uri = Uri.Builder()
+        .scheme("dmail").authority("notification").appendPath(action).appendPath(id)
+        .appendPath(state.epoch).appendPath(state.deliveredThrough.toString()).build()
+
+    /** Post one accumulated notification per account. Headers never get duplicated on disk. */
+    @SuppressLint("MissingPermission") // canPost also checks runtime and channel settings.
+    private fun render(context: Context, account: MailAccount, state: PendingMailNotice, alert: Boolean): Boolean {
+        if (state.count == 0L) {
+            cancelSurface(context, account.id)
+            return true
+        }
+        if (!canPost(context) || !Settings.accountNotifiable(context, account.id)) return false
+        val db = MailDb.get(context)
+        if (db.mailboxUidValidity(account.id, "INBOX") != state.validity) {
+            cancelSurface(context, account.id)
+            return false
+        }
         val intent = Intent(context, MessageListActivity::class.java)
             .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        val pi = PendingIntent.getActivity(
-            context, account.id.hashCode(), intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val text = context.resources.getQuantityString(R.plurals.new_messages, count, count)
+            .setData(noticeUri("open", account.id, state))
+        val pi = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        val dismiss = Intent(context, MailNoticeAcknowledgeReceiver::class.java)
+            .setData(noticeUri("dismiss", account.id, state))
+        val delete = PendingIntent.getBroadcast(context, 0, dismiss, PendingIntent.FLAG_IMMUTABLE)
+        val count = state.count
+        val text = context.resources.getQuantityString(R.plurals.new_messages,
+            count.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), count)
+        val showDetails = Settings.notifyShowHeader(context)
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(account.email)
+            .setContentTitle(if (showDetails) account.email else context.getString(R.string.notify_channel_name))
             .setContentText(text)
-            .setAutoCancel(true)
+            .setOnlyAlertOnce(!alert)
+            .setSilent(!alert)
             .setContentIntent(pi)
+            .setDeleteIntent(delete)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(context.getString(R.string.notify_channel_name))
+                .setContentText(text)
+                .build())
 
-        if (showHeader) {
-            val style = NotificationCompat.InboxStyle()
-            for (m in messages.take(5)) style.addLine("${m.fromName} — ${m.subject}")
-            style.setSummaryText(account.email)
-            builder.setStyle(style)
+        if (showDetails) {
+            val headers = verifiedHeaders[account.id].orEmpty()
+            val lines = state.previews.asReversed().mapNotNull { uid ->
+                headers[uid]?.let { (from, subject) ->
+                    listOf(from, subject).filter { it.isNotBlank() }.joinToString(" — ").takeIf { it.isNotBlank() }
+                }
+            }
+            if (lines.isNotEmpty()) {
+                val style = NotificationCompat.InboxStyle()
+                lines.forEach { style.addLine(it) }
+                style.setSummaryText(account.email)
+                builder.setStyle(style)
+                // Use the same bounded lines for system services that read the
+                // notification extras rather than the expanded InboxStyle view.
+                builder.addExtras(android.os.Bundle().apply {
+                    putCharSequenceArray(android.app.Notification.EXTRA_TEXT_LINES,
+                        lines.map { it as CharSequence }.toTypedArray())
+                })
+            }
         }
-
-        runCatching {
-            NotificationManagerCompat.from(context).notify(account.id.hashCode(), builder.build())
-        }
+        return runCatching {
+            NotificationManagerCompat.from(context).notify(account.id, 0, builder.build())
+            true
+        }.getOrDefault(false)
     }
 }

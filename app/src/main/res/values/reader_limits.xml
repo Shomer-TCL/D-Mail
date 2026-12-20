@@ -1,0 +1,4 @@
+<resources>
+    <string name="read_body_too_large">This message is too large or complex to display safely on this phone.</string>
+    <string name="read_images_bounded">Only some images could be loaded. Large, unsupported, or extra images remain blocked.</string>
+</resources>

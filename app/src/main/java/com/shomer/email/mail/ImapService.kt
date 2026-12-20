@@ -1,6 +1,11 @@
 package com.shomer.email.mail
 
+import android.content.Context
 import com.sun.mail.imap.IMAPFolder
+import com.sun.mail.iap.Argument
+import com.sun.mail.imap.protocol.BASE64MailboxEncoder
+import com.sun.mail.imap.protocol.IMAPProtocol
+import java.util.concurrent.atomic.AtomicLong
 import java.util.Properties
 import javax.mail.FetchProfile
 import javax.mail.Flags
@@ -18,8 +23,17 @@ import javax.mail.search.SubjectTerm
 
 class ImapService(
     private val account: MailAccount,
-    private val folderName: String = "INBOX"
+    private val folderName: String = "INBOX",
+    private val expectedUidValidity: Long? = null
 ) {
+
+    class MailboxChanged : Exception()
+    class SafeDeleteUnavailable : Exception()
+    companion object {
+        private val observationSequence = AtomicLong()
+        internal fun observationBarrier() = observationSequence.incrementAndGet()
+        const val MAX_PREFETCH_BODIES = 25
+    }
 
     data class Envelope(
         val uid: Long,
@@ -33,7 +47,12 @@ class ImapService(
         /** Threading headers; "" when the fetch didn't ask for them. */
         val messageId: String = "",
         val inReplyTo: String = "",
-        val refs: String = ""
+        val refs: String = "",
+        val uidValidity: Long = 0,
+        val mailboxObservation: Long = 0,
+        val replyToAddresses: String? = null,
+        val originalToAddresses: String? = null,
+        val originalCcAddresses: String? = null
     )
 
     data class FullMessage(
@@ -45,13 +64,21 @@ class ImapService(
     data class Page(
         val envelopes: List<Envelope>,
         val totalCount: Int,
-        val windowStart: Int   // lowest sequence number fetched; >1 means older mail exists
+        val nextBeforeUid: Long?,
+        val uidValidity: Long,
+        val mailboxObservation: Long,
+        /** Inclusive UID range explicitly checked by the server; never set for search. */
+        val verifiedRange: LongRange? = null,
+        /** The server matched more messages than this bounded result contains. */
+        val searchTruncated: Boolean = false,
+        val searchIncomplete: Boolean = false
     )
 
     private fun session(): Session {
         val props = Properties()
         props["mail.store.protocol"] = "imap"
         props["mail.imap.host"] = account.imapHost
+        props["mail.imap.ssl.checkserveridentity"] = "true"
         props["mail.imap.port"] = account.imapPort.toString()
         if (account.imapSsl) {
             props["mail.imap.ssl.enable"] = "true"
@@ -70,7 +97,7 @@ class ImapService(
 
     private fun <T> withStore(block: (javax.mail.Store) -> T): T {
         val store = session().getStore("imap")
-        store.connect(account.imapHost, account.email, account.password)
+        store.connect(account.imapHost, account.imapUsername, account.password)
         try {
             return block(store)
         } finally {
@@ -78,28 +105,52 @@ class ImapService(
         }
     }
 
-    private fun <T> withFolder(readWrite: Boolean = false, block: (IMAPFolder) -> T): T =
-        withStore { store ->
+    private fun <T> withFolder(
+        readWrite: Boolean = false, uidTarget: Boolean = false, block: (IMAPFolder) -> T
+    ): T = withObservedFolder(readWrite, uidTarget) { folder, _ -> block(folder) }
+
+    private fun <T> withObservedFolder(
+        readWrite: Boolean = false, uidTarget: Boolean = false, block: (IMAPFolder, Long) -> T
+    ): T {
+        if (uidTarget && (expectedUidValidity ?: 0L) <= 0) throw MailboxChanged()
+        val stamp = observationBarrier()
+        return withStore { store ->
             val folder = store.getFolder(folderName) as IMAPFolder
             folder.open(if (readWrite) Folder.READ_WRITE else Folder.READ_ONLY)
             try {
-                block(folder)
+                val validity = folder.uidValidity
+                if (validity <= 0 || (expectedUidValidity != null && expectedUidValidity != validity)) {
+                    throw MailboxChanged()
+                }
+                if (readWrite && folder.mode != Folder.READ_WRITE) throw javax.mail.ReadOnlyFolderException(folder)
+                block(folder, stamp)
             } finally {
                 runCatching { folder.close(false) }
             }
         }
+    }
 
     /** Connect + open the folder and disconnect. Used by setup validation. */
     fun testConnection() {
         withFolder { /* connection + folder open is the test */ }
     }
 
-    /** All selectable folders on the server. */
-    fun listFolders(): List<String> = withStore { store ->
-        store.defaultFolder.list("*")
-            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
-            .map { it.fullName }
-            .sorted()
+    /** Bound materialized folder names and reject an oversized exact name rather than truncating it. */
+    fun listFolders(): List<String> = folderListing().names
+
+    data class FolderListing(val names: List<String>, val incomplete: Boolean)
+
+    fun folderListing(): FolderListing = withStore { store ->
+        val names = sortedSetOf<String>()
+        var incomplete = false
+        for (folder in store.defaultFolder.list("*")) {
+            if ((folder.type and Folder.HOLDS_MESSAGES) == 0) continue
+            val name = folder.fullName
+            if (name.isBlank() || name.length > MailboxLimits.FOLDER_NAME) { incomplete = true; continue }
+            if (!names.add(name)) continue
+            if (names.size > MailboxLimits.FOLDERS) { names.remove(names.last()); incomplete = true }
+        }
+        FolderListing(names.toList(), incomplete)
     }
 
     /** Server-side unread count via STATUS (no folder open needed). */
@@ -107,31 +158,131 @@ class ImapService(
         store.getFolder(folderName).unreadMessageCount
     }
 
-    /**
-     * Envelope metadata only — no bodies, no attachment bytes.
-     * Pass beforeSeq=null for the newest page; pass the previous Page's
-     * windowStart to load the next older page.
-     */
-    fun fetchPage(beforeSeq: Int?, pageSize: Int): Page = withFolder { folder ->
-        val total = folder.messageCount
-        val end = (beforeSeq?.minus(1) ?: total)
-        if (total <= 0 || end < 1) return@withFolder Page(emptyList(), total, 1)
-        val start = maxOf(1, end - pageSize + 1)
-        val msgs = folder.getMessages(start, end)
-        folder.fetch(msgs, envelopeProfile())
-        Page(msgs.map { toEnvelope(folder, it) }.reversed(), total, start)
+    internal data class NoticeHeader(val sender: String, val subject: String)
+    internal data class NotificationBatch(
+        val uidValidity: Long, val mailboxObservation: Long, val through: Long,
+        val hasMore: Boolean, val unreadUids: List<Long>, val headers: Map<Long, NoticeHeader> = emptyMap()
+    )
+
+    /** Discovery verifies a bounded number of exact UID/flag results. Optional previews are tiny. */
+    internal fun notificationBatch(
+        prior: com.shomer.email.notify.NotificationCatchUp.Cursor?,
+        previousPreviewUids: List<Long> = emptyList(),
+        preview: Boolean = false
+    ): NotificationBatch = withObservedFolder { folder, observation ->
+        val validity = folder.uidValidity
+        val count = folder.messageCount
+        val next = folder.uidNext
+        fun uidAt(position: Int) = folder.getUID(folder.getMessage(position)).also {
+            check(it in 1..UidPaging.MAX_UID) { "Could not determine inbox state" }
+        }
+        val ceiling = if (next in 1..(UidPaging.MAX_UID + 1)) next - 1
+            else if (count == 0) 0L else uidAt(count)
+        val chunk = com.shomer.email.notify.NotificationCatchUp.window(prior, validity, ceiling, count, ::uidAt)
+        val newUids = if (!chunk.fetch) emptyList() else {
+            val after = checkNotNull(prior).through
+            notificationUnreadUids(folder, (after + 1)..chunk.through)
+        }
+        val headers = if (preview && prior?.validity == validity) runCatching {
+            val latest = (previousPreviewUids + newUids).distinct().sorted()
+                .takeLast(com.shomer.email.notify.PendingMailNotice.PREVIEW_LIMIT)
+            notificationHeaders(folder, latest)
+        }.getOrDefault(emptyMap()) else emptyMap()
+        NotificationBatch(validity, observation, chunk.through, chunk.more, newUids, headers)
     }
 
+    /**
+     * Use the server's exact tagged-OK membership as the authority; flags are
+     * required for every member. A JavaMail cache hit or default empty Flags
+     * after an incomplete response is not enough to declare a message unread.
+     */
+    private fun notificationUnreadUids(folder: IMAPFolder, interval: LongRange): List<Long> {
+        val memberLimit = com.shomer.email.notify.NotificationCatchUp.MAX_MEMBERS
+        val flags = folder.doCommand { protocol ->
+            NoticeUidFlags.fetch(protocol, "${interval.first}:${interval.last}", memberLimit)
+        } as Map<*, *>
+        val members = folder.doCommand { it.fetchSequenceNumbers(interval.first, interval.last) } as LongArray
+        check(members.size <= memberLimit && members.toSet().size == members.size &&
+            members.all { it in interval } && flags.keys == members.toSet()) {
+            "Could not verify flags for each notification UID"
+        }
+        return members.filter { flags[it] == true }.sorted()
+    }
+
+    /** Optional low-volume previews never fetch message content or store another copy on disk. */
+    private fun notificationHeaders(folder: IMAPFolder, uids: List<Long>): Map<Long, NoticeHeader> {
+        if (uids.isEmpty()) return emptyMap()
+        @Suppress("UNCHECKED_CAST")
+        return folder.doCommand { NoticeUidFlags.fetchHeaders(it, uids) } as Map<Long, NoticeHeader>
+    }
+
+    /**
+     * Fetch a page within a stable UID boundary (exclusive), regardless of
+     * messages removed since the previous call. The sequence positions used
+     * to find the lower edge never leave this connection. Separately verify
+     * membership of the exact UID interval before replacing cached entries.
+     */
+    fun fetchPage(beforeUid: Long?, pageSize: Int): Page =
+        withObservedFolder(uidTarget = beforeUid != null) { folder, stamp ->
+            require(beforeUid == null || beforeUid in 1..UidPaging.MAX_UID)
+            val size = pageSize.coerceIn(1, UidPaging.MAX_PAGE_SIZE)
+            val total = folder.messageCount
+            val validity = folder.uidValidity
+            val end = beforeUid?.let { boundary ->
+                UidPaging.lastBefore(total, boundary) { folder.getUID(folder.getMessage(it)) }
+            } ?: total
+            val highestExisting = if (end > 0) folder.getUID(folder.getMessage(end)).also {
+                check(it in 1..UidPaging.MAX_UID && (beforeUid == null || it < beforeUid))
+            } else 0L
+            // UIDNEXT bounds the checked snapshot so mail arriving during the
+            // fetch isn't mistaken for missing mail. It also covers deletions
+            // at the top (and previously nonempty mailboxes now empty).
+            val upper = beforeUid?.minus(1) ?: maxOf(highestExisting,
+                folder.uidNext.takeIf { it in 1..(UidPaging.MAX_UID + 1) }?.minus(1) ?: 0L)
+            val start = maxOf(1, end - size + 1)
+            val lower = if (start == 1) 1L else folder.getUID(folder.getMessage(start)).also {
+                check(it in 1..highestExisting) { "Mailbox changed during paging" }
+            }
+            if (upper < lower) return@withObservedFolder Page(emptyList(), total, null, validity, stamp)
+            val range = lower..upper
+            // JavaMail's range API silently omits UIDs it could not map to
+            // Message objects. Keep the actual tagged-OK protocol membership
+            // separate, then require one validated envelope per returned UID.
+            val messages = verifiedUidMessages(folder, range, size)
+            val envelopes = messages.map { toEnvelope(folder, it, stamp) }.sortedByDescending { it.uid }
+            Page(envelopes, total, lower.takeIf { start > 1 }, validity, stamp, verifiedRange = range)
+        }
+
+    private fun verifiedUidMessages(folder: IMAPFolder, range: LongRange, max: Int): Array<Message> =
+        UidPaging.verifiedMembers(
+            range, max,
+            authoritative = {
+                folder.doCommand { it.fetchSequenceNumbers(range.first, range.last) } as LongArray
+            },
+            resolve = {
+                folder.getMessagesByUID(it).also { messages ->
+                    if (messages.size == it.size && messages.all { message -> message != null }) {
+                        folder.fetch(messages, envelopeProfile())
+                    }
+                }.toList()
+            },
+            uidOf = { folder.getUID(it) }
+        ).toTypedArray()
+
     /** Envelope, flags, BODYSTRUCTURE metadata and UID: never body bytes. */
-    private fun envelopeProfile(): FetchProfile {
+    private fun envelopeProfile(includeAttachmentIndicator: Boolean = true): FetchProfile {
         val fp = FetchProfile()
         fp.add(FetchProfile.Item.ENVELOPE)
         fp.add(FetchProfile.Item.FLAGS)
-        fp.add(FetchProfile.Item.CONTENT_INFO) // BODYSTRUCTURE metadata only
+        if (includeAttachmentIndicator) fp.add(FetchProfile.Item.CONTENT_INFO) // BODYSTRUCTURE metadata only
         fp.add(UIDFolder.FetchProfileItem.UID)
         // Two header lines for conversation view (headers only, no body bytes).
+        fp.add("Message-ID")
         fp.add("References")
         fp.add("In-Reply-To")
+        fp.add("Reply-To")
+        fp.add("To")
+        fp.add("Cc")
         return fp
     }
 
@@ -140,9 +291,11 @@ class ImapService(
      * loaded): subject, sender, To and body text. The server does the
      * matching; only envelopes of the newest [limit] hits come back.
      */
-    fun search(query: String, limit: Int = 100): List<Envelope> = withFolder { folder ->
-        val q = query.trim()
-        if (q.isEmpty()) return@withFolder emptyList()
+    fun search(query: String, limit: Int = 100): List<Envelope> = searchPage(query, limit).envelopes
+
+    fun searchPage(query: String, limit: Int = 100): Page = withObservedFolder { folder, stamp ->
+        val q = MailboxLimits.text(query.trim(), MailboxLimits.SEARCH_QUERY)
+        if (q.isEmpty()) return@withObservedFolder Page(emptyList(), folder.messageCount, null, folder.uidValidity, stamp)
         val term: SearchTerm = OrTerm(
             arrayOf(
                 SubjectTerm(q),
@@ -151,37 +304,57 @@ class ImapService(
                 BodyTerm(q)
             )
         )
-        val hits = folder.search(term)
-            .sortedByDescending { it.messageNumber }
-            .take(limit)
-            .toTypedArray()
-        if (hits.isEmpty()) return@withFolder emptyList()
-        folder.fetch(hits, envelopeProfile())
-        hits.map { toEnvelope(folder, it) }
+        val cap = limit.coerceIn(1, UidPaging.MAX_SEARCH_HITS)
+        val matches = folder.doCommand { ServerSearch.run(it, term, cap) } as ServerSearch.Result
+        // An intervening expunge may remove a hit; resolve exact UIDs rather
+        // than reusing sequence numbers, which can now refer to another mail.
+        val hits = if (matches.newest.isEmpty()) emptyArray() else
+            folder.getMessagesByUID(matches.newest).filterNotNull().toTypedArray()
+        if (hits.isNotEmpty()) folder.fetch(hits, envelopeProfile())
+        val selected = matches.newest.toSet()
+        val envelopes = hits.mapNotNull {
+            try { toEnvelope(folder, it, stamp).takeIf { e -> e.uid in selected } }
+            catch (_: javax.mail.MessageRemovedException) { null }
+        }.distinctBy { it.uid }.sortedByDescending { it.uid }
+        Page(envelopes, folder.messageCount, null, folder.uidValidity, stamp, searchTruncated = matches.truncated,
+            searchIncomplete = envelopes.size != selected.size)
     }
 
-    private fun toEnvelope(folder: IMAPFolder, m: Message): Envelope {
+    private fun toEnvelope(folder: IMAPFolder, m: Message, observation: Long,
+                           includeAttachmentIndicator: Boolean = true): Envelope {
         val from = runCatching { m.from?.firstOrNull() as? InternetAddress }.getOrNull()
         return Envelope(
             uid = folder.getUID(m),
-            fromName = from?.personal ?: from?.address ?: "(unknown)",
-            fromEmail = from?.address ?: "",
-            subject = runCatching { m.subject }.getOrNull() ?: "(no subject)",
+            fromName = MailboxLimits.text(from?.personal ?: from?.address ?: "(unknown)", MailboxLimits.NAME),
+            fromEmail = from?.address?.takeIf { it.length <= MailboxLimits.ADDRESS }.orEmpty(),
+            subject = MailboxLimits.text(runCatching { m.subject }.getOrNull() ?: "(no subject)", MailboxLimits.SUBJECT),
             dateMillis = (runCatching { m.receivedDate }.getOrNull()
                 ?: runCatching { m.sentDate }.getOrNull())?.time ?: 0L,
             seen = m.isSet(Flags.Flag.SEEN),
             flagged = m.isSet(Flags.Flag.FLAGGED),
             // Heuristic from BODYSTRUCTURE only — indicator, nothing downloaded.
-            hasAttachment = runCatching { m.isMimeType("multipart/mixed") }.getOrDefault(false),
-            messageId = runCatching { (m as? javax.mail.internet.MimeMessage)?.messageID }.getOrNull()?.trim() ?: "",
+            hasAttachment = includeAttachmentIndicator &&
+                runCatching { m.isMimeType("multipart/mixed") }.getOrDefault(false),
+            messageId = MailboxLimits.thread(runCatching { (m as? javax.mail.internet.MimeMessage)?.messageID }
+                .getOrNull()?.trim().orEmpty()),
             inReplyTo = header(m, "In-Reply-To"),
-            refs = header(m, "References")
+            refs = header(m, "References"),
+            uidValidity = folder.uidValidity,
+            mailboxObservation = observation,
+            replyToAddresses = addressHeader(m, "Reply-To"),
+            originalToAddresses = addressHeader(m, "To"),
+            originalCcAddresses = addressHeader(m, "Cc")
         )
     }
 
-    private fun header(m: Message, name: String): String =
-        runCatching { m.getHeader(name)?.joinToString(" ") }.getOrNull()
-            ?.replace(Regex("\\s+"), " ")?.trim() ?: ""
+    private fun addressHeader(m: Message, field: String): String? =
+        runCatching { MailboxLimits.addressHeader(m.getHeader(field)) }.getOrNull()
+
+    private fun header(m: Message, name: String): String = runCatching {
+        val fields = m.getHeader(name) ?: return@runCatching ""
+        if (fields.sumOf { it.length.toLong() + 1 } > MailboxLimits.THREAD_HEADER) return@runCatching ""
+        fields.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+    }.getOrDefault("")
 
     /**
      * Fetch one message's TEXT parts only (see BodyExtractor for the kosher
@@ -189,179 +362,347 @@ class ImapService(
      * seen unless markSeen is true.
      */
     fun fetchMessage(uid: Long, markSeen: Boolean): FullMessage? =
-        withFolder(readWrite = markSeen) { folder ->
-            val m = folder.getMessageByUID(uid) ?: return@withFolder null
+        withObservedFolder(readWrite = markSeen, uidTarget = true) { folder, stamp ->
+            val m = folder.getMessageByUID(uid) ?: return@withObservedFolder null
             val body = BodyExtractor.extract(m)
+            val envelope = toEnvelope(folder, m, stamp)
             if (markSeen) {
-                runCatching { folder.setFlags(arrayOf(m), Flags(Flags.Flag.SEEN), true) }
+                storeFlag(folder, listOf(uid), "\\Seen", true)
+                FullMessage(envelope.copy(seen = true), body)
+            } else FullMessage(envelope, body)
+        }
+
+    /** Exact UID/UIDVALIDITY and addressing headers; never retrieve body bytes. */
+    fun fetchReplyEnvelope(uid: Long): Envelope? =
+        withObservedFolder(uidTarget = true) { folder, stamp ->
+            val m = folder.getMessageByUID(uid) ?: return@withObservedFolder null
+            folder.fetch(arrayOf(m), envelopeProfile(includeAttachmentIndicator = false))
+            toEnvelope(folder, m, stamp, includeAttachmentIndicator = false).takeIf { it.uid == uid }
+        }
+
+    /** One bounded read-only connection; discard results immediately when the visitor departs. */
+    fun fetchBodies(uids: Collection<Long>, shouldContinue: () -> Boolean, onBody: (FullMessage) -> Unit) {
+        val selected = uids.asSequence().filter { it in 1..UidPaging.MAX_UID }.distinct()
+            .take(MAX_PREFETCH_BODIES).toList()
+        if (selected.isEmpty() || !shouldContinue()) return
+        withObservedFolder(uidTarget = true) { folder, stamp ->
+            for (uid in selected) {
+                if (!shouldContinue()) break
+                val full = try {
+                    val m = folder.getMessageByUID(uid) ?: continue
+                    val body = BodyExtractor.extract(m)
+                    FullMessage(toEnvelope(folder, m, stamp), body).takeIf { it.envelope.uid == uid }
+                } catch (_: javax.mail.MessageRemovedException) { null }
+                if (full != null && shouldContinue()) onBody(full)
             }
-            FullMessage(toEnvelope(folder, m), body)
+        }
+    }
+
+    fun setSeen(uid: Long, seen: Boolean): Boolean = setSeenBulk(listOf(uid), seen)
+    fun setFlagged(uid: Long, flagged: Boolean): Boolean = setFlaggedBulk(listOf(uid), flagged)
+    fun moveTo(context: Context, uid: Long, targetFolder: String): Boolean =
+        moveBulk(context, listOf(uid), targetFolder)
+    fun deletePermanent(context: Context, uid: Long): Boolean = deletePermanentBulk(context, listOf(uid))
+
+    private fun uidArguments(uids: Collection<Long>) = Argument().apply {
+        require(uids.isNotEmpty() && uids.all { it in 1..0xffffffffL })
+        writeAtom(uids.distinct().sorted().joinToString(","))
+    }
+
+    private fun storeFlag(protocol: IMAPProtocol, uids: Collection<Long>, flag: String, add: Boolean) {
+        val args = uidArguments(uids).apply {
+            writeAtom(if (add) "+FLAGS.SILENT" else "-FLAGS.SILENT")
+            writeArgument(Argument().apply { writeAtom(flag) })
+        }
+        protocol.simpleCommand("UID STORE", args)
+    }
+
+    private fun storeFlag(folder: IMAPFolder, uids: Collection<Long>, flag: String, add: Boolean) {
+        folder.doCommand { protocol -> storeFlag(protocol, uids, flag, add); null }
+    }
+
+    private fun allPresent(folder: IMAPFolder, ids: Collection<Long>): Boolean =
+        ids.isNotEmpty() && folder.getMessagesByUID(ids.distinct().toLongArray()).all { it != null }
+
+    private fun setFlags(uids: Collection<Long>, flag: String, enabled: Boolean): Boolean =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            if (!allPresent(folder, uids)) return@withFolder false
+            val responseKey = when (flag) {
+                "\\Seen" -> if (enabled) "SEEN" else "UNSEEN"
+                "\\Flagged" -> if (enabled) "FLAGGED" else "UNFLAGGED"
+                else -> error("Unsupported verified mailbox flag")
+            }
+            uids.distinct().chunked(MarkMailboxRead.WINDOW_SIZE).all { ids ->
+                storeFlag(folder, ids, flag, enabled)
+                val verified = folder.doCommand {
+                    ServerSearch.scoped(it, ids.sorted().joinToString(","), responseKey, MarkMailboxRead.WINDOW_SIZE)
+                } as ServerSearch.Result
+                return@all !verified.truncated && verified.newest.toSet() == ids.toSet()
+            }
         }
 
-    fun setSeen(uid: Long, seen: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        folder.setFlags(arrayOf(m), Flags(Flags.Flag.SEEN), seen)
-        true
+    fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = setFlags(uids, "\\Seen", seen)
+    fun setFlaggedBulk(uids: Collection<Long>, flag: Boolean): Boolean = setFlags(uids, "\\Flagged", flag)
+
+    fun moveBulk(context: Context, uids: Collection<Long>, targetFolder: String): Boolean =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            val sameFolder = folder.fullName == targetFolder ||
+                (folder.fullName.equals("INBOX", true) && targetFolder.equals("INBOX", true))
+            if (sameFolder || !allPresent(folder, uids)) return@withFolder false
+            val journal = LegacyMoveJournal(context, account.id, folder.fullName, folder.uidValidity, uids)
+            journal.exclusive {
+                checkMutationAccount(context)
+                journal.existing()?.let { throw LegacyMove.Interrupted(it) }
+                folder.doCommand { protocol ->
+                    val nativeMove = protocol.hasCapability("MOVE")
+                    if (!nativeMove && !protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
+                    val args = uidArguments(uids).apply {
+                        if (protocol.supportsUtf8()) writeString(targetFolder, Charsets.UTF_8)
+                        else writeString(BASE64MailboxEncoder.encode(targetFolder))
+                    }
+                    if (nativeMove) {
+                        protocol.simpleCommand("UID MOVE", args)
+                    } else {
+                        LegacyMove.run(journal, copy = {
+                            val responses = protocol.command("UID COPY", args)
+                            val done = responses.lastOrNull()
+                            try {
+                                when {
+                                    done?.isTagged != true -> LegacyMove.CopyAck.UNCERTAIN
+                                    done.isOK && LegacyMove.copyUidMatches(done.toString(), uids) ->
+                                        LegacyMove.CopyAck.COMPLETE
+                                    done.isNO || done.isBAD -> LegacyMove.CopyAck.REJECTED
+                                    else -> LegacyMove.CopyAck.UNCERTAIN
+                                }
+                            } finally {
+                                protocol.notifyResponseHandlers(responses)
+                            }
+                        }, deleteExact = { deleteExact(protocol, uids) })
+                    }
+                    null
+                }
+            }
+            true
+        }
+
+    private fun checkMutationAccount(context: Context) {
+        val current = com.shomer.email.security.AccountStore.get(context, account.id) ?: throw MailboxChanged()
+        if (current.email != account.email || current.password != account.password ||
+            current.imapHost != account.imapHost || current.imapPort != account.imapPort ||
+            current.imapSsl != account.imapSsl || current.imapUsername != account.imapUsername) throw MailboxChanged()
     }
 
-    fun setFlagged(uid: Long, flagged: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        folder.setFlags(arrayOf(m), Flags(Flags.Flag.FLAGGED), flagged)
-        true
-    }
-
-    fun deletePermanent(uid: Long): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        folder.setFlags(arrayOf(m), Flags(Flags.Flag.DELETED), true)
-        folder.expunge()
-        true
-    }
-
-    /** MOVE if the server supports it, otherwise COPY + delete + expunge. */
-    fun moveTo(uid: Long, targetFolder: String): Boolean = withFolder(readWrite = true) { folder ->
-        val m = folder.getMessageByUID(uid) ?: return@withFolder false
-        val dest = folder.store.getFolder(targetFolder)
+    private fun deleteExact(protocol: IMAPProtocol, uids: Collection<Long>) {
+        if (!protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
+        storeFlag(protocol, uids, "\\Deleted", true)
+        protocol.simpleCommand("UID EXPUNGE", uidArguments(uids))
+        val search = protocol.command("UID SEARCH", Argument().apply {
+            writeAtom("UID")
+            writeAtom(uids.distinct().sorted().joinToString(","))
+        })
         try {
-            folder.moveMessages(arrayOf(m), dest)
-        } catch (e: Exception) {
-            folder.copyMessages(arrayOf(m), dest)
-            folder.setFlags(arrayOf(m), Flags(Flags.Flag.DELETED), true)
-            folder.expunge()
+            val remaining = ServerSearch.collect(search, 1)
+            check(remaining.newest.isEmpty() && !remaining.truncated) { "Exact deletion was not confirmed" }
+        } finally {
+            protocol.notifyResponseHandlers(search)
         }
-        true
     }
 
-    // ---- Bulk actions (multi-select, mark all read) ----
-
-    private fun byUids(folder: IMAPFolder, uids: Collection<Long>): Array<Message> =
-        folder.getMessagesByUID(uids.toLongArray()).filterNotNull().toTypedArray()
-
-    fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isNotEmpty()) folder.setFlags(ms, Flags(Flags.Flag.SEEN), seen)
-        true
-    }
-
-    fun setFlaggedBulk(uids: Collection<Long>, flagged: Boolean): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isNotEmpty()) folder.setFlags(ms, Flags(Flags.Flag.FLAGGED), flagged)
-        true
-    }
-
-    fun moveBulk(uids: Collection<Long>, targetFolder: String): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isEmpty()) return@withFolder true
-        val dest = folder.store.getFolder(targetFolder)
-        try {
-            folder.moveMessages(ms, dest)
-        } catch (e: Exception) {
-            folder.copyMessages(ms, dest)
-            folder.setFlags(ms, Flags(Flags.Flag.DELETED), true)
-            folder.expunge()
+    fun deletePermanentBulk(context: Context, uids: Collection<Long>): Boolean =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            if (!allPresent(folder, uids)) return@withFolder false
+            val journal = LegacyMoveJournal(context, account.id, folder.fullName, folder.uidValidity, uids)
+            journal.exclusive {
+                checkMutationAccount(context)
+                folder.doCommand { protocol -> deleteExact(protocol, uids); null }
+                if (journal.existing() != null) runCatching { journal.finish() }
+            }
+            true
         }
-        true
-    }
 
-    fun deletePermanentBulk(uids: Collection<Long>): Boolean = withFolder(readWrite = true) { folder ->
-        val ms = byUids(folder, uids)
-        if (ms.isNotEmpty()) {
-            folder.setFlags(ms, Flags(Flags.Flag.DELETED), true)
-            folder.expunge()
+    data class SeenBatch(val confirmed: Set<Long>, val complete: Boolean, val failure: Exception? = null)
+
+    fun markAllSeen(shouldContinue: () -> Boolean = { true }): SeenBatch =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            val next = folder.uidNext
+            val ceiling = if (next in 1..(UidPaging.MAX_UID + 1)) next - 1
+                else if (folder.messageCount == 0) 0L else folder.getUID(folder.getMessage(folder.messageCount))
+            check(ceiling in 0..UidPaging.MAX_UID)
+            fun scoped(ids: String, key: String): Set<Long> {
+                val result = folder.doCommand {
+                    ServerSearch.scoped(it, ids, key, MarkMailboxRead.WINDOW_SIZE)
+                } as ServerSearch.Result
+                check(!result.truncated) { "Mailbox changed during marking" }
+                return result.newest.toSet()
+            }
+            MarkMailboxRead.run(ceiling, window = { through ->
+                val end = UidPaging.lastBefore(folder.messageCount, through + 1) { folder.getUID(folder.getMessage(it)) }
+                if (end == 0) null else {
+                    val start = maxOf(1, end - MarkMailboxRead.WINDOW_SIZE + 1)
+                    (if (start == 1) 1L else folder.getUID(folder.getMessage(start)))..through
+                }
+            }, unread = { scoped("${it.first}:${it.last}", "UNSEEN") },
+                mark = { storeFlag(folder, it, "\\Seen", true) },
+                verify = { scoped(it.sorted().joinToString(","), "SEEN") },
+                shouldContinue = shouldContinue)
         }
-        true
-    }
-
-    /** Every unread message in the folder, not only the loaded pages. */
-    fun markAllSeen(): Boolean = withFolder(readWrite = true) { folder ->
-        val unread = folder.search(javax.mail.search.FlagTerm(Flags(Flags.Flag.SEEN), false))
-        if (unread.isNotEmpty()) folder.setFlags(unread, Flags(Flags.Flag.SEEN), true)
-        true
-    }
 
     /** Download one attachment part to [dest]. Plus/Pro only. */
-    fun fetchAttachmentTo(uid: Long, index: Int, dest: java.io.File): Boolean =
-        withFolder { folder ->
+    fun fetchAttachmentTo(uid: Long, expected: BodyExtractor.AttachmentMeta, dest: java.io.File): Boolean =
+        withFolder(uidTarget = true) { folder ->
             val m = folder.getMessageByUID(uid) ?: return@withFolder false
-            val part = BodyExtractor.findBlockedPart(m, index) ?: return@withFolder false
+            val part = BodyExtractor.matchesAttachment(m, expected) ?: return@withFolder false
             dest.parentFile?.mkdirs()
             part.inputStream.use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
+                dest.outputStream().use { output ->
+                    com.shomer.email.attach.AttachmentCache.copyBounded(input, output)
+                }
             }
             true
         }
 
     /** Bytes + mime of an embedded cid: image. Pro only. */
     fun fetchEmbeddedByCid(uid: Long, cid: String, maxBytes: Int = 3_000_000): Pair<ByteArray, String>? =
-        withFolder { folder ->
+        withFolder(uidTarget = true) { folder ->
             val m = folder.getMessageByUID(uid) ?: return@withFolder null
             val part = BodyExtractor.findCidPart(m, cid) ?: return@withFolder null
             val mime = runCatching { part.contentType.substringBefore(';').trim().lowercase() }
                 .getOrDefault("image/*")
-            val bytes = part.inputStream.use { it.readBytes() }
-            if (bytes.size > maxBytes) null else bytes to mime
+            if (part.size > maxBytes) return@withFolder null
+            val output = java.io.ByteArrayOutputStream()
+            part.inputStream.use { input ->
+                com.shomer.email.attach.AttachmentCache.copyBounded(input, output, maxBytes.toLong())
+            }
+            output.toByteArray() to mime
         }
 
     /** Best-effort Trash folder detection. */
     /** The server's Drafts folder: the \\Drafts special-use mark first, then by name. */
     fun findDraftsFolder(): String? = withStore { store ->
-        val all = store.defaultFolder.list("*")
-            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
-        val marked = all.firstOrNull { f ->
+        val all = store.defaultFolder.list("*").asSequence()
+            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 && it.fullName.length in 1..512 }
+            .toList()
+        val marked = all.filter { f ->
             (f as? IMAPFolder)?.attributes?.any { it.equals("\\Drafts", true) } == true
-        }
-        (marked ?: all.firstOrNull { it.name.equals("Drafts", true) || it.name.equals("Draft", true) }
-            ?: all.firstOrNull { it.name.contains("draft", true) })?.fullName
+        }.map { it.fullName }
+        chooseDraftFolder(marked, all.map { it.fullName })
     }
 
-    /**
-     * Put [msg] in [draftsFolder] with the \\Draft flag and remove our older
-     * copy [oldUid] (if any). Returns the new UID, or -1 if the server gave none.
-     */
-    fun saveDraft(msg: javax.mail.internet.MimeMessage, draftsFolder: String, oldUid: Long): Long =
-        withStore { store ->
-            val folder = store.getFolder(draftsFolder) as IMAPFolder
-            folder.open(Folder.READ_WRITE)
-            try {
-                msg.setFlag(Flags.Flag.DRAFT, true)
-                msg.setFlag(Flags.Flag.SEEN, true)
-                val uids = folder.appendUIDMessages(arrayOf(msg))
-                if (oldUid > 0) {
-                    folder.getMessageByUID(oldUid)?.let {
-                        it.setFlag(Flags.Flag.DELETED, true)
-                        folder.expunge()
-                    }
-                }
-                uids?.firstOrNull()?.uid ?: -1L
-            } finally {
-                runCatching { folder.close(false) }
+    data class DraftCopy(val uid: Long, val uidValidity: Long)
+
+    class DraftCopyUnconfirmed : java.io.IOException("Server draft copy couldn't be verified")
+
+    /** Confirm exact identity, not merely IMAP SEARCH's substring match. */
+    private fun exactDraftUid(folder: IMAPFolder, messageId: String): Long? {
+        val search = folder.doCommand {
+            ServerSearch.run(it, javax.mail.search.HeaderTerm("Message-ID", messageId), UidPaging.MAX_SEARCH_HITS)
+        } as ServerSearch.Result
+        val hits = if (search.newest.isEmpty()) emptyArray()
+            else folder.getMessagesByUID(search.newest).filterNotNull().toTypedArray()
+        if (search.truncated || hits.map { folder.getUID(it) }.toSet() != search.newest.toSet())
+            throw DraftCopyUnconfirmed()
+        if (hits.isNotEmpty()) folder.fetch(hits, FetchProfile().apply {
+            add(UIDFolder.FetchProfileItem.UID)
+            add(FetchProfile.Item.FLAGS)
+            add("Message-ID")
+        })
+        val candidates = hits.map {
+            val header = SentMessageIdentity.expected(it.getHeader("Message-ID")) ?: throw DraftCopyUnconfirmed()
+            Triple(folder.getUID(it), header, it.isSet(Flags.Flag.DRAFT) && !it.isSet(Flags.Flag.DELETED))
+        }.filter { it.second == messageId }
+        if (candidates.isEmpty()) return null
+        return candidates.singleOrNull()?.takeIf { it.third }?.first ?: throw DraftCopyUnconfirmed()
+    }
+
+    /** No automatic second APPEND after an ambiguous handoff. */
+    fun appendDraftCopy(
+        msg: javax.mail.internet.MimeMessage, messageId: String, old: DraftCopy?,
+        beforeAppend: (Long) -> Unit
+    ): DraftCopy = withFolder(readWrite = true) { folder ->
+        val validity = folder.uidValidity
+        if (old != null && old.uidValidity == validity && folder.getMessageByUID(old.uid) != null) {
+            folder.doCommand { protocol ->
+                if (!protocol.hasCapability("UIDPLUS")) throw SafeDeleteUnavailable()
+                null
             }
         }
+        msg.setHeader("Message-ID", messageId)
+        msg.setFlag(Flags.Flag.DRAFT, true)
+        msg.setFlag(Flags.Flag.SEEN, true)
+        beforeAppend(validity)
+        val append = folder.appendUIDMessages(arrayOf(msg))?.firstOrNull()
+        val uid = append?.takeIf { it.uidvalidity == validity && it.uid > 0 }?.uid
+            ?: exactDraftUid(folder, messageId) ?: throw DraftCopyUnconfirmed()
+        DraftCopy(uid, validity)
+    }
+
+    fun findDraftCopy(messageId: String): DraftCopy? = withFolder { folder ->
+        exactDraftUid(folder, messageId)?.let { DraftCopy(it, folder.uidValidity) }
+    }
+
+    fun knownDraftCopy(uid: Long): DraftCopy? = withFolder(uidTarget = true) { folder ->
+        val message = folder.getMessageByUID(uid) ?: return@withFolder null
+        if (message.isSet(Flags.Flag.DRAFT) && !message.isSet(Flags.Flag.DELETED)) DraftCopy(uid, folder.uidValidity)
+        else null
+    }
+
+    /** Already missing is success only after an authoritative exact UID query. */
+    fun removeDraftCopy(uid: Long) = withFolder(readWrite = true, uidTarget = true) { folder ->
+        require(uid in 1..UidPaging.MAX_UID)
+        folder.doCommand { protocol ->
+            val reply = protocol.command("UID SEARCH", Argument().apply {
+                writeAtom("UID")
+                writeAtom(uid.toString())
+            })
+            val hits = try { ServerSearch.collect(reply, 1) } finally { protocol.notifyResponseHandlers(reply) }
+            if (hits.truncated || hits.newest.any { it != uid }) throw DraftCopyUnconfirmed()
+            if (hits.newest.any()) deleteExact(protocol, listOf(uid))
+            null
+        }
+        Unit
+    }
 
     /** What [appendSent] did. */
-    enum class SentCopy { SAVED, ALREADY_THERE, GMAIL_SKIPPED, NO_SENT_FOLDER }
+    enum class SentCopy { SAVED, ALREADY_THERE, WAIT_FOR_AUTOFILING, NO_SENT_FOLDER }
 
     /**
-     * Put a copy of a mail we just sent by SMTP into the account's Sent
-     * folder. Skipped for Gmail and Google Workspace (they file sent mail
-     * themselves; a second copy would show twice in the thread). Gmail is
-     * known by the host name, or by the server announcing X-GM-EXT-1 (which
-     * also catches Workspace accounts on their own domain). Before appending,
-     * the Sent folder is searched for the mail's Message-ID, so a retry can
-     * never leave two copies.
+     * Verify exact filing, never infer success from IMAP provider alone. For mail actually
+     * submitted through Google SMTP, do not auto-append into a Google mailbox if the
+     * provider's automatic filing cannot yet be verified; retain the staged copy.
      */
-    fun appendSent(raw: ByteArray): SentCopy = withStore { store ->
-        if (isGmailHost(account.imapHost) ||
-            (store as? com.sun.mail.imap.IMAPStore)?.hasCapability("X-GM-EXT-1") == true
-        ) return@withStore SentCopy.GMAIL_SKIPPED
+    fun appendSent(raw: ByteArray): SentCopy = appendSent(raw.inputStream())
+
+    fun appendSent(raw: java.io.InputStream, googleSmtp: Boolean = false): SentCopy = withStore { store ->
+        val expectedAutoFile = googleSmtp && (isGmailHost(account.imapHost) ||
+            (store as? com.sun.mail.imap.IMAPStore)?.hasCapability("X-GM-EXT-1") == true)
         val name = findSentFolder(store) ?: return@withStore SentCopy.NO_SENT_FOLDER
-        val msg = javax.mail.internet.MimeMessage(session(), raw.inputStream())
+        val msg = javax.mail.internet.MimeMessage(session(), raw)
         val folder = store.getFolder(name) as IMAPFolder
         folder.open(Folder.READ_WRITE)
         try {
-            val mid = msg.messageID
-            if (!mid.isNullOrBlank() &&
-                folder.search(javax.mail.search.HeaderTerm("Message-ID", mid)).isNotEmpty()
-            ) return@withStore SentCopy.ALREADY_THERE
+            val mid = SentMessageIdentity.expected(msg.getHeader("Message-ID"))
+                ?: throw java.io.IOException("Could not identify the staged Sent copy")
+            // UID SEARCH is server-only. HEADER searches by substring, so
+            // resolve exact UIDs and retrieve headers before deciding.
+            val search = folder.doCommand {
+                ServerSearch.run(it, javax.mail.search.HeaderTerm("Message-ID", mid), UidPaging.MAX_SEARCH_HITS)
+            } as ServerSearch.Result
+            val hits = if (search.newest.isEmpty()) emptyArray() else
+                folder.getMessagesByUID(search.newest).filterNotNull().toTypedArray()
+            if (hits.isNotEmpty()) folder.fetch(hits, FetchProfile().apply {
+                add(UIDFolder.FetchProfileItem.UID)
+                add(FetchProfile.Item.FLAGS)
+                add("Message-ID")
+            })
+            val candidates = hits.map {
+                SentMessageIdentity.Candidate(folder.getUID(it), it.getHeader("Message-ID").orEmpty().toList(),
+                    it.isSet(Flags.Flag.DELETED))
+            }
+            when (SentMessageIdentity.check(mid, search.newest, search.truncated, candidates)) {
+                SentMessageIdentity.Result.PRESENT -> return@withStore SentCopy.ALREADY_THERE
+                SentMessageIdentity.Result.ABSENT -> if (expectedAutoFile) return@withStore SentCopy.WAIT_FOR_AUTOFILING else Unit
+                SentMessageIdentity.Result.UNVERIFIED -> throw java.io.IOException("Could not verify a Sent copy")
+            }
             msg.setFlag(Flags.Flag.SEEN, true)
             folder.appendMessages(arrayOf(msg))
             SentCopy.SAVED
@@ -371,24 +712,38 @@ class ImapService(
     }
 
     private fun findSentFolder(store: javax.mail.Store): String? {
-        val all = store.defaultFolder.list("*")
-            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
-        all.firstOrNull { f ->
+        val all = store.defaultFolder.list("*").asSequence()
+            .filter { (it.type and Folder.HOLDS_MESSAGES) != 0 && it.fullName.length in 1..512 }
+            .toList()
+        val marked = all.filter { f ->
             (f as? IMAPFolder)?.attributes?.any { it.equals("\\Sent", true) } == true
-        }?.let { return it.fullName }
-        val known = listOf("Sent", "Sent Items", "Sent Mail", "[Gmail]/Sent Mail", "INBOX.Sent", "INBOX/Sent", "Sent Messages")
-        for (k in known) all.firstOrNull { it.fullName.equals(k, true) }?.let { return it.fullName }
-        for (k in known) all.firstOrNull { it.name.equals(k, true) }?.let { return it.fullName }
-        return null
+        }.map { it.fullName }
+        return chooseSentFolder(marked, all.map { it.fullName })
     }
 
-    fun findTrashFolder(): String? {
-        val names = runCatching { listFolders() }.getOrDefault(emptyList())
-        return names.firstOrNull { it.equals("Trash", true) }
-            ?: names.firstOrNull { it.substringAfterLast('/').equals("Trash", true) }
-            ?: names.firstOrNull { it.contains("trash", true) }
-            ?: names.firstOrNull { it.contains("deleted", true) }
+    fun findTrashFolder(): String? = withStore { store ->
+        val all = store.defaultFolder.list("*").filter { (it.type and Folder.HOLDS_MESSAGES) != 0 }
+        (all.firstOrNull { folder ->
+            (folder as? IMAPFolder)?.attributes?.any { it.equals("\\Trash", true) } == true
+        } ?: all.firstOrNull { it.name.equals("Trash", true) || it.name.equals("Deleted Items", true) })?.fullName
     }
+}
+
+/** No fallback to a fuzzy basename or an unknown shared hierarchy. */
+internal fun chooseDraftFolder(specialUse: List<String>, names: List<String>): String? {
+    val special = specialUse.distinct()
+    if (special.isNotEmpty()) return special.singleOrNull()
+    val exact = setOf("drafts", "draft", "inbox.drafts", "inbox/drafts", "[gmail]/drafts", "[google mail]/drafts")
+    return names.distinct().filter { it.lowercase(java.util.Locale.ROOT) in exact }.singleOrNull()
+}
+
+/** A local Sent copy must not be filed into an inferred shared mailbox. */
+internal fun chooseSentFolder(specialUse: List<String>, names: List<String>): String? {
+    val special = specialUse.distinct()
+    if (special.isNotEmpty()) return special.singleOrNull()
+    val exact = setOf("sent", "sent items", "sent mail", "[gmail]/sent mail", "[google mail]/sent mail",
+        "inbox.sent", "inbox/sent", "sent messages")
+    return names.distinct().filter { it.lowercase(java.util.Locale.ROOT) in exact }.singleOrNull()
 }
 
 /** Gmail / Googlemail IMAP host (Workspace on a custom domain is caught by X-GM-EXT-1). */

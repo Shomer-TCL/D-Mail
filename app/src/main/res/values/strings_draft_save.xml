@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="draft_saving_local">Saving draft on this phone…</string>
+    <string name="draft_saved_separately">The original draft changed. Your edits were saved as a separate draft.</string>
+    <string name="draft_changed_refresh">Draft changed. Reopen Drafts and try again.</string>
+</resources>

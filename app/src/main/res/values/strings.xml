@@ -68,6 +68,9 @@
 
     <!-- Read -->
     <string name="read_loading">Loading…</string>
+    <string name="read_retry_body">Retry loading message</string>
+    <string name="read_body_server">The mail server couldn’t load this message. Try again.</string>
+    <string name="read_body_missing">The message is no longer in this folder. Go back and refresh.</string>
     <string name="read_offline">Offline — this message\'s text isn\'t saved yet. Refresh while online to save it.</string>
     <string name="read_meta_blocked">%1$s — %2$d attachment/remote part(s) not downloaded</string>
     <string name="read_no_more">No more messages.</string>
@@ -111,7 +114,7 @@
     <string name="setup_provider">Email provider</string>
     <string name="provider_custom">Custom (enter servers manually)</string>
     <string name="hint_provider_gmail">Gmail needs an app password (your normal password won\'t work): Google Account → Security → 2-Step Verification → App passwords.</string>
-    <string name="hint_provider_outlook">Outlook usually needs an app password: account.microsoft.com → Security → Advanced security options → App passwords.</string>
+    <string name="hint_provider_outlook">This preset needs Microsoft modern sign-in, which D-Mail does not support. An Outlook app password cannot enable IMAP here.</string>
     <string name="hint_provider_yahoo">Yahoo needs an app password: Yahoo Account → Security → Generate app password.</string>
     <string name="hint_provider_icloud">iCloud needs an app-specific password: appleid.apple.com → Sign-In and Security → App-Specific Passwords.</string>
     <string name="hint_provider_aol">AOL needs an app password: AOL Account → Security → Generate app password.</string>
@@ -158,16 +161,17 @@
     <!-- Notifications -->
     <string name="notify_channel_name">New mail</string>
     <string name="settings_notifications">New mail notifications</string>
+    <string name="notify_start_note">Alerts start after the first successful check.</string>
     <string name="settings_notify_off">Off</string>
     <string name="settings_notify_all">All accounts</string>
     <string name="settings_notify_selected">Selected accounts…</string>
     <string name="settings_notify_content">Notification content</string>
-    <string name="settings_notify_show">Show sender &amp; subject</string>
+    <string name="settings_notify_show">Show sender &amp; subject (opt in)</string>
     <string name="settings_notify_hide">Hide details (count only)</string>
     <string name="notify_pick_title">Notify for which accounts?</string>
     <plurals name="new_messages">
-        <item quantity="one">%d new message</item>
-        <item quantity="other">%d new messages</item>
+        <item quantity="one">%d new arrival</item>
+        <item quantity="other">%d new arrivals</item>
     </plurals>
 
     <!-- Tap-to-copy / pure text -->
@@ -206,6 +210,7 @@
         <item quantity="other">📎 %d attachments</item>
     </plurals>
     <string name="read_attachments_title">Attachments</string>
+    <string name="read_attachment_duplicate_fmt">%1$d/%2$d · %3$s</string>
     <string name="att_open">Open with another app</string>
     <string name="att_save">Save to Downloads</string>
     <string name="att_downloading">Downloading…</string>
@@ -216,14 +221,31 @@
     <string name="compose_attach">Attach</string>
     <string name="compose_attached_fmt">📎 %1$d attached: %2$s</string>
     <string name="compose_remove_title">Remove attachment</string>
+    <string name="compose_finishing_queue">Finishing this message’s Outbox save…</string>
+    <string name="compose_saved_too_large">This saved draft is too large to open safely. It has not been changed.</string>
+    <string name="compose_text_limit">The message or its addresses are too long. Shorten them before saving or sending.</string>
+    <string name="compose_attachment_storage_full">Draft attachment storage is full. Clear unused draft attachments and try again.</string>
+    <string name="compose_recovery_already_open">This recovered draft is already open.</string>
+    <string name="compose_attachment_copy_failed">Could not make private working copies of the draft files. Free space and try reopening it.</string>
+    <string name="compose_share_account">Choose the sending account</string>
+    <string name="compose_share_unavailable">Could not open this share.</string>
+    <string name="compose_share_files_unavailable">Some shared files could not be attached.</string>
+    <string name="compose_share_text_truncated">Shared text was shortened. Review it before sending.</string>
+    <plurals name="compose_files_skipped">
+        <item quantity="one">%1$d file skipped. Limits: %2$d per selection, %3$d per draft.</item>
+        <item quantity="other">%1$d files skipped. Limits: %2$d per selection, %3$d per draft.</item>
+    </plurals>
+    <string name="compose_remove_excess_attachments_fmt">Remove attachments before sending. Limit: %1$d per draft.</string>
+    <string name="compose_attachment_limit_fmt">This draft has reached the %1$d-attachment limit.</string>
     <string name="compose_too_big">Attachments too large (20 MB total limit).</string>
     <string name="compose_attach_failed">Could not attach that file.</string>
+    <string name="compose_system_picker_failed">Could not open the system file picker.</string>
 
     <!-- v0.7: images (Pro) -->
     <string name="settings_view_mode">Default message view</string>
     <string name="view_text">Text only</string>
     <string name="view_textimg">Text + images (OK to load)</string>
-    <string name="view_html">Original HTML</string>
+    <string name="view_html">Formatted text and images</string>
     <string name="read_meta_pro_fmt">%1$s · %2$s</string>
     <plurals name="images_load_all_fmt">
         <item quantity="one">🖼 %d image</item>
@@ -282,6 +304,7 @@
     <string name="search_title">Search all mail in this folder</string>
     <string name="search_hint">Words, name or address</string>
     <string name="search_go">Search</string>
+    <string name="search_empty">Enter something to search for</string>
     <string name="search_title_fmt">Search: %1$s (%2$s)</string>
     <string name="search_server">Searching the server… (saved mail shown first)</string>
     <string name="search_done_fmt">%1$d found. Back leaves the search.</string>
@@ -299,6 +322,8 @@
     <string name="contacts_add_cc">Cc: contacts</string>
     <string name="contacts_type_hint">Type a name on the keypad (T9).</string>
     <string name="contacts_filter_fmt">T9 %1$s: %2$d found. Back erases.</string>
+    <string name="contacts_permission_settings">Contacts access is off. You can type an address, or allow Contacts in app settings.</string>
+    <string name="contacts_permission_open_settings">App settings</string>
     <string name="contacts_need_permission">Allow Contacts, then press the button again.</string>
     <string name="contacts_none">No contacts with an email address on this phone.</string>
     <!-- Conversation view -->
@@ -337,19 +362,19 @@
     <string name="draft_delete_confirm">Delete this draft?</string>
     <string name="menu_drafts_fmt">Drafts (%1$d)</string>
     <string name="menu_outbox_fmt">Outbox (%1$d)</string>
-    <string name="outbox_title">Outbox: waiting to send</string>
-    <string name="outbox_none">The Outbox is empty.</string>
+    <string name="outbox_title_fmt">Outbox: %1$s</string>
+    <string name="outbox_none_fmt">No Outbox mail for %1$s.</string>
     <string name="outbox_waiting">Waiting for a connection</string>
     <string name="outbox_retrying_fmt">Tried %1$d times: %2$s</string>
     <string name="outbox_stuck_fmt">Stopped trying: %1$s. Pick Send now to try again.</string>
-    <string name="outbox_send_all">Send all now</string>
+    <string name="outbox_send_all_fmt">Send all now (%1$d)</string>
     <string name="outbox_send_now">Send now</string>
     <string name="outbox_edit">Edit (moves it back to Drafts)</string>
     <string name="outbox_delete">Delete</string>
     <string name="outbox_delete_confirm">Delete this mail without sending it?</string>
     <string name="outbox_sending">Sending from the Outbox…</string>
     <string name="outbox_queued_offline">No connection. It is in the Outbox and goes by itself when you are back online.</string>
-    <string name="outbox_queued">Put in the Outbox. It will keep trying by itself.</string>
+    <string name="outbox_queued">Queued in the Outbox.</string>
     <string name="outbox_send_failed_fmt">Could not send: %1$s</string>
     <string name="outbox_put">Put in Outbox, retry later</string>
     <!-- Hold-to-record voice note -->
@@ -358,4 +383,103 @@
     <string name="rec_failed">Could not start the microphone</string>
     <string name="hold_rec_too_short">Too short; nothing attached</string>
     <string name="hold_rec_attached_fmt">Voice note attached: %1$s</string>
+    <string name="att_download_too_big">This attachment is too large for D-Mail.</string>
+    <string name="read_view_mode">View mode</string>
+    <string name="read_details_title">Message details</string>
+    <string name="read_details_from">From</string>
+    <string name="read_details_reply_to">Reply-To</string>
+    <string name="read_details_to">To</string>
+    <string name="read_details_cc">Cc</string>
+    <string name="read_details_subject">Subject</string>
+    <string name="read_prepare_compose">Preparing your draft…</string>
+    <string name="compose_original_not_available">The original text is unavailable. You can reply without including it.</string>
+    <string name="compose_reply_without_quote">Reply without quote</string>
+    <string name="read_render_limited">Only the beginning of this message could be displayed.</string>
+    <string name="img_remote_once_explanation">Loading remote images for this message can tell the image host that it was opened. Only direct public HTTPS image links are allowed.</string>
+    <string name="read_details_account">Mailbox account</string>
+    <string name="read_details_not_cached">Not saved on this phone</string>
+    <string name="read_details_not_present">Not included</string>
+    <string name="read_details_unavailable">Address unavailable</string>
+    <string name="action_reply_all">Reply all</string>
+    <string name="reply_recipient_missing">No reply address for this message.</string>
+    <string name="compose_source_unavailable">Couldn’t load this message. Refresh and try again.</string>
+    <string name="compose_quote_truncated">Only the beginning of the original message fits in this draft. The original message is unchanged.</string>
+    <string name="compose_use_shortened_text">Use shortened text</string>
+    <string name="compose_headers_too_large">This message has too much address or header information to open this draft safely.</string>
+    <string name="forward_no_text">This message has no text to forward.</string>
+    <string name="forward_no_text_after_shortening">Could not recover any text from the limited copy of this message.</string>
+    <string name="forward_text_only_explanation">D-Mail can forward the text, but the attachments won’t be included.</string>
+    <string name="forward_without_attachments">Forward without attachments</string>
+    <string name="compose_latest_edit_unavailable">Your latest edit could not be recovered. Check Drafts for saved or recovered copies.</string>
+    <string name="draft_unavailable">That draft is no longer available.</string>
+    <string name="draft_recovered_fmt">Recovered edit: %1$s</string>
+    <string name="draft_recovery_failed">Couldn’t save this draft on the phone.</string>
+    <string name="compose_account_unavailable">This draft’s email account is no longer available.</string>
+    <string name="compose_importing">Adding attachments…</string>
+    <string name="compose_import_cancelled">Stopped adding attachments.</string>
+    <string name="compose_missing_attachment">Remove or replace missing attachments before sending.</string>
+    <string name="compose_attachment_missing_fmt">%1$s (missing)</string>
+    <string name="outbox_invalid_recipient">Check the email addresses before sending.</string>
+    <string name="outbox_queue_failed">Could not save this message to the Outbox. Your draft is still here.</string>
+    <string name="outbox_error_account">The sending account is no longer available.</string>
+    <string name="outbox_error_content">Could not prepare the message or its attachments.</string>
+    <string name="outbox_error_auth">Sign-in was rejected. Check the sending account.</string>
+    <string name="outbox_error_rejected">The outgoing mail server rejected this message.</string>
+    <string name="outbox_error_try_later">The outgoing mail server asked to try again later.</string>
+    <string name="outbox_error_connect">Could not reach the outgoing mail server.</string>
+    <string name="outbox_uncertain">Could not confirm whether it sent</string>
+    <string name="outbox_accepted">Mail server accepted; saving the Sent copy</string>
+    <string name="outbox_retry_status_fmt">Waiting to retry: %1$s</string>
+    <string name="outbox_from_fmt">From: %1$s</string>
+    <string name="outbox_uncertain_explanation">Check Sent before sending another copy. D-Mail will not resend this message automatically.</string>
+    <string name="outbox_remove_record">Remove this record</string>
+    <string name="outbox_remove_uncertain_confirm">Remove this Outbox record? The message may already have been sent.</string>
+    <string name="outbox_changed">This message changed. Reopen the Outbox to check it.</string>
+    <string name="setup_new_account_for_changed_mailbox">Add this as a new account to keep its mail and drafts separate.</string>
+    <string name="mailbox_mutation_refresh_before_retry">The server may already have applied this change. Refresh the folder before trying again.</string>
+    <string name="mailbox_changed_refresh">This folder changed. Refresh it and try again.</string>
+    <string name="mailbox_targeted_delete_unavailable">This server cannot safely delete only the selected mail.</string>
+    <string name="mailbox_no_trash">Trash is unavailable. Nothing was deleted.</string>
+    <string name="mailbox_already_trash">This mail is already in Trash.</string>
+    <string name="mailbox_flag_failed">Couldn’t update the mailbox. The change wasn’t saved here.</string>
+    <string name="mailbox_moved">Mail moved.</string>
+    <string name="mailbox_move_interrupted">Move not finished</string>
+    <string name="mailbox_move_uncertain">The server may have copied the mail. D-Mail will not copy it again. Refresh the source and check the original destination before removing anything.</string>
+    <string name="mailbox_move_copied">The server confirmed the copy, but D-Mail could not confirm removal from the source. Refresh both folders. If the destination copy is present and the original remains, you can remove the original separately.</string>
+    <string name="mailbox_move_journal_unavailable">The move wasn’t sent because D-Mail couldn’t save a local recovery record.</string>
+    <string name="sent_copy_menu">Sent copies</string>
+    <string name="sent_copy_pending_fmt">Waiting to save to Sent: %1$d</string>
+    <string name="sent_copy_failed_fmt">Couldn’t save to Sent: %1$d. The messages were sent.</string>
+    <string name="sent_copy_folder_missing">Couldn’t find a Sent folder for some copies.</string>
+    <string name="sent_copy_none">No Sent copies are waiting.</string>
+    <string name="sent_copy_retry">Retry saving copies</string>
+    <string name="sent_copy_retry_queued">Sent copies will be retried. No mail will be sent again.</string>
+    <string name="setup_stage_incoming">Incoming mail</string>
+    <string name="setup_stage_outgoing">Outgoing mail</string>
+    <string name="setup_stage_failure_fmt">%1$s: %2$s</string>
+    <string name="setup_sign_in_failure">Sign-in was rejected. Check your email and password or app password.</string>
+    <string name="setup_secure_failure">Couldn’t connect securely. Check the server name, port and security setting.</string>
+    <string name="setup_network_failure">Couldn’t reach the server. Check your connection and server address.</string>
+    <string name="setup_inbox_failure">The server didn’t provide an Inbox.</string>
+    <string name="setup_server_failure">The server couldn’t finish the check. Verify its settings and try again.</string>
+    <string name="setup_store_failure">Couldn’t save this account on the phone.</string>
+    <string name="notify_system_settings">Enable notifications in Android settings</string>
+    <string name="mail_sync_sign_in">Sign-in rejected. Check your account settings.</string>
+    <string name="mail_sync_security">Couldn’t securely connect to the mail server.</string>
+    <string name="mail_sync_network">Couldn’t reach the mail server. Check your connection.</string>
+    <string name="mail_sync_folder">This folder is no longer available.</string>
+    <string name="mail_sync_server">Couldn’t sync mail. Try refreshing.</string>
+    <string name="list_loading_older">Loading older mail…</string>
+    <string name="list_older_failure_fmt">Could not load older mail. %1$s</string>
+    <string name="list_older_cached_failure_fmt">Could not load older mail. %1$s Showing saved mail.</string>
+    <string name="list_cached_failure_fmt">%1$s Showing saved mail.</string>
+    <string name="search_cached_failure_fmt">%1$s Found %2$d in saved mail.</string>
+    <string name="account_store_unavailable">Could not open your saved accounts. Your settings were not replaced. Reopen D-Mail to try again.</string>
+    <string name="setup_invalid_email">Enter one valid email address for this account.</string>
+    <string name="setup_custom_auth_note">Leave either login blank to use the email address. Both servers use the same password. Modern (OAuth) sign-in is not available.</string>
+    <string name="hint_imap_username">Incoming login (optional)</string>
+    <string name="hint_smtp_username">Outgoing login (optional)</string>
+    <string name="setup_saving">Saving account…</string>
+    <string name="remove_account_cleanup_pending">The account was removed, but some local data could not be cleared yet. D-Mail will retry when it next opens.</string>
+    <string name="account_order_failed">Could not save the account order. Try again.</string>
 </resources>
