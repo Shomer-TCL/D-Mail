@@ -11,8 +11,8 @@ android {
         // minSdk 23: androidx.security-crypto (encrypted credential storage) requires API 23+.
         minSdk = 23
         targetSdk = 34
-        versionCode = 15
-        versionName = "0.8.2"
+        versionCode = 1
+        versionName = "0.1.0"
     }
 
     // Four installable editions. Each supplies a separate FlavorConfig.kt
