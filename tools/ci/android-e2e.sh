@@ -6,14 +6,14 @@ trap 'echo "android-e2e.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 image='system-images;android-30;default;x86_64'
 sdkmanager 'emulator' "$image"
 echo no | avdmanager create avd --name shomer-e2e --package "$image" --device pixel_2 --force
-# Runner disks vary (4-7 GB free); the 6 GB default data partition no longer fits.
-printf 'disk.dataPartition.size=2048M\n' >> "${ANDROID_AVD_HOME:-$HOME/.android/avd}/shomer-e2e.avd/config.ini"
+# Runner disks vary (4-7 GB free); the 6 GB default data partition no longer fits,
+# so the emulator below gets -partition-size 2048.
 test -c /dev/kvm
 sudo chgrp "$(id -gn)" /dev/kvm
 sudo chmod g+rw /dev/kvm
 
 export ANDROID_SERIAL=emulator-5554
-emulator -avd shomer-e2e -port 5554 -accel on -no-window -no-audio -no-boot-anim \
+emulator -avd shomer-e2e -partition-size 2048 -port 5554 -accel on -no-window -no-audio -no-boot-anim \
   -gpu swiftshader_indirect -memory 2048 -no-snapshot -wipe-data >"$RUNNER_TEMP/emulator.log" 2>&1 &
 emulator_pid=$!
 diagnostics() {
