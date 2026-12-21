@@ -27,6 +27,9 @@ jobs:
             printf '%s\n' "$d" >> "$GITHUB_PATH"
           done
           test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # Current runner images write AVDs where the emulator does not look; pin one place for both.
+          mkdir -p "$HOME/.android/avd"
+          printf 'ANDROID_AVD_HOME=%s\n' "$HOME/.android/avd" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
