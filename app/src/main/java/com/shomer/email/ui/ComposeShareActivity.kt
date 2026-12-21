@@ -73,7 +73,7 @@ class ComposeShareActivity : AppCompatActivity() {
                 .setItems(accounts.map { it.email }.toTypedArray()) { _, which -> open(accounts[which].id) }
                 .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
                 .setOnCancelListener { finish() }
-                .show().getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                .showWithSoftKeys().getButton(DialogInterface.BUTTON_NEGATIVE).apply {
                     isFocusableInTouchMode = true
                     requestFocus()
                 }

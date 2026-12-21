@@ -1,5 +1,6 @@
 package com.shomer.email
 
+import com.shomer.email.ui.showWithSoftKeys
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
@@ -29,7 +30,7 @@ class LauncherActivity : ScaledActivity() {
             val (accounts, cleaned) = state.getOrElse {
                 AlertDialog.Builder(this@LauncherActivity).setMessage(R.string.account_store_unavailable)
                     .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
-                    .setOnCancelListener { finish() }.show()
+                    .setOnCancelListener { finish() }.showWithSoftKeys()
                 return@launch
             }
             if (!cleaned) Toast.makeText(this@LauncherActivity, R.string.remove_account_cleanup_pending,

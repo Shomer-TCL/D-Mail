@@ -24,7 +24,7 @@ internal fun showInboxSearchDialog(
         .setView(field)
         .setPositiveButton(R.string.search_go, null)
         .setNegativeButton(android.R.string.cancel, null)
-        .show()
+        .showWithSoftKeys()
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
         val query = field.text.toString().trim()
         if (query.isEmpty()) {

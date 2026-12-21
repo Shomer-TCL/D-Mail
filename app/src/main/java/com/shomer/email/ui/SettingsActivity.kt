@@ -245,7 +245,7 @@ class SettingsActivity : SoftKeyActivity() {
                     editSignature(accounts[i].id, accounts[i].email)
                 }
                 .setNegativeButton(android.R.string.cancel, null)
-                .show()
+                .showWithSoftKeys()
         }
     }
 
@@ -265,7 +265,7 @@ class SettingsActivity : SoftKeyActivity() {
                 Toast.makeText(this, R.string.signature_saved, Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
         field.requestFocus()
     }
 
@@ -297,7 +297,7 @@ class SettingsActivity : SoftKeyActivity() {
             .setPositiveButton(android.R.string.ok, null)
         if (rows.isEmpty()) dialog.setMessage(R.string.mailcheck_no_accounts)
         else dialog.setItems(rows.toTypedArray(), null)
-        dialog.show()
+        dialog.showWithSoftKeys()
     }
 
     private fun updateNotificationControls() {
@@ -339,7 +339,7 @@ class SettingsActivity : SoftKeyActivity() {
                 Notifier.ensureScheduled(this)
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
     }
 
     private fun requestNotifyPermission() {

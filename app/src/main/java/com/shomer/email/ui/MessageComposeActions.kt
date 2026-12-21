@@ -156,7 +156,7 @@ internal object MessageComposeActions {
                 shortened -> R.string.compose_use_shortened_text
                 else -> R.string.forward_without_attachments
             }) { _, _ -> if (valid()) context.startActivity(draft) }
-            .setNegativeButton(android.R.string.cancel, null).show().apply {
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys().apply {
                 getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
                     isFocusableInTouchMode = true
                     requestFocus()

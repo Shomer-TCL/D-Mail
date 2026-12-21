@@ -438,6 +438,7 @@ class ComposeActivity : SoftKeyActivity() {
         sendConfirmation = dialog
         holdToRecord.cancel()
         dialog.show()
+        dialog.wireSoftKeys()
         // First OK after opening is safe. Directional movement is needed to Queue.
         dialog.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
             isFocusableInTouchMode = true
@@ -785,7 +786,7 @@ class ComposeActivity : SoftKeyActivity() {
         draftSaveDialog = AlertDialog.Builder(this)
             .setMessage(R.string.draft_saving_local)
             .setCancelable(false)
-            .show()
+            .showWithSoftKeys()
         lifecycleScope.launch {
             val result = operation.result.await()
             draftSaveDialog?.dismiss()
@@ -879,7 +880,7 @@ class ComposeActivity : SoftKeyActivity() {
                         .setMessage(R.string.stale_send_detail)
                         .setPositiveButton(R.string.draft_save) { _, _ -> saveDraft() }
                         .setNegativeButton(R.string.compose_keep_editing, null)
-                        .show()
+                        .showWithSoftKeys()
                     conflict.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
                         isFocusableInTouchMode = true
                         requestFocus()
@@ -926,7 +927,7 @@ class ComposeActivity : SoftKeyActivity() {
                     1 -> closeComposer()
                 }
             }
-            .show()
+            .showWithSoftKeys()
     }
 
     private fun cancelContactLookup() {
@@ -958,7 +959,7 @@ class ComposeActivity : SoftKeyActivity() {
                     runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         Uri.fromParts("package", packageName, null))) }
                 }
-                .setNegativeButton(android.R.string.cancel, null).show()
+                .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
             dialog.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
                 isFocusableInTouchMode = true
                 requestFocus()
@@ -1165,7 +1166,7 @@ class ComposeActivity : SoftKeyActivity() {
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
     }
 
     private fun refreshAttachedLabel() {
@@ -1197,7 +1198,7 @@ class ComposeActivity : SoftKeyActivity() {
                 writeRecovery(strict = true)
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
     }
 }
 

@@ -1,5 +1,6 @@
 package com.shomer.email.mail
 
+import com.shomer.email.ui.showWithSoftKeys
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -229,7 +230,7 @@ object PendingMail {
                                 }
                             }
                         }
-                        detail.show()
+                        detail.showWithSoftKeys()
                     }
                 }
             }
@@ -238,7 +239,7 @@ object PendingMail {
             }
             AlertDialog.Builder(ctx).setTitle(R.string.draft_sync_menu)
                 .setItems(labels.map { it.first }.toTypedArray()) { _, i -> labels[i].second() }
-                .setNegativeButton(android.R.string.cancel, null).show()
+                .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
         }
     }
 
@@ -286,14 +287,14 @@ object PendingMail {
                                         android.widget.Toast.LENGTH_LONG).show()
                                 }
                             }
-                            .setNegativeButton(android.R.string.cancel, null).show()
+                            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
                         confirm.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
                             isFocusableInTouchMode = true
                             requestFocus()
                         }
                     }
                 }
-                .setNegativeButton(android.R.string.cancel, null).show()
+                .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
         }
     }
 

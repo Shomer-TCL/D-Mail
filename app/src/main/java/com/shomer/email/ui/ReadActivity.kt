@@ -418,7 +418,7 @@ class ReadActivity : SoftKeyActivity() {
                 if (messageScope.isCurrent(token)) attachmentActions(origin, token, metas[which])
             }
             .setNegativeButton(R.string.link_close, null)
-            .show()
+            .showWithSoftKeys()
     }
 
     /** Exact account/generation/part check. The same short account gate covers
@@ -449,7 +449,7 @@ class ReadActivity : SoftKeyActivity() {
             .setItems(arrayOf(getString(R.string.att_open), getString(R.string.att_save))) { _, which ->
                 withAttachmentFile(origin, token, meta, save = which == 1)
             }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
     private fun withAttachmentFile(
@@ -607,6 +607,7 @@ class ReadActivity : SoftKeyActivity() {
         imageConsentDialog = dialog
         dialog.setOnDismissListener { if (imageConsentDialog === dialog) imageConsentDialog = null }
         dialog.show()
+        dialog.wireSoftKeys()
         focusCancel(dialog)
     }
 
@@ -699,7 +700,7 @@ class ReadActivity : SoftKeyActivity() {
                                 .putExtra(ComposeActivity.EXTRA_SUBJECT, link.subject)
                                 .putExtra(ComposeActivity.EXTRA_BODY, link.body)
                         )
-                    }.show()
+                    }.showWithSoftKeys()
             }
             url.startsWith("tel:", true) -> {
                 val num = url.substringAfter(":")
@@ -713,14 +714,14 @@ class ReadActivity : SoftKeyActivity() {
                         startActivity(Intent(Intent.ACTION_DIAL, android.net.Uri.parse("tel:$num")))
                     }
                 }
-                b.show()
+                b.showWithSoftKeys()
             }
             else -> AlertDialog.Builder(this)
                 .setTitle(R.string.link_dialog_title)
                 .setMessage(url)
                 .setPositiveButton(R.string.link_copy) { _, _ -> copyToClipboard(url) }
                 .setNegativeButton(R.string.link_close, null)
-                .show()
+                .showWithSoftKeys()
         }
     }
 
@@ -770,7 +771,7 @@ class ReadActivity : SoftKeyActivity() {
                 if (messageScope.isCurrent(token) && uids.getOrNull(index) == uid) entries[which].second()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
     }
 
     /** Show the cached address data, not guesses from a display name or the reply composer. */
@@ -797,7 +798,7 @@ class ReadActivity : SoftKeyActivity() {
             .setTitle(R.string.read_details_title)
             .setMessage(details)
             .setPositiveButton(R.string.link_close, null)
-            .show()
+            .showWithSoftKeys()
     }
 
     private fun pickViewMode() {
@@ -812,7 +813,7 @@ class ReadActivity : SoftKeyActivity() {
                 if (messageScope.isCurrent(token)) chooseViewMode(modes[choice])
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
     }
 
     private fun seenTarget(uid: Long) = ReaderSeenWrites.Target(account, folder, mailboxUidValidity, uid)
