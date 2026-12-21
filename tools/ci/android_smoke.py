@@ -116,6 +116,14 @@ def main():
     assert_installed()
     hide_soft_keyboard()
     launcher()
+    # On a phone model it does not know (the emulator), the app first offers to set up the
+    # soft keys; skip that, as a user would, to reach account setup.
+    ui = wait_until("fresh account setup or the soft-key offer", lambda ui: (
+        resource(ui, "email") and resource(ui, "password")) or
+        any(node.get("text") == "Skip" for node in resource(ui, "button2")))
+    skip = [node for node in resource(ui, "button2") if node.get("text") == "Skip"]
+    if skip:
+        tap(skip[0])
     wait_until("fresh account setup", lambda ui: resource(ui, "email") and resource(ui, "password"))
     press_save()
     wait_until("local validation focusing the empty email field", lambda ui: focused(ui, "email"))
