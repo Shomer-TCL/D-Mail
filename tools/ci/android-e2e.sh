@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'echo "android-e2e.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 
 # Use a fresh, non-Google AOSP device. Do not point this check at a physical phone.
 image='system-images;android-30;default;x86_64'
 sdkmanager 'emulator' "$image"
 echo no | avdmanager create avd --name shomer-e2e --package "$image" --device pixel_2 --force
+# Runner disks vary (4-7 GB free); the 6 GB default data partition no longer fits.
+printf 'disk.dataPartition.size=2048M\n' >> "${ANDROID_AVD_HOME:-$HOME/.android/avd}/shomer-e2e.avd/config.ini"
 test -c /dev/kvm
 sudo chgrp "$(id -gn)" /dev/kvm
 sudo chmod g+rw /dev/kvm
