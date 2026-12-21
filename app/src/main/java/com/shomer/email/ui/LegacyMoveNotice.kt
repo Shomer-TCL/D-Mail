@@ -16,6 +16,6 @@ internal object LegacyMoveNotice {
                 LegacyMove.State.BUSY -> R.string.mailbox_change_busy
             })
             .setPositiveButton(android.R.string.ok, null)
-            .show()
+            .showWithSoftKeys()
     }
 }

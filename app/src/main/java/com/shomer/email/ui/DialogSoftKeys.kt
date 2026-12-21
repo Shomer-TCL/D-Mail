@@ -22,8 +22,11 @@ private data class DialogSoftPress(
 )
 
 /** Cancel or choose a focused list row; never turn a right soft key into blanket confirmation. */
-internal fun AlertDialog.Builder.showWithSoftKeys(): AlertDialog {
-    val dialog = show()
+internal fun AlertDialog.Builder.showWithSoftKeys(): AlertDialog = show().also { it.wireSoftKeys() }
+
+/** The same soft keys for a dialog built with create(); call after show(). */
+internal fun AlertDialog.wireSoftKeys(): AlertDialog {
+    val dialog = this
     val keys = SoftKeys.resolve(dialog.context) ?: return dialog
     val decor = dialog.window?.decorView ?: return dialog
     var armed: DialogSoftPress? = null

@@ -70,7 +70,7 @@ internal class PendingMailExport(
     fun offer(table: String, accountId: String, id: Long, revision: Long) {
         AlertDialog.Builder(activity).setMessage(R.string.pending_export_explanation)
             .setPositiveButton(R.string.pending_export_action) { _, _ -> prepare(table, accountId, id, revision) }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
     private fun prepare(table: String, accountId: String, id: Long, revision: Long) {

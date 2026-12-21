@@ -192,7 +192,7 @@ class AccountsActivity : SoftKeyActivity() {
                     AccountMenuAction.REMOVE -> requestRemoval(account)
                 }
             }
-            .show()
+            .showWithSoftKeys()
     }
 
     private fun showUnavailable() {
@@ -219,7 +219,7 @@ class AccountsActivity : SoftKeyActivity() {
             .setMessage(getString(R.string.confirm_remove_account, account.email))
             .setPositiveButton(R.string.remove_account_confirm) { _, _ -> removeIfNoUnsent(account.id) }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showWithSoftKeys()
         dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
             isFocusableInTouchMode = true
             requestFocus()
@@ -241,7 +241,7 @@ class AccountsActivity : SoftKeyActivity() {
                 }
                 AccountRemoval.Result.Failed -> AlertDialog.Builder(this@AccountsActivity)
                     .setMessage(R.string.remove_account_failed)
-                    .setPositiveButton(android.R.string.ok, null).show()
+                    .setPositiveButton(android.R.string.ok, null).showWithSoftKeys()
                 is AccountRemoval.Result.Blocked -> {
                     val detail = AlertDialog.Builder(this@AccountsActivity)
                         .setTitle(R.string.remove_account_blocked)

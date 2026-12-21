@@ -55,7 +55,7 @@ internal object SentCopyRecovery {
                             }
                         }
                         .setNegativeButton(android.R.string.cancel) { _, _ -> show(activity, accountId) }
-                        .show()
+                        .showWithSoftKeys()
                 }
                 .setNeutralButton(R.string.sent_copy_retry) { _, _ ->
                     activity.lifecycleScope.launch {
@@ -68,7 +68,7 @@ internal object SentCopyRecovery {
                     }
                 }
                 .setNegativeButton(android.R.string.cancel, null)
-                .show()
+                .showWithSoftKeys()
         }
     }
 }
