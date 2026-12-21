@@ -57,7 +57,13 @@ def wait_until(what, condition, seconds=30):
 
 
 def launcher():
-    start("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", PACKAGE)
+    # The launcher entry has no CATEGORY_DEFAULT, so an implicit "am start -p" cannot
+    # resolve it; ask the package manager for the component instead.
+    found = shell("cmd", "package", "resolve-activity", "--brief",
+                  "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", PACKAGE)
+    components = [line.strip() for line in found.splitlines() if line.strip().startswith(PACKAGE + "/")]
+    assert components, "No launcher activity for " + PACKAGE + ":\n" + found
+    start("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", components[-1])
 
 
 def assert_installed():
