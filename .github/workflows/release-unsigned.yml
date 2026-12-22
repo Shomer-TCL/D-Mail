@@ -1,0 +1,74 @@
+name: Release APK (unsigned)
+
+# Manual only. Builds the release APK and attaches it, unsigned or with a throwaway/dev
+# signature, to a new DRAFT release. The APK is signed with the production key off CI, where the
+# key stays; the draft's asset is then replaced with the signed APK and the release published.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag the release will get when it is published
+        default: 'v0.1.0'
+      title:
+        description: Release title
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Put Android SDK command-line tools on PATH
+        # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.
+        run: |
+          for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator"; do
+            printf '%s\n' "$d" >> "$GITHUB_PATH"
+          done
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # Current runner images write AVDs where the emulator does not look; pin one place for both.
+          mkdir -p "$HOME/.android/avd"
+          printf 'ANDROID_AVD_HOME=%s\n' "$HOME/.android/avd" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install checksum-verified Gradle and Android tools
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --show-error --silent --location --retry 2 \
+            https://downloads.gradle.org/distributions/gradle-8.7-bin.zip -o gradle-8.7.zip
+          printf '%s\n' '544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d  gradle-8.7.zip' | sha256sum --check
+          unzip -q gradle-8.7.zip
+          printf '%s\n' "$RUNNER_TEMP/gradle-8.7/bin" >> "$GITHUB_PATH"
+          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
+      - name: Build the release APK (kosher edition, com.shomer.email)
+        run: |
+          gradle --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:assembleKosherRelease
+      - name: Attach the APK to a draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob globstar
+          apks=(app/build/outputs/apk/kosher/release/*.apk)
+          [ "${#apks[@]}" -eq 1 ] || { echo "Expected exactly one APK, found: ${apks[*]:-none}" >&2; exit 1; }
+          apk="${apks[0]}"
+          ls -l "$apk"
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          body=$(jq -n --arg t "$TAG" --arg n "$TITLE" --arg c "$GITHUB_SHA" \
+            '{tag_name: $t, name: $n, target_commitish: $c, body: "First release.", draft: true, prerelease: false}')
+          id=$(curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$api/releases" -d "$body" | jq -r .id)
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @"$apk" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$(basename "$apk")" >/dev/null
+          echo "Draft release $id for $GITHUB_SHA has $(basename "$apk")"
