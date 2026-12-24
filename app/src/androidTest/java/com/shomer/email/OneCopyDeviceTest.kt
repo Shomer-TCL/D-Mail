@@ -154,22 +154,26 @@ class OneCopyDeviceTest {
         return automation.windows.mapNotNull { it.root }
     }
 
-    private fun inShade(text: String): Rect? = windows().filter { it.packageName == "com.android.systemui" }
-        .flatMap { it.findAccessibilityNodeInfosByText(text) }
-        .firstOrNull { it.isVisibleToUser && it.text?.toString() == text }
-        ?.let { node -> Rect().also(node::getBoundsInScreen) }?.takeIf { !it.isEmpty }
-
-    /** What is on the screen and what Android holds for D-Mail, so that one run tells what happened. */
-    private fun shadeLog(at: String) {
-        log.append("shade, $at; active window: ${inst.uiAutomation.rootInActiveWindow?.packageName}\n")
+    /** Every text to be seen in Android's own windows, walked node by node: its search by text misses the shade's rows. */
+    private fun systemTexts(): List<Pair<String, Rect>> {
+        val found = mutableListOf<Pair<String, Rect>>()
         fun walk(node: AccessibilityNodeInfo) {
             val text = node.text ?: node.contentDescription
-            if (text != null && node.isVisibleToUser) {
-                log.append("  ${node.packageName} ${Rect().also(node::getBoundsInScreen).toShortString()} $text\n")
+            if (text != null && node.isVisibleToUser && node.packageName == "com.android.systemui") {
+                found += text.toString() to Rect().also(node::getBoundsInScreen)
             }
             for (i in 0 until node.childCount) node.getChild(i)?.let(::walk)
         }
         windows().forEach(::walk)
+        return found
+    }
+
+    private fun inShade(text: String): Rect? = systemTexts().firstOrNull { it.first == text && !it.second.isEmpty }?.second
+
+    /** What is on the screen and what Android holds for D-Mail, so that one run tells what happened. */
+    private fun shadeLog(at: String) {
+        log.append("shade, $at; active window: ${inst.uiAutomation.rootInActiveWindow?.packageName}\n")
+        systemTexts().forEach { (text, bounds) -> log.append("  ${bounds.toShortString()} $text\n") }
         shell("dumpsys notification").lines().filter { "NotificationRecord(" in it && ctx.packageName in it }
             .forEach { log.append("  ${it.trim()}\n") }
     }
