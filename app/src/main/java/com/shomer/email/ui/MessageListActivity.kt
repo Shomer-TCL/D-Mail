@@ -1101,7 +1101,7 @@ class MessageListActivity : SoftKeyActivity() {
         tooLarge -> R.string.pending_mail_too_large
         route.isBlank() -> R.string.outbox_error_route_legacy
         current == null -> R.string.outbox_error_account
-        route != current -> R.string.outbox_error_route_changed
+        !SmtpRoute.matches(route, current) -> R.string.outbox_error_route_changed
         else -> null
     }
 

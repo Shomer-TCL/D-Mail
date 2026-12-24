@@ -4,6 +4,9 @@
     <!-- Setup -->
     <string name="setup_title">Account setup</string>
     <string name="hint_display_name">Display name</string>
+    <string name="hint_sender_name">Sender name (optional)</string>
+    <string name="sender_name_note">Recipients see this name. Leave blank to use the part of your email before @.</string>
+    <string name="setup_invalid_sender_name">Enter a sender name of up to 256 characters, without line breaks or control characters.</string>
     <string name="hint_email">Email address (username)</string>
     <string name="hint_password">Password / app password</string>
     <string name="hint_imap_host">IMAP host (e.g. imap.example.com)</string>

@@ -147,6 +147,7 @@ object AccountStore {
     private fun toJson(a: MailAccount) = JSONObject().apply {
         put("id", a.id)
         put("displayName", a.displayName)
+        put("senderName", a.senderName)
         put("email", a.email)
         put("password", a.password)
         put("imapHost", a.imapHost)
@@ -183,7 +184,8 @@ object AccountStore {
             smtpPort = port("smtpPort", 465),
             smtpSsl = tls("smtpSsl"),
             imapUsername = nonBlank(field("imapUsername", email)),
-            smtpUsername = nonBlank(field("smtpUsername", email))
+            smtpUsername = nonBlank(field("smtpUsername", email)),
+            senderName = field("senderName", "").also { require(com.shomer.email.mail.SenderIdentity.validName(it)) }
         )
     }
 

@@ -70,7 +70,9 @@ object PendingMail {
         SmtpService(account).buildMessage(
             to = p.to, cc = p.cc, subject = p.subject, body = p.body,
             attachments = p.files.map { SmtpService.Attachment(File(it.path), it.name, it.mime) },
-            inReplyTo = p.inReplyTo, references = p.refs
+            inReplyTo = p.inReplyTo, references = p.refs,
+            // Old queued mail was reviewed with only the mailbox address.
+            includeSenderName = p.smtpRoute.isBlank() || SmtpRoute.hasNamedSender(p.smtpRoute)
         )
 
     private val online = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
@@ -365,7 +367,7 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
             p.tooLarge -> R.string.pending_mail_too_large
             account == null -> R.string.outbox_error_account
             p.smtpRoute.isBlank() -> R.string.outbox_error_route_legacy
-            p.smtpRoute != SmtpRoute.from(account) -> R.string.outbox_error_route_changed
+            !SmtpRoute.matches(p.smtpRoute, SmtpRoute.from(account)) -> R.string.outbox_error_route_changed
             else -> null
         }
         if (blocked != null) {
@@ -383,11 +385,13 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
         try {
             val sent = SmtpService(account).submit(raw) {
                 val live = AccountStore.get(ctx, p.accountId)
-                (!isStopped && live != null && SmtpRoute.from(live) == p.smtpRoute &&
+                (!isStopped && live != null && SmtpRoute.matches(p.smtpRoute, SmtpRoute.from(live)) &&
                     db.compareOutbox(id, claim, handoff)).also { started = it }
             }
             if (!sent) {
-                val changed = AccountStore.get(ctx, p.accountId)?.let(SmtpRoute::from) != p.smtpRoute
+                val changed = AccountStore.get(ctx, p.accountId)?.let {
+                    !SmtpRoute.matches(p.smtpRoute, SmtpRoute.from(it))
+                } ?: true
                 db.compareOutbox(id, claim, if (changed) OutboxState.LIMIT else p.attempts,
                     if (changed) ctx.getString(R.string.outbox_error_route_changed) else "")
                 return if (changed) Result.success() else Result.retry()

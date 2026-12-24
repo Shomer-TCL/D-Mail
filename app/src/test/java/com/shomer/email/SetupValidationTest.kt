@@ -37,6 +37,7 @@ class SetupValidationTest {
         activity.findViewById<Button>(R.id.saveButton).performClick()
         idle()
         assertFalse(activity.findViewById<EditText>(R.id.password).isEnabled)
+        assertFalse(activity.findViewById<EditText>(R.id.senderName).isEnabled)
         assertFalse(activity.findViewById<Spinner>(R.id.providerSpinner).isEnabled)
         assertFalse(activity.findViewById<Button>(R.id.saveButton).isEnabled)
         assertEquals("fixture-secret", checked!!.password)
@@ -206,6 +207,40 @@ class SetupValidationTest {
         idle()
         assertEquals(ctx.getString(R.string.setup_new_account_for_changed_mailbox), status(activity))
         assertEquals(a, AccountStore.get(ctx, a.id))
+    }
+
+    @Test fun senderNameIsStoredSeparateFromAccountLabelAndCanBeEdited() {
+        val activity = setup().get()
+        activity.findViewById<EditText>(R.id.displayName).setText("Work mailbox")
+        activity.findViewById<EditText>(R.id.senderName).setText("  Renée Sender  ")
+        activity.connectionCheck = { null }
+        activity.findViewById<Button>(R.id.saveButton).performClick()
+        idle()
+        val saved = AccountStore.list(ctx).single()
+        assertEquals("Work mailbox", saved.displayName)
+        assertEquals("Renée Sender", saved.senderName)
+        val edit = Robolectric.buildActivity(SetupActivity::class.java, Intent(ctx, SetupActivity::class.java)
+            .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, saved.id)).setup().get()
+        val field = edit.findViewById<EditText>(R.id.senderName)
+        assertEquals("Renée Sender", field.text.toString())
+        field.setText("")
+        edit.connectionCheck = { null }
+        edit.commitAccount = { account, prior -> AccountRemoval.saveValidatedAccount(ctx, account, prior) }
+        edit.findViewById<Button>(R.id.saveButton).performClick()
+        idle()
+        assertEquals(saved.copy(senderName = ""), AccountStore.get(ctx, saved.id))
+    }
+
+    @Test fun invalidSenderNameIsRejectedBeforeConnection() {
+        val activity = setup().get()
+        val field = activity.findViewById<EditText>(R.id.senderName)
+        field.setText("name" + "\u0001")
+        activity.connectionCheck = { error("invalid sender name must not contact server") }
+        activity.findViewById<Button>(R.id.saveButton).performClick()
+        idle()
+        assertEquals(ctx.getString(R.string.setup_invalid_sender_name), status(activity))
+        assertTrue(field.isFocused)
+        assertTrue(AccountStore.list(ctx).isEmpty())
     }
 
     private fun setup() = Robolectric.buildActivity(SetupActivity::class.java).apply {

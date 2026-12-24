@@ -16,6 +16,7 @@ import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.SmtpService
+import com.shomer.email.mail.SenderIdentity
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -98,6 +99,7 @@ class SetupActivity : SoftKeyActivity() {
         )
 
         val displayName = findViewById<EditText>(R.id.displayName)
+        val senderName = findViewById<EditText>(R.id.senderName)
         val email = findViewById<EditText>(R.id.email)
         val password = findViewById<EditText>(R.id.password)
         if (android.os.Build.VERSION.SDK_INT >= 26) {
@@ -116,7 +118,7 @@ class SetupActivity : SoftKeyActivity() {
         providerHint = findViewById(R.id.providerHint)
         serverSection = findViewById(R.id.serverSection)
         status = findViewById(R.id.setupStatus)
-        controls = listOf(saveButton, provider, displayName, email, password,
+        controls = listOf(saveButton, provider, displayName, senderName, email, password,
             imapHost, imapPort, imapSecurity, smtpHost, smtpPort, smtpSecurity, imapUsername, smtpUsername)
 
         val securityOptions = listOf(getString(R.string.security_ssl), getString(R.string.security_starttls))
@@ -155,6 +157,7 @@ class SetupActivity : SoftKeyActivity() {
         }
         initial?.let { a ->
             displayName.setText(a.displayName)
+            senderName.setText(a.senderName)
             email.setText(a.email)
             password.setText(a.password)
             imapUsername.setText(a.imapUsername.takeUnless { it == a.email }.orEmpty())
@@ -186,6 +189,7 @@ class SetupActivity : SoftKeyActivity() {
             return MailAccount(
                 id = id,
                 displayName = displayName.text.toString().trim(),
+                senderName = senderName.text.toString().trim(),
                 email = mailbox,
                 password = password.text.toString(),
                 imapHost = preset?.imapHost ?: imapHost.text.toString().trim(),
@@ -203,6 +207,10 @@ class SetupActivity : SoftKeyActivity() {
             if (validation != null) return@setOnClickListener
             if (presets.getOrNull(provider.selectedItemPosition)?.supportsPassword == false) {
                 showStatus(getString(R.string.hint_provider_outlook))
+                return@setOnClickListener
+            }
+            if (!SenderIdentity.validName(senderName.text.toString())) {
+                showStatus(getString(R.string.setup_invalid_sender_name), senderName)
                 return@setOnClickListener
             }
             val account = snapshot(editingId ?: newAccountId)

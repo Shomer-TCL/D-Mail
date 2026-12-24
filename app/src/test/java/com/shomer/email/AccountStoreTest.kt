@@ -35,9 +35,9 @@ class AccountStoreTest {
 
     @Test fun olderRecordsDefaultBothLoginNamesToEmail() {
         val rows = JSONArray(AccountStore.encode(listOf(a)))
-        rows.getJSONObject(0).apply { remove("imapUsername"); remove("smtpUsername") }
+        rows.getJSONObject(0).apply { remove("imapUsername"); remove("smtpUsername"); remove("senderName") }
         assertEquals(a, AccountStore.decode(rows.toString()).single())
-        val custom = a.copy(imapUsername = "reader", smtpUsername = "writer")
+        val custom = a.copy(imapUsername = "reader", smtpUsername = "writer", senderName = "Renée Sender")
         assertEquals(custom, AccountStore.decode(AccountStore.encode(listOf(custom))).single())
         assertFalse(custom.toString().contains(custom.password))
     }

@@ -35,6 +35,7 @@ import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.ComposerResumePolicy
 import com.shomer.email.mail.ComposerDraftSave
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.SenderIdentity
 import com.shomer.email.mail.MailPartLimits
 import com.shomer.email.mail.SmtpService
 import com.shomer.email.mail.SmtpRoute
@@ -415,9 +416,13 @@ class ComposeActivity : SoftKeyActivity() {
         }
         // Snapshot the fields before opening the dialog. A late edit or attachment
         // callback must not send a different draft than the one just confirmed.
+        val from = runCatching { SenderIdentity.address(account).toUnicodeString() }.getOrElse {
+            Toast.makeText(this, R.string.setup_invalid_email, Toast.LENGTH_LONG).show()
+            return
+        }
         val reviewed = formState()
         val summary = buildString {
-            append(getString(R.string.send_review_from, account.email))
+            append(getString(R.string.send_review_from, from))
             append("\n\n")
             append(getString(R.string.send_review_to, recipients.first))
             if (recipients.second.isNotBlank()) {

@@ -6,7 +6,7 @@ import java.util.Locale
 
 /** Non-secret reviewed outbound identity. A password refresh does not change the route. */
 internal object SmtpRoute {
-    fun from(account: MailAccount): String {
+    fun legacy(account: MailAccount): String {
         val host = account.smtpHost.trim().lowercase(Locale.ROOT).trimEnd('.')
         val gmail = host in setOf("smtp.gmail.com", "smtp.googlemail.com")
         val values = listOf(account.email.trim(), account.smtpUsername.trim(), host, account.smtpPort.toString(), account.smtpSsl.toString())
@@ -20,6 +20,20 @@ internal object SmtpRoute {
         return (if (gmail) "google:" else "smtp:") +
             hash.digest().joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 255) }
     }
+
+    // Prefix the new reviewed identity with the exact former route, preserving
+    // already reviewed bare-address messages and Google's auto-filing marker.
+    fun from(account: MailAccount): String {
+        val name = SenderIdentity.effectiveName(account)
+        val hash = MessageDigest.getInstance("SHA-256").digest(name.toByteArray(Charsets.UTF_8))
+        return legacy(account) + ":sender:" +
+            hash.joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 255) }
+    }
+
+    fun hasNamedSender(reviewed: String): Boolean = ":sender:" in reviewed
+
+    fun matches(reviewed: String, current: String): Boolean =
+        reviewed == current || (!hasNamedSender(reviewed) && reviewed == current.substringBefore(":sender:"))
 
     fun likelyGoogleAutoFiles(reviewed: String): Boolean = reviewed.startsWith("google:")
 }

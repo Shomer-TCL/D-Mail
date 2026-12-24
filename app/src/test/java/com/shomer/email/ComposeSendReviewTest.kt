@@ -30,14 +30,14 @@ class ComposeSendReviewTest {
     private val ctx get() = RuntimeEnvironment.getApplication()
     private val id = "review-account"
 
-    private fun open() = Robolectric.buildActivity(ComposeActivity::class.java,
+    private fun open(senderName: String = "") = Robolectric.buildActivity(ComposeActivity::class.java,
         Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)
             .putExtra(ComposeActivity.EXTRA_TO, "\"Test User\" <to@example.test>, second@example.test")
             .putExtra(ComposeActivity.EXTRA_CC, "copy@example.test, ")
             .putExtra(ComposeActivity.EXTRA_BODY, "Keep this draft"))
         .apply {
             AccountStore.save(ctx, MailAccount(id, "Display label", "sender@example.test", "unused",
-                "imap.example.test", 993, true, "smtp.example.test", 465, true))
+                "imap.example.test", 993, true, "smtp.example.test", 465, true, senderName = senderName))
             SoftKeys.setMode(ctx, "custom")
             SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
         }.setup()
@@ -57,7 +57,7 @@ class ComposeSendReviewTest {
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         assertTrue(dialog.isShowing)
         val text = dialog.findViewById<TextView>(android.R.id.message)!!.text.toString()
-        assertEquals("From: sender@example.test\n\nTo:\nto@example.test\nsecond@example.test\n\nCc:\ncopy@example.test", text)
+        assertEquals("From: sender <sender@example.test>\n\nTo:\nto@example.test\nsecond@example.test\n\nCc:\ncopy@example.test", text)
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(dialog.getButton(DialogInterface.BUTTON_NEGATIVE).hasFocus())
         assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
@@ -72,6 +72,19 @@ class ComposeSendReviewTest {
         controller.pause().stop().destroy()
     }
 
+    @Test fun sendReviewShowsConfiguredNameAndMailbox() {
+        val controller = open("Renée Sender")
+        val activity = controller.get()
+        activity.findViewById<Button>(R.id.sendButton).performClick()
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        val text = dialog.findViewById<TextView>(android.R.id.message)!!.text.toString()
+        assertTrue(text.substringBefore("\n\nTo:").contains("Renée Sender"))
+        assertTrue(text.substringBefore("\n\nTo:").contains("<sender@example.test>"))
+        assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
+        dialog.dismiss()
+        controller.pause().stop().destroy()
+    }
+    
     @Test fun holdsCanceledEventsAndOldReleasesCannotOpenSendReview() {
         val controller = open()
         val activity = controller.get()

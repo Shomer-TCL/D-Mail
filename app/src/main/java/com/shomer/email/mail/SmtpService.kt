@@ -109,14 +109,14 @@ class SmtpService(private val account: MailAccount) {
         body: String,
         attachments: List<Attachment> = emptyList(),
         inReplyTo: String = "",
-        references: String = ""
+        references: String = "",
+        includeSenderName: Boolean = true
     ): MimeMessage {
         MailPartLimits.requireOutgoingCount(attachments.size)
         val msg = MimeMessage(session())
-        // The account's display name is for the APP's UI only. Outgoing mail
-        // uses the bare address: a From name that doesn't match the provider's
-        // records (e.g. the real Google account name) trips spam filters.
-        msg.setFrom(InternetAddress(account.email))
+        // The app label stays local. The separately configured personal name is
+        // MIME encoded; the address and SMTP authentication remain unchanged.
+        msg.setFrom(SenderIdentity.address(account, includeSenderName))
         if (to.isNotBlank()) {
             msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim().trimEnd(',')))
         }
