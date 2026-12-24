@@ -218,6 +218,7 @@
     <string name="att_no_app">No app can open this file type.</string>
     <string name="att_saved_fmt">Saved to %1$s</string>
     <string name="att_save_failed">Could not save.</string>
+    <string name="compose_options">Options</string>
     <string name="compose_attach">Attach</string>
     <string name="compose_attached_fmt">📎 %1$d attached: %2$s</string>
     <string name="compose_remove_title">Remove attachment</string>

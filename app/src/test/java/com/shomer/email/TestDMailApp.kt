@@ -11,6 +11,7 @@ import java.util.concurrent.Executor
 class TestDMailApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        com.shomer.email.ui.TclMenuBar.install(this)
         FakeAndroidKeyStore.install()
         // static, so it survives from one test to the next
         runCatching { WorkManager.initialize(this, Configuration.Builder().setExecutor(Executor { it.run() }).build()) }

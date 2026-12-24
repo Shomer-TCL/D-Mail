@@ -1,8 +1,8 @@
 name: Release APK (unsigned)
 
-# Manual only. Builds the release APK and attaches it, unsigned or with a throwaway/dev
-# signature, to a new DRAFT release. The APK is signed with the production key off CI, where the
-# key stays; the draft's asset is then replaced with the signed APK and the release published.
+# Manual only. Builds the release APK of each edition and attaches them, unsigned or with a throwaway/dev
+# signature, to a new DRAFT release. They are signed with the production key off CI, where the
+# key stays; the draft's assets are then replaced with the signed APKs and the release published.
 on:
   workflow_dispatch:
     inputs:
@@ -48,10 +48,11 @@ jobs:
           unzip -q gradle-8.7.zip
           printf '%s\n' "$RUNNER_TEMP/gradle-8.7/bin" >> "$GITHUB_PATH"
           sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
-      - name: Build the release APK (kosher edition, com.shomer.email)
+      - name: Build the release APK of all four editions
         run: |
-          gradle --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:assembleKosherRelease
-      - name: Attach the APK to a draft release
+          gradle --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
+            :app:assembleKosherRelease :app:assemblePlusRelease :app:assembleProRelease :app:assembleGefilteRelease
+      - name: Attach the four APKs to a draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,15 +61,16 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob globstar
-          apks=(app/build/outputs/apk/kosher/release/*.apk)
-          [ "${#apks[@]}" -eq 1 ] || { echo "Expected exactly one APK, found: ${apks[*]:-none}" >&2; exit 1; }
-          apk="${apks[0]}"
-          ls -l "$apk"
+          apks=(app/build/outputs/apk/{kosher,plus,pro,gefilte}/release/*.apk)
+          [ "${#apks[@]}" -eq 4 ] || { echo "Expected four APKs, found: ${apks[*]:-none}" >&2; exit 1; }
+          ls -l "${apks[@]}"
           api="https://api.github.com/repos/$GITHUB_REPOSITORY"
           body=$(jq -n --arg t "$TAG" --arg n "$TITLE" --arg c "$GITHUB_SHA" \
-            '{tag_name: $t, name: $n, target_commitish: $c, body: "First release.", draft: true, prerelease: false}')
+            '{tag_name: $t, name: $n, target_commitish: $c, body: "Being signed.", draft: true, prerelease: false}')
           id=$(curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "$api/releases" -d "$body" | jq -r .id)
-          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/vnd.android.package-archive" \
-            --data-binary @"$apk" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$(basename "$apk")" >/dev/null
-          echo "Draft release $id for $GITHUB_SHA has $(basename "$apk")"
+          for apk in "${apks[@]}"; do
+            curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/vnd.android.package-archive" \
+              --data-binary @"$apk" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$(basename "$apk")" >/dev/null
+          done
+          echo "Draft release $id for $GITHUB_SHA has ${#apks[@]} APKs"

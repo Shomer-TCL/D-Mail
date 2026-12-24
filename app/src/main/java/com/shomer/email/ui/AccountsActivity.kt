@@ -82,8 +82,8 @@ class AccountsActivity : SoftKeyActivity() {
 
         // Soft keys (when enabled).
         setSoftKeys(
-            getString(R.string.add_account), { startActivity(Intent(this, SetupActivity::class.java)) },
-            getString(R.string.settings), { startActivity(Intent(this, SettingsActivity::class.java)) }
+            getString(R.string.settings), { startActivity(Intent(this, SettingsActivity::class.java)) },
+            getString(R.string.add_account), { startActivity(Intent(this, SetupActivity::class.java)) }
         )
     }
 

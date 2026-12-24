@@ -7,6 +7,7 @@ import com.shomer.email.notify.Notifier
 class DMailApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        com.shomer.email.ui.TclMenuBar.install(this)
         AppCompatDelegate.setDefaultNightMode(Settings.nightMode(this))
         Notifier.init(this)
         runCatching { com.shomer.email.mail.PendingMail.startRepair(this) }

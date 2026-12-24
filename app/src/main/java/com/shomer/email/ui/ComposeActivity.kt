@@ -133,8 +133,9 @@ class ComposeActivity : SoftKeyActivity() {
     private var sendConfirmation: AlertDialog? = null
     private var draftSaveDialog: AlertDialog? = null
     private var savingDraft = false
+    private var afterMenu: (() -> Unit)? = null
     private val editorBusy get() = savingDraft || queueing
-    override val leftSoftKeyOnRelease = true
+    override val rightSoftKeyOnRelease = true
     private val fields get() = listOf(toField, ccField, subjectField, bodyField)
 
     /** System document picker — no storage permissions, dpad-friendly. */
@@ -376,14 +377,17 @@ class ComposeActivity : SoftKeyActivity() {
             pickContact(cc, getString(R.string.contacts_add_cc))
         }
 
-        // Soft keys (when enabled): Send / Attach.
+        // Soft keys (when enabled): Attach / Send. An edition without attachments has Options / Send.
         if (FlavorConfig.ATTACHMENTS) {
             setSoftKeys(
-                getString(R.string.compose_send), { send.performClick() },
-                getString(R.string.compose_attach), { attachSourceDialog() }
+                getString(R.string.compose_attach), { attachSourceDialog() },
+                getString(R.string.compose_send), { send.performClick() }
             )
         } else {
-            setSoftKeys(getString(R.string.compose_send), { send.performClick() })
+            setSoftKeys(
+                getString(R.string.compose_options), { composeOptions(to, cc) },
+                getString(R.string.compose_send), { send.performClick() }
+            )
         }
 
         send.setOnClickListener { confirmSend() }
@@ -459,6 +463,11 @@ class ComposeActivity : SoftKeyActivity() {
         if (!hasFocus) cancelContactLookup()
         if (!hasFocus && FlavorConfig.ATTACHMENTS) holdToRecord.cancel()
         if (hasFocus) continueContactPermission()
+        if (hasFocus) {
+            val action = afterMenu
+            afterMenu = null
+            action?.invoke()
+        }
     }
 
     override fun onResume() {
@@ -927,6 +936,27 @@ class ComposeActivity : SoftKeyActivity() {
                     1 -> closeComposer()
                 }
             }
+            .showWithSoftKeys()
+    }
+
+    /** The left soft key where there is nothing to attach: contacts, and keeping the mail for later. */
+    private fun composeOptions(to: EditText, cc: EditText) {
+        if (!canUseContactPicker() || ownershipJob?.isActive == true) return
+        val toTitle = getString(R.string.contacts_add_to)
+        val ccTitle = getString(R.string.contacts_add_cc)
+        val entries = mutableListOf<Pair<String, () -> Unit>>(
+            // The contact list opens only over a focused editor, so wait for the menu to be gone.
+            toTitle to { afterMenu = { pickContact(to, toTitle) } },
+            ccTitle to { afterMenu = { pickContact(cc, ccTitle) } }
+        )
+        if (listOf(toField, ccField, subjectField, bodyField).any { it.text.isNotBlank() }) {
+            entries.add(getString(R.string.draft_save) to { saveDraft() })
+        }
+        afterMenu = null
+        AlertDialog.Builder(this)
+            .setTitle(R.string.compose_options)
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second() }
+            .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()
     }
 

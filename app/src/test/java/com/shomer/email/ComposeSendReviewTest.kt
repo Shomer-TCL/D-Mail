@@ -43,7 +43,7 @@ class ComposeSendReviewTest {
         }.setup()
 
     private fun soft(action: Int, down: Long, repeat: Int = 0, flags: Int = 0) =
-        KeyEvent(down, down + action + repeat, action, KeyEvent.KEYCODE_SOFT_LEFT, repeat, 0, 0, 0, flags)
+        KeyEvent(down, down + action + repeat, action, KeyEvent.KEYCODE_SOFT_RIGHT, repeat, 0, 0, 0, flags)
 
     @Test fun aFreshSendReleaseShowsExactAddressesAndBackKeepsEditing() {
         val controller = open()

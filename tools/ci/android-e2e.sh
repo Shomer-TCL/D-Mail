@@ -6,6 +6,10 @@ trap 'echo "android-e2e.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 image='system-images;android-30;default;x86_64'
 sdkmanager 'emulator' "$image"
 echo no | avdmanager create avd --name shomer-e2e --package "$image" --device pixel_2 --force
+# The flip phone has no on-screen navigation bar.
+avd_config="${ANDROID_AVD_HOME:-$HOME/.android/avd}/shomer-e2e.avd/config.ini"
+sed -i '/^hw.mainKeys/d' "$avd_config"
+echo 'hw.mainKeys=yes' >> "$avd_config"
 # Runner disks vary (4-7 GB free) and the emulator needs about 7.4 GB for its default
 # data partition; drop preinstalled toolchains this job never uses.
 sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL"; df -h /
@@ -58,5 +62,17 @@ for flavor in kosher plus pro gefilte; do
   esac
   adb install "${apks[0]}"
   python3 tools/ci/android_smoke.py "$package"
+
+  # Real soft-key presses on a screen of the phone's size, with a picture of each screen.
+  tests=(app/build/outputs/apk/androidTest/"$flavor"/debug/*.apk)
+  (( ${#tests[@]} == 1 ))
+  adb install "${tests[0]}"
+  adb shell wm size 240x320
+  result=$(timeout 240s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner" || true)
+  printf '%s\n' "$result"
+  mkdir -p "shots/$flavor"
+  adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor" || true
+  adb shell wm size reset
+  grep -q '^OK (' <<<"$result"
   adb shell am force-stop "$package"
 done

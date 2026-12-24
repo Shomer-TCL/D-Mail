@@ -51,6 +51,17 @@ jobs:
         run: |
           gradle --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
             :app:testKosherDebugUnitTest :app:testPlusDebugUnitTest \
-            :app:testProDebugUnitTest :app:testGefilteDebugUnitTest :app:assembleDebug
-      - name: Exercise setup validation offline on every edition
+            :app:testProDebugUnitTest :app:testGefilteDebugUnitTest :app:assembleDebug \
+            :app:assembleKosherDebugAndroidTest :app:assemblePlusDebugAndroidTest \
+            :app:assembleProDebugAndroidTest :app:assembleGefilteDebugAndroidTest
+      - name: Exercise setup validation and the soft keys offline on every edition
         run: bash tools/ci/android-e2e.sh
+      - name: Keep the 240x320 pictures and test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmail-pictures
+          path: |
+            shots/
+            app/build/reports/tests/
+          if-no-files-found: warn
