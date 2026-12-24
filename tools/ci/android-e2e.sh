@@ -53,6 +53,7 @@ adb shell svc wifi disable
 adb shell wm density 160
 
 shopt -s nullglob
+failed=
 for flavor in kosher plus pro gefilte; do
   apks=(app/build/outputs/apk/"$flavor"/debug/*.apk)
   (( ${#apks[@]} == 1 ))
@@ -73,6 +74,7 @@ for flavor in kosher plus pro gefilte; do
   mkdir -p "shots/$flavor"
   adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor" || true
   adb shell wm size reset
-  grep -q '^OK (' <<<"$result"
+  grep -q '^OK (' <<<"$result" || failed+=" $flavor"
   adb shell am force-stop "$package"
 done
+if [[ -n $failed ]]; then echo "Soft-key checks failed in:$failed" >&2; exit 1; fi

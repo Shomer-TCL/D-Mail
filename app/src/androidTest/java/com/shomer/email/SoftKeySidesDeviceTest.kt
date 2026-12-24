@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -112,8 +113,15 @@ class SoftKeySidesDeviceTest {
         return on(type)
     }
 
+    /**
+     * One press as a real key sends it: the release carries the time its press began. Dialogs and Send
+     * check that; Instrumentation.sendKeyDownUpSync gives the release a press time of its own.
+     */
     private fun press(key: Int) {
-        inst.sendKeyDownUpSync(key)
+        val down = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(down, down, KeyEvent.ACTION_DOWN, key, 0))
+        Thread.sleep(60)
+        inst.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, key, 0))
         inst.waitForIdleSync()
     }
     private fun left() = press(KeyEvent.KEYCODE_SOFT_LEFT)
@@ -168,7 +176,10 @@ class SoftKeySidesDeviceTest {
         waitFor("folders") { !focused(list) && sees("Archive") }
         shot("2-folders")
         left() // Cancel
-        waitFor("folders closed") { focused(list) }
+        waitFor("folders closed by the left key") { focused(list) }
+        left()
+        waitFor("folders again") { !focused(list) && sees("Archive") }
+        back(list)
         right()
         val compose = on(ComposeActivity::class.java)
 
