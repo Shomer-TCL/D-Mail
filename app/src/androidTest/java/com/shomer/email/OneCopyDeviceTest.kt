@@ -1,5 +1,6 @@
 package com.shomer.email
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Instrumentation
@@ -7,6 +8,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
 import android.view.View
@@ -141,6 +143,35 @@ class OneCopyDeviceTest {
         while (node != null && !node.isClickable) node = node.parent
         assertTrue("$text can be chosen", node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
         inst.waitForIdleSync()
+    }
+
+    /** Every window on the screen: Android's open notification shade is never the "active" one. */
+    private fun windows(): List<AccessibilityNodeInfo> {
+        val automation = inst.uiAutomation
+        automation.serviceInfo = automation.serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        return automation.windows.mapNotNull { it.root }
+    }
+
+    private fun inShade(text: String): Rect? = windows().filter { it.packageName == "com.android.systemui" }
+        .flatMap { it.findAccessibilityNodeInfosByText(text) }
+        .firstOrNull { it.isVisibleToUser && it.text?.toString() == text }
+        ?.let { node -> Rect().also(node::getBoundsInScreen) }?.takeIf { !it.isEmpty }
+
+    /** What is on the screen and what Android holds for D-Mail, so that one run tells what happened. */
+    private fun shadeLog(at: String) {
+        log.append("shade, $at; active window: ${inst.uiAutomation.rootInActiveWindow?.packageName}\n")
+        fun walk(node: AccessibilityNodeInfo) {
+            val text = node.text ?: node.contentDescription
+            if (text != null && node.isVisibleToUser) {
+                log.append("  ${node.packageName} ${Rect().also(node::getBoundsInScreen).toShortString()} $text\n")
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let(::walk)
+        }
+        windows().forEach(::walk)
+        shell("dumpsys notification").lines().filter { "NotificationRecord(" in it && ctx.packageName in it }
+            .forEach { log.append("  ${it.trim()}\n") }
     }
 
     // ---- The ways in and out ----
@@ -363,9 +394,21 @@ class OneCopyDeviceTest {
         try {
             Thread.sleep(2_000)
             shell("cmd statusbar expand-notifications")
-            waitFor("the notification in the shade") { find(shown) != null }
+            var at: Rect? = null
+            try {
+                waitFor("\"$shown\" standing still in the shade") {
+                    val before = at
+                    Thread.sleep(500)
+                    at = inShade(shown)
+                    at != null && at == before
+                }
+            } finally {
+                shadeLog("looking for \"$shown\"")
+            }
             shot("24-notification-in-shade")
-            tap(shown)
+            // A finger's press on the row itself, through Android's own shade.
+            val row = checkNotNull(at)
+            shell("input tap ${row.centerX()} ${row.centerY()}")
             waitFor("D-Mail in front") { !away() }
         } finally {
             shell("wm size 240x320")
