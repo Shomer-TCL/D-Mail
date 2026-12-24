@@ -171,6 +171,8 @@ class AccountsActivity : SoftKeyActivity() {
         startActivity(
             Intent(this, MessageListActivity::class.java)
                 .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
+                // Coming from an inbox's own menu, this replaces that inbox.
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
         )
     }
 

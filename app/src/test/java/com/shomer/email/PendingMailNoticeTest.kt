@@ -67,6 +67,43 @@ class PendingMailNoticeTest {
         assertNull(active())
     }
 
+    private fun cache(uid: Long, validity: Long) = MailDb.get(ctx).upsertEnvelope(account.id, "INBOX",
+        ImapService.Envelope(uid = uid, fromName = "Sender", fromEmail = "sender@example.test", subject = "Mail $uid",
+            dateMillis = uid, seen = false, flagged = false, hasAttachment = false, uidValidity = validity,
+            mailboxObservation = uid + 1, replyToAddresses = "", originalToAddresses = "", originalCcAddresses = ""))
+
+    @Test fun seeingTheInboxClearsTheNoticeKeepsMailUnreadAndLaterMailAlertsAgain() {
+        start()
+        assertTrue(accept(batch(15, 20, emptyList())))
+        assertTrue(accept(batch(15, 22, listOf(21, 22))))
+        assertNotNull(active())
+        cache(22, 15)
+        assertTrue(Notifier.inboxShown(ctx, account.id))
+        assertNull(active())
+        assertEquals(0L, notice().count)
+        assertEquals(false, MailDb.get(ctx).message(account.id, "INBOX", 22, 15)?.seen)
+        assertFalse(Notifier.inboxShown(ctx, account.id))
+        assertTrue(accept(batch(15, 22, emptyList())))
+        assertNull(active())
+        assertTrue(accept(batch(15, 23, listOf(23))))
+        assertEquals("1 new arrival", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals(0, checkNotNull(active()).flags and Notification.FLAG_ONLY_ALERT_ONCE)
+    }
+
+    @Test fun mailAlreadyShownInTheInboxIsNotAnnouncedByALaterCheck() {
+        start()
+        assertTrue(accept(batch(16, 30, emptyList())))
+        cache(32, 16)
+        assertFalse(Notifier.inboxShown(ctx, account.id))
+        assertTrue(accept(batch(16, 33, listOf(31, 32, 33))))
+        assertEquals(1L, notice().count)
+        assertEquals(listOf(33L), notice().previews)
+        // A rebuilt mailbox numbers its mail afresh; the old mark must not hide anything.
+        assertTrue(accept(batch(17, 1, emptyList()).copy(mailboxObservation = 50)))
+        assertTrue(accept(batch(17, 2, listOf(2)).copy(mailboxObservation = 51)))
+        assertEquals(1L, notice().count)
+    }
+
     @Test fun mailboxResetAndOptOutInvalidateOldNoticeKeysWithoutReplayingMail() {
         start()
         assertTrue(accept(batch(20, 0, emptyList())))

@@ -221,6 +221,12 @@ class MailDb internal constructor(context: Context) :
         readableDatabase.rawQuery("SELECT uidValidity FROM mailboxes WHERE accountId=? AND folder=?",
             arrayOf(accountId, folder)).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
+    /** The newest mail this folder's list has fetched, whatever its date or flags. 0 when there is none. */
+    fun newestUid(accountId: String, folder: String, uidValidity: Long): Long =
+        readableDatabase.rawQuery("SELECT MAX(uid) FROM messages WHERE accountId=? AND folder=? AND uidValidity=?",
+            arrayOf(accountId, folder, uidValidity.toString()))
+            .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+
     private fun accountRemoved(accountId: String): Boolean =
         readableDatabase.rawQuery("SELECT 1 FROM removed_mailbox_accounts WHERE accountId=?", arrayOf(accountId))
             .use { it.moveToFirst() }

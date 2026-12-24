@@ -52,6 +52,7 @@ internal object MailCheckStatus {
     fun forget(ctx: Context, id: String, pendingKey: String? = null) {
         val edit = state(ctx).edit().remove(attemptKey(id)).remove(successKey(id)).remove(outcomeKey(id))
             .remove("lastUid_$id").remove("uidValidity_$id")
+            .remove("inboxShown_$id").remove("inboxShownValidity_$id")
         if (pendingKey != null) edit.remove(pendingKey)
         check(edit.commit()) { "Couldn't clear local mail check state" }
     }

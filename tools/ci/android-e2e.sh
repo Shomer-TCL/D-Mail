@@ -69,7 +69,7 @@ for flavor in kosher plus pro gefilte; do
   (( ${#tests[@]} == 1 ))
   adb install "${tests[0]}"
   adb shell wm size 240x320
-  result=$(timeout 240s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner" || true)
+  result=$(timeout 480s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner" || true)
   printf '%s\n' "$result"
   mkdir -p "shots/$flavor"
   adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor" || true
@@ -77,4 +77,4 @@ for flavor in kosher plus pro gefilte; do
   grep -q '^OK (' <<<"$result" || failed+=" $flavor"
   adb shell am force-stop "$package"
 done
-if [[ -n $failed ]]; then echo "Soft-key checks failed in:$failed" >&2; exit 1; fi
+if [[ -n $failed ]]; then echo "Device checks failed in:$failed" >&2; exit 1; fi

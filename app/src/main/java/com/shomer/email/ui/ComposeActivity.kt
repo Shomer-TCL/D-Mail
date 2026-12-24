@@ -488,6 +488,12 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun onDestroy() {
+        // Opening the new-mail notification closes this screen. The text is already in the recovery
+        // journal (onPause); say where to find it.
+        if (isFinishing && !closed && !editorBusy && claimedRecovery && ::bodyField.isInitialized &&
+            formState() != startState) {
+            Toast.makeText(applicationContext, R.string.compose_kept_in_drafts, Toast.LENGTH_LONG).show()
+        }
         draftSaveDialog?.dismiss()
         draftSaveDialog = null
         AccountRemoval.closeComposer(this)

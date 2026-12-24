@@ -233,7 +233,11 @@ class MessageListActivity : SoftKeyActivity() {
 
         if (searchQuery != null) searchCompletion = SearchCompletion.Restored
         renderCache(focusFirst = true)
-        if (searchQuery == null) autoOpen()
+        if (searchQuery == null) {
+            // The notification promised new mail: fetch it, so the list really shows it.
+            if (savedInstanceState == null && intent.data?.authority == "notification") refresh(silent = true)
+            else autoOpen()
+        }
         if (selected != null) selectionSoftKeys()
     }
 
@@ -268,6 +272,7 @@ class MessageListActivity : SoftKeyActivity() {
             if (searchQuery == null) autoOpen() else searchCompletion = SearchCompletion.Restored
         }
         renderCache(focusFirst = false)
+        inboxOnScreen()
         scheduleAutoRefresh()
         // Repair lost scheduling for this account only; existing background jobs keep running.
         if (db.pendingCount(PendingMail.OUTBOX, account.id) > 0) {
@@ -304,6 +309,19 @@ class MessageListActivity : SoftKeyActivity() {
         prefetchJob?.cancel()
         super.onPause()
         autoRefreshHandler.removeCallbacks(autoRefreshRunnable)
+    }
+
+    /** Seeing the inbox, however it was opened, clears this account's new-mail notification. */
+    private fun inboxOnScreen() {
+        if (!folder.equals("INBOX", true) || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val shown = account.id
+        Notifier.inboxShownAsync(this, shown) { announced ->
+            if (announced) runOnUiThread {
+                // The announced mail may not be in the saved list yet.
+                if (!isFinishing && !isDestroyed && account.id == shown && folder.equals("INBOX", true) &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) refresh(silent = true)
+            }
+        }
     }
 
     private fun autoOpen() {
@@ -764,6 +782,7 @@ class MessageListActivity : SoftKeyActivity() {
                 windowLoaded = true
                 windowValidity = page.uidValidity
                 Settings.setLastRefresh(this@MessageListActivity, account.id, source)
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) inboxOnScreen()
                 renderCache(focusFirst = false) {
                     if (!loading && inOlderMailboxView() && !folderLoading && !renderOlderStatus()) {
                         if (adapter.itemCount == 0) showStatus(getString(R.string.list_empty)) else hideStatus()
@@ -1331,6 +1350,7 @@ class MessageListActivity : SoftKeyActivity() {
                 updateTitle()
                 renderCache(focusFirst = true)
                 autoOpen()
+                inboxOnScreen()
             }
             .setNegativeButton(android.R.string.cancel, null)
         if (cachedOnly || choices.limited) dialog.setNeutralButton(R.string.folders_refresh_choices) { _, _ ->
@@ -1416,7 +1436,9 @@ class MessageListActivity : SoftKeyActivity() {
             }
         )
         entries.add(getString(R.string.menu_accounts) to {
-            startActivity(Intent(this, AccountsActivity::class.java))
+            // Back to the account list already underneath, if there is one.
+            startActivity(Intent(this, AccountsActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         })
         entries.add(getString(R.string.menu_settings) to {
             startActivity(Intent(this, SettingsActivity::class.java))

@@ -356,6 +356,7 @@
     <string name="draft_discard">Throw it away</string>
     <string name="draft_discard_changes">Leave without saving changes</string>
     <string name="draft_saved">Draft saved</string>
+    <string name="compose_kept_in_drafts">Your unsent mail is kept. Open it from Menu, Drafts on this phone.</string>
     <string name="drafts_title">Drafts on this phone</string>
     <string name="drafts_none">No drafts saved on this phone. (Drafts made elsewhere are in the server\'s Drafts folder: Folders.)</string>
     <string name="draft_edit">Open and edit</string>

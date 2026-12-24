@@ -16,7 +16,7 @@ permissions:
 jobs:
   android-11:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 75
     env:
       ANDROID_SERIAL: emulator-5554
     steps:

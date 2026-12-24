@@ -153,7 +153,7 @@ object Notifier {
         val old = pending(context, id)?.takeIf { !generationChanged && it.validity == batch.uidValidity }
             ?: PendingMailNotice.empty(batch.uidValidity)
         val newUids = if (generationChanged) emptyList() else batch.unreadUids
-            .filter { it > prior!!.through && it <= batch.through }
+            .filter { it > prior!!.through && it <= batch.through && it > shownThrough(context, id, batch.uidValidity) }
         val next = old.add(newUids)
         val outcome = when {
             generationChanged -> MailCheckStatus.Outcome.READY
@@ -292,6 +292,46 @@ object Notifier {
         }
     }
 
+    /** The highest INBOX UID the owner has had on the screen; never announced (again) after that. */
+    private fun shownThrough(context: Context, id: String, validity: Long): Long {
+        val prefs = MailCheckStatus.state(context)
+        return if (prefs.getLong("inboxShownValidity_$id", 0) == validity) prefs.getLong("inboxShown_$id", 0) else 0
+    }
+
+    /**
+     * The account's INBOX list is on the screen, however it was opened. Everything announced so far is
+     * acknowledged and its notification (and with it the launcher's dot) goes away. Unread flags stay as
+     * they are. Returns true when there was something announced, which the list may not have fetched yet.
+     */
+    internal fun inboxShown(context: Context, id: String): Boolean = synchronized(lock) {
+        AccountStore.get(context, id) ?: return false
+        val db = MailDb.get(context)
+        val validity = db.mailboxUidValidity(id, "INBOX")
+        val newest = if (validity > 0) db.newestUid(id, "INBOX", validity) else 0L
+        val edit = MailCheckStatus.state(context).edit()
+        var changed = false
+        if (newest > shownThrough(context, id, validity)) {
+            edit.putLong("inboxShownValidity_$id", validity).putLong("inboxShown_$id", newest)
+            changed = true
+        }
+        val old = pending(context, id)
+        val announced = old != null && old.count > 0
+        if (old != null && announced) {
+            edit.putString(pendingKey(id), old.acknowledge(old.epoch, old.deliveredThrough).encode())
+            changed = true
+        }
+        if (changed && !edit.commit()) return false
+        verifiedHeaders.remove(id)
+        cancelSurface(context, id)
+        return announced
+    }
+
+    /** Same queue as [init] and the notification's own acknowledgement, so it always runs after them. */
+    internal fun inboxShownAsync(context: Context, id: String, done: (Boolean) -> Unit) {
+        val ctx = context.applicationContext
+        acknowledgements.execute { done(runCatching { inboxShown(ctx, id) }.getOrDefault(false)) }
+    }
+
     internal fun acknowledge(context: Context, id: String, epoch: String, through: Long) = synchronized(lock) {
         val account = AccountStore.get(context, id) ?: return@synchronized
         if (!Settings.accountNotifiable(context, id)) return@synchronized
@@ -321,11 +361,14 @@ object Notifier {
             cancelSurface(context, account.id)
             return false
         }
+        // Replace whatever D-Mail had open: exactly one inbox, and Back leaves the app.
+        // A mail being written stays in the composer's recovery journal, under Drafts.
         val intent = Intent(context, MessageListActivity::class.java)
             .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             .setData(noticeUri("open", account.id, state))
-        val pi = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        val pi = PendingIntent.getActivity(context, 0, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val dismiss = Intent(context, MailNoticeAcknowledgeReceiver::class.java)
             .setData(noticeUri("dismiss", account.id, state))
         val delete = PendingIntent.getBroadcast(context, 0, dismiss, PendingIntent.FLAG_IMMUTABLE)

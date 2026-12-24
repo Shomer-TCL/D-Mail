@@ -19,6 +19,12 @@ import com.shomer.email.ui.SetupActivity
 class LauncherActivity : ScaledActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // singleTask always brings the icon to D-Mail's own task. When D-Mail is already open there,
+        // show it as it was left (perhaps a mail being written) instead of adding a second inbox.
+        if (!isTaskRoot) {
+            finish()
+            return
+        }
         lifecycleScope.launch {
             val state = withContext(Dispatchers.IO) {
                 runCatching {

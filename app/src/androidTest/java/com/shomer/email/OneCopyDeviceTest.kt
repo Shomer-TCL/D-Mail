@@ -1,0 +1,368 @@
+package com.shomer.email
+
+import android.app.Activity
+import android.app.ActivityManager
+import android.app.Instrumentation
+import android.app.Notification
+import android.app.NotificationManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.ParcelFileDescriptor
+import android.view.KeyEvent
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.EditText
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import com.shomer.email.db.MailDb
+import com.shomer.email.input.SoftKeys
+import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.MailAccount
+import com.shomer.email.notify.Notifier
+import com.shomer.email.security.AccountStore
+import com.shomer.email.ui.AccountsActivity
+import com.shomer.email.ui.ComposeActivity
+import com.shomer.email.ui.MessageListActivity
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/**
+ * However D-Mail is entered (icon, new-mail notification, Share), one after the other, there is one copy of
+ * it: one Back from the inbox leaves. Seeing the inbox takes the notification away; later mail brings a new one.
+ * Offline, with made-up mail; the activities are counted by the system (dumpsys), not by the app.
+ */
+@RunWith(AndroidJUnit4::class)
+class OneCopyDeviceTest {
+    private val inst: Instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val ctx: Context = inst.targetContext
+    // New ones for every check: a removed account's id is never used again.
+    private val id = "one-copy-${System.nanoTime()}"
+    private val second = "$id-second"
+    private val list = "MessageListActivity"
+    private val log = StringBuilder()
+    private fun account(id: String, name: String) = MailAccount(id, name, "$name@example.test", "unused",
+        "imap.example.test", 993, true, "smtp.example.test", 465, true)
+
+    companion object { private var nextUid = 1000L }
+
+    @Before fun seed() {
+        SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
+        SoftKeys.setMode(ctx, "custom")
+        Settings.setAutoRefreshMinutes(ctx, -1)
+        AccountStore.list(ctx).forEach { AccountStore.remove(ctx, it.id) }
+        AccountStore.save(ctx, account(id, "me"))
+        Settings.setLastRefresh(ctx, id, "INBOX")
+        Notifier.updatePolicy(ctx) { Settings.setNotifyMode(ctx, "all") }
+        accept(emptyList())
+        closeAll()
+    }
+
+    @After fun clean() {
+        closeAll()
+        Notifier.updatePolicy(ctx) { Settings.setNotifyMode(ctx, "off") }
+        AccountStore.list(ctx).forEach { AccountStore.remove(ctx, it.id) }
+        val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
+        File(dir, "one-copy.txt").appendText(log.toString())
+    }
+
+    // ---- What the system says ----
+
+    private fun shell(command: String): String =
+        ParcelFileDescriptor.AutoCloseInputStream(inst.uiAutomation.executeShellCommand(command))
+            .use { it.readBytes().decodeToString() }
+
+    /** D-Mail's screens in every task, by class name, from dumpsys activity. */
+    private fun screens(): List<String> = shell("dumpsys activity activities").lines()
+        .filter { it.trim().startsWith("* Hist") && " ${ctx.packageName}/" in it }
+        .map { it.substringAfter(" ${ctx.packageName}/").substringBefore(' ').substringAfterLast('.') }
+
+    private fun tasks(): Int =
+        ctx.getSystemService(ActivityManager::class.java).appTasks.count { it.taskInfo.numActivities > 0 }
+
+    private fun onTop(): String = shell("dumpsys activity activities").lines()
+        .firstOrNull { "mResumedActivity" in it }.orEmpty()
+
+    private fun away() = onTop().let { it.isNotBlank() && " ${ctx.packageName}/" !in it }
+
+    private fun resumed(): Activity? {
+        var found: Activity? = null
+        inst.runOnMainSync {
+            found = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull()
+        }
+        return found
+    }
+
+    private fun waitFor(what: String, condition: () -> Boolean) {
+        val end = System.currentTimeMillis() + 12_000
+        while (System.currentTimeMillis() < end) {
+            if (condition()) return
+            Thread.sleep(150)
+        }
+        shot("one-copy-failed")
+        throw AssertionError("Timed out waiting for $what; on top: ${onTop().trim()}; screens: ${screens()}\n$log")
+    }
+
+    private fun focused(a: Activity?): Boolean {
+        var focus = false
+        inst.runOnMainSync { focus = a?.hasWindowFocus() == true }
+        return focus
+    }
+
+    private fun <T : Activity> on(type: Class<T>): T {
+        waitFor(type.simpleName) { resumed().let { type.isInstance(it) && focused(it) } }
+        return type.cast(resumed())!!
+    }
+
+    private fun shot(name: String) {
+        inst.waitForIdleSync()
+        Thread.sleep(500)
+        val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
+        val bitmap = inst.uiAutomation.takeScreenshot() ?: return
+        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun find(text: String): AccessibilityNodeInfo? =
+        inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)?.firstOrNull()
+
+    private fun tap(text: String) {
+        waitFor("\"$text\"") { find(text) != null }
+        var node = find(text)
+        while (node != null && !node.isClickable) node = node.parent
+        assertTrue("$text can be chosen", node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+        inst.waitForIdleSync()
+    }
+
+    // ---- The ways in and out ----
+
+    private fun home() {
+        shell("input keyevent KEYCODE_HOME")
+        waitFor("the home screen") { away() }
+    }
+
+    private fun back() { shell("input keyevent KEYCODE_BACK") }
+
+    /** Back out of a changed mail without keeping it. The first Back may only close the on-screen keyboard. */
+    private fun throwAway(compose: Activity) {
+        fun asked() = find(ctx.getString(R.string.draft_ask_title)) != null
+        repeat(3) {
+            if (!asked()) {
+                back()
+                val end = System.currentTimeMillis() + 2_000
+                while (!asked() && System.currentTimeMillis() < end) Thread.sleep(100)
+            }
+        }
+        tap(ctx.getString(if (find(ctx.getString(R.string.draft_discard)) != null) R.string.draft_discard
+            else R.string.draft_discard_changes))
+        waitFor("the mail closed") { compose.isDestroyed }
+    }
+
+    private fun closeAll() {
+        ctx.getSystemService(ActivityManager::class.java).appTasks.forEach { it.finishAndRemoveTask() }
+        shell("input keyevent KEYCODE_HOME")
+        waitFor("every D-Mail screen closed") { screens().isEmpty() && away() }
+    }
+
+    /** Exactly what Shomer Launcher and Android's own home screen send. */
+    private fun icon() {
+        shell("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 " +
+            "-n ${ctx.packageName}/com.shomer.email.LauncherActivity")
+        settle("icon")
+    }
+
+    private fun share() {
+        shell("am start -W -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT Shared " +
+            "-n ${ctx.packageName}/com.shomer.email.ui.ComposeShareActivity")
+        on(ComposeActivity::class.java)
+        settle("share")
+    }
+
+    private fun notice(): Notification? = ctx.getSystemService(NotificationManager::class.java)
+        .activeNotifications.firstOrNull { it.tag == id }?.notification
+
+    /** What the launcher counts for its dot: notifications of this app that can be cleared. */
+    private fun dot(): Int = ctx.getSystemService(NotificationManager::class.java)
+        .activeNotifications.count { it.isClearable }
+
+    private fun accept(uids: List<Long>) {
+        val through = nextUid
+        MailDb.get(ctx).observeMailbox(id, "INBOX", 7L, through)
+        assertTrue(Notifier.acceptBatch(ctx, account(id, "me"), Notifier.begin(ctx, id),
+            ImapService.NotificationBatch(7L, through, through, false, uids, emptyMap())) { true })
+    }
+
+    /** One new unread mail as the background check announces it. [listed]: the saved list has it too. */
+    private fun newMail(listed: Boolean = true): Long {
+        val uid = ++nextUid
+        if (listed) {
+            MailDb.get(ctx).upsertEnvelope(id, "INBOX", ImapService.Envelope(uid = uid, fromName = "New sender",
+                fromEmail = "new@example.test", subject = "New mail $uid", dateMillis = System.currentTimeMillis(),
+                seen = false, flagged = false, hasAttachment = false, uidValidity = 7L, mailboxObservation = uid,
+                replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = ""))
+        }
+        accept(listOf(uid))
+        waitFor("the new-mail notification") { notice() != null }
+        return uid
+    }
+
+    private fun notification() {
+        if (notice() == null) newMail()
+        checkNotNull(notice()).contentIntent.send()
+        on(MessageListActivity::class.java)
+        settle("notification")
+    }
+
+    /** One task, no screen twice. */
+    private fun settle(entry: String) {
+        waitFor("one copy after $entry") {
+            !away() && screens().let { it.isNotEmpty() && "LauncherActivity" !in it && "ComposeShareActivity" !in it &&
+                it.toSet().size == it.size } && tasks() == 1
+        }
+        log.append("after $entry: tasks=${tasks()} screens=${screens()}\n")
+    }
+
+    private fun oneBackLeaves() {
+        on(MessageListActivity::class.java)
+        assertEquals(1, screens().count { it == list })
+        back()
+        waitFor("one Back to leave D-Mail") { away() }
+        Thread.sleep(500)
+        assertTrue("still out", away())
+        log.append("one Back from the inbox: ${onTop().trim()} left open=${screens()}\n\n")
+    }
+
+    // ---- The checks ----
+
+    @Test fun oneCopyInAnyOrderAndOneBackLeaves() {
+        val ways = mutableListOf<Pair<String, () -> Unit>>("icon" to ::icon, "notification" to ::notification)
+        if (FlavorConfig.ATTACHMENTS) ways += "share" to ::share
+        fun orders(left: List<Pair<String, () -> Unit>>): List<List<Pair<String, () -> Unit>>> =
+            if (left.isEmpty()) listOf(emptyList())
+            else left.flatMap { first -> orders(left - first).map { listOf(first) + it } }
+        for (order in orders(ways)) {
+            closeAll()
+            log.append("order: ${order.joinToString { it.first }}\n")
+            for ((_, enter) in order + order.first()) {
+                enter()
+                home()
+            }
+            // Come back by the icon: D-Mail as it was left. Leave a shared mail to get to the inbox.
+            icon()
+            waitFor("D-Mail in front") { focused(resumed()) }
+            val compose = resumed()
+            if (compose is ComposeActivity) {
+                throwAway(compose)
+                if (screens().isEmpty()) icon()
+            }
+            oneBackLeaves()
+        }
+    }
+
+    @Test fun aMailBeingWrittenIsKeptWhicheverWayIsUsed() {
+        icon()
+        val inbox = on(MessageListActivity::class.java)
+        inst.runOnMainSync {
+            inbox.startActivity(android.content.Intent(inbox, ComposeActivity::class.java)
+                .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id))
+        }
+        val compose = on(ComposeActivity::class.java)
+        inst.runOnMainSync {
+            compose.findViewById<EditText>(R.id.composeSubject).setText("Half a subject")
+            compose.findViewById<EditText>(R.id.composeBody).setText("Half written")
+        }
+        home()
+        icon()
+        assertTrue("the same screen", on(ComposeActivity::class.java) === compose)
+        inst.runOnMainSync {
+            assertEquals("Half written", compose.findViewById<EditText>(R.id.composeBody).text.toString())
+        }
+        shot("20-writing-after-icon")
+
+        // The notification opens one clean inbox; the mail waits under Drafts.
+        newMail()
+        notification()
+        assertEquals(listOf(list), screens())
+        shot("21-inbox-after-notification")
+        val again = on(MessageListActivity::class.java)
+        inst.runOnMainSync { again.findViewById<View>(R.id.moreButton).performClick() }
+        tap(ctx.getString(R.string.drafts_title))
+        waitFor("the kept mail") { find("Half a subject") != null }
+        shot("22-kept-in-drafts")
+        tap("Half a subject")
+        tap(ctx.getString(R.string.draft_edit))
+        val kept = on(ComposeActivity::class.java)
+        inst.runOnMainSync {
+            assertEquals("Half written", kept.findViewById<EditText>(R.id.composeBody).text.toString())
+        }
+        throwAway(kept)
+        oneBackLeaves()
+    }
+
+    @Test fun seeingTheInboxTakesTheNotificationAwayAndLaterMailNotifiesAgain() {
+        val first = newMail()
+        assertEquals(1, dot())
+        icon()
+        on(MessageListActivity::class.java)
+        waitFor("the notification to go after opening by the icon") { notice() == null }
+        assertEquals("nothing left for the launcher's dot", 0, dot())
+        waitFor("the new mail in the list") { find("New mail $first") != null }
+        assertFalse("still unread", checkNotNull(MailDb.get(ctx).message(id, "INBOX", first, 7L)).seen)
+        shot("23-still-unread-notification-gone")
+        log.append("opened by icon: notification gone, dot=${dot()}, mail $first still unread\n")
+        home()
+
+        // The next one notifies again, also with D-Mail still open behind the home screen.
+        newMail(listed = false)
+        assertNotNull(notice())
+        assertEquals("one new mail, not the seen one too", ctx.resources.getQuantityString(R.plurals.new_messages, 1, 1),
+            notice()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("it may sound", 0, checkNotNull(notice()).flags and Notification.FLAG_ONLY_ALERT_ONCE)
+        assertEquals(1, dot())
+        log.append("next mail: notified again, dot=${dot()}\n")
+        icon()
+        waitFor("the second notification to go") { notice() == null && dot() == 0 }
+        home()
+
+        newMail()
+        notification()
+        waitFor("the third notification to go when opened itself") { notice() == null && dot() == 0 }
+        oneBackLeaves()
+    }
+
+    @Test fun switchingAccountsDoesNotStackInboxes() {
+        AccountStore.save(ctx, account(second, "other"))
+        icon()
+        on(AccountsActivity::class.java)
+        tap("me@example.test")
+        repeat(2) { round ->
+            val inbox = on(MessageListActivity::class.java)
+            inst.runOnMainSync { inbox.findViewById<View>(R.id.moreButton).performClick() }
+            tap(ctx.getString(R.string.menu_accounts))
+            on(AccountsActivity::class.java)
+            tap(if (round == 0) "other@example.test" else "me@example.test")
+            waitFor("another inbox") { resumed().let { it is MessageListActivity && it !== inbox && focused(it) } }
+            settle("account switch ${round + 1}")
+        }
+        // With several accounts the first screen is the account list, so Back shows that once.
+        back()
+        on(AccountsActivity::class.java)
+        back()
+        waitFor("out") { away() }
+
+        // From the notification there is only the inbox, whatever was open.
+        icon()
+        on(AccountsActivity::class.java)
+        newMail()
+        notification()
+        assertEquals(listOf(list), screens())
+        oneBackLeaves()
+    }
+}
