@@ -68,6 +68,7 @@ class OneCopyDeviceTest {
     }
 
     @After fun clean() {
+        shell("cmd statusbar collapse")
         closeAll()
         Notifier.updatePolicy(ctx) { Settings.setNotifyMode(ctx, "off") }
         AccountStore.list(ctx).forEach { AccountStore.remove(ctx, it.id) }
@@ -356,10 +357,20 @@ class OneCopyDeviceTest {
         home()
         // The saved list is read again when D-Mail comes back.
         val shown = checkNotNull(notice()).extras.getCharSequence(Notification.EXTRA_TEXT).toString()
-        shell("cmd statusbar expand-notifications")
-        waitFor("the notification in the shade") { find(shown) != null }
-        shot("24-notification-in-shade")
-        tap(shown)
+        // On 320 lines Android's own shade has room for the notifications' icons only, not for a row to press.
+        // So the screen is taller for this one press. (Shomer Launcher shows them in its own Alerts instead.)
+        shell("wm size 240x640")
+        try {
+            Thread.sleep(2_000)
+            shell("cmd statusbar expand-notifications")
+            waitFor("the notification in the shade") { find(shown) != null }
+            shot("24-notification-in-shade")
+            tap(shown)
+            waitFor("D-Mail in front") { !away() }
+        } finally {
+            shell("wm size 240x320")
+        }
+        Thread.sleep(1_500)
         waitFor("the inbox from the notification") {
             resumed().let { it is MessageListActivity && it !== inbox && focused(it) } && find("New mail $uid") != null
         }
