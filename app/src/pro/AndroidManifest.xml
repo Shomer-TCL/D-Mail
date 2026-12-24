@@ -6,9 +6,12 @@
 
     <application>
 
-        <!-- Share target: "share" a file from a file manager -> compose with it attached. -->
+        <!-- Share target: "share" a file from a file manager -> compose with it attached.
+             singleTask: always D-Mail's own task, and a second share opens a mail too (without it Android
+             only brings a task forward that an earlier share had started). -->
         <activity
             android:name=".ui.ComposeShareActivity"
+            android:launchMode="singleTask"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

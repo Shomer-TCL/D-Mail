@@ -25,6 +25,7 @@ import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.AccountsActivity
 import com.shomer.email.ui.ComposeActivity
 import com.shomer.email.ui.MessageListActivity
+import com.shomer.email.ui.ReadActivity
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,17 +172,74 @@ class OneCopyDeviceTest {
         waitFor("every D-Mail screen closed") { screens().isEmpty() && away() }
     }
 
-    /** Exactly what Shomer Launcher and Android's own home screen send. */
-    private fun icon() {
+    /** Exactly what Shomer Launcher (Launch.app) and Android's own home screen send. */
+    private fun pressIcon() {
         shell("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 " +
             "-n ${ctx.packageName}/com.shomer.email.LauncherActivity")
+    }
+
+    private fun icon() {
+        pressIcon()
         settle("icon")
     }
 
+    /** Waits until the opening screen has handed over, without judging how many copies there are. */
+    private fun opened(entry: String) {
+        waitFor("D-Mail open after $entry") {
+            !away() && screens().let { it.isNotEmpty() && "LauncherActivity" !in it } && focused(resumed())
+        }
+        Thread.sleep(700)
+        log.append("after $entry: tasks=${tasks()} screens=${screens()}\n")
+    }
+
+    /** How many times a person has to press Back to get out, looking at Android's own list each time. */
+    private fun backsToLeave(): Int {
+        var presses = 0
+        while (!away() && presses < 10) {
+            back()
+            presses++
+            Thread.sleep(1_500)
+            log.append("Back $presses: ${onTop().trim()} left open=${screens()}\n")
+        }
+        return presses
+    }
+
+    /** In a menu longer than the screen: down with the D-pad until the row is there, as a person does. */
+    private fun choose(first: String, text: String) {
+        waitFor("the menu") { find(first) != null }
+        repeat(30) {
+            if (find(text) == null) {
+                shell("input keyevent KEYCODE_DPAD_DOWN")
+                Thread.sleep(150)
+            }
+        }
+        tap(text)
+    }
+
+    /** What Open in Shomer Store and Shomer Settings sends (getLaunchIntentForPackage names the package too). */
+    private fun openButton() {
+        val sent = checkNotNull(ctx.packageManager.getLaunchIntentForPackage(ctx.packageName))
+        assertEquals(ctx.packageName, sent.`package`)
+        shell("am start -W -a ${sent.action} -c ${sent.categories.single()} -f 0x10000000 " +
+            "-p ${sent.`package`} -n ${checkNotNull(sent.component).flattenToString()}")
+    }
+
+    private fun shareText(text: String): ComposeActivity {
+        log.append(shell("am start -W -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT $text " +
+            "-n ${ctx.packageName}/com.shomer.email.ui.ComposeShareActivity").lines()
+            .filter { "Warning" in it || "Error" in it || it.startsWith("Status") }.joinToString("; ", "share $text: ", "\n"))
+        waitFor("a mail with $text") { resumed().let { it is ComposeActivity && focused(it) && text in body(it) } }
+        return on(ComposeActivity::class.java)
+    }
+
+    private fun body(compose: Activity): String {
+        var text = ""
+        inst.runOnMainSync { text = compose.findViewById<EditText>(R.id.composeBody)?.text.toString() }
+        return text
+    }
+
     private fun share() {
-        shell("am start -W -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT Shared " +
-            "-n ${ctx.packageName}/com.shomer.email.ui.ComposeShareActivity")
-        on(ComposeActivity::class.java)
+        shareText("Shared")
         settle("share")
     }
 
@@ -242,12 +300,15 @@ class OneCopyDeviceTest {
     // ---- The checks ----
 
     @Test fun oneCopyInAnyOrderAndOneBackLeaves() {
-        val ways = mutableListOf<Pair<String, () -> Unit>>("icon" to ::icon, "notification" to ::notification)
-        if (FlavorConfig.ATTACHMENTS) ways += "share" to ::share
+        val byIcon: Pair<String, () -> Unit> = "icon" to ::icon
+        val byNotification: Pair<String, () -> Unit> = "notification" to ::notification
+        val byOpen: Pair<String, () -> Unit> = "Open button" to { openButton(); settle("Open button") }
         fun orders(left: List<Pair<String, () -> Unit>>): List<List<Pair<String, () -> Unit>>> =
             if (left.isEmpty()) listOf(emptyList())
             else left.flatMap { first -> orders(left - first).map { listOf(first) + it } }
-        for (order in orders(ways)) {
+        val all = orders(listOf(byIcon, byNotification, byOpen)) +
+            if (FlavorConfig.ATTACHMENTS) orders(listOf(byIcon, byNotification, "share" to ::share)) else emptyList()
+        for (order in all) {
             closeAll()
             log.append("order: ${order.joinToString { it.first }}\n")
             for ((_, enter) in order + order.first()) {
@@ -264,6 +325,72 @@ class OneCopyDeviceTest {
             }
             oneBackLeaves()
         }
+    }
+
+    /** The owner's complaint: opened from Store or Settings, then by the icon a few times, then Back, Back, Back. */
+    @Test fun oneBackIsEnoughAfterTheOpenButtonAndTheIcon() {
+        openButton()
+        opened("Open button")
+        home()
+        repeat(2) {
+            pressIcon()
+            opened("icon")
+            home()
+        }
+        openButton()
+        opened("Open button")
+        val open = screens()
+        val presses = backsToLeave()
+        assertEquals("Back presses to leave; open were $open\n$log", 1, presses)
+    }
+
+    /** The same with the notification pressed in Android's own notification shade, and a mail open. */
+    @Test fun oneBackIsEnoughAfterPressingTheNotificationInTheShade() {
+        openButton()
+        opened("Open button")
+        home()
+        pressIcon()
+        opened("icon")
+        val uid = newMail()
+        val inbox = on(MessageListActivity::class.java)
+        home()
+        // The saved list is read again when D-Mail comes back.
+        val shown = checkNotNull(notice()).extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+        shell("cmd statusbar expand-notifications")
+        waitFor("the notification in the shade") { find(shown) != null }
+        shot("24-notification-in-shade")
+        tap(shown)
+        waitFor("the inbox from the notification") {
+            resumed().let { it is MessageListActivity && it !== inbox && focused(it) } && find("New mail $uid") != null
+        }
+        opened("notification pressed in the shade")
+        tap("New mail $uid")
+        waitFor("the open mail") { resumed() is ReadActivity }
+        home()
+        pressIcon()
+        opened("icon with a mail open")
+        assertEquals("the mail as it was left\n$log", "ReadActivity", screens().first())
+        back()
+        on(MessageListActivity::class.java)
+        val open = screens()
+        val presses = backsToLeave()
+        assertEquals("Back presses to leave the inbox; open were $open\n$log", 1, presses)
+    }
+
+    /** Each share opens its own mail, also when D-Mail was started by an earlier share; none is lost. */
+    @Test fun everyShareOpensAMailWithWhatWasShared() {
+        if (!FlavorConfig.ATTACHMENTS) return
+        val one = shareText("First")
+        home()
+        val two = shareText("Second")
+        assertFalse("not the first one again", "First" in body(two))
+        assertEquals(1, tasks())
+        log.append("two shares: tasks=${tasks()} screens=${screens()}\n")
+        shot("25-second-share")
+        throwAway(two)
+        assertTrue("the first is still there", on(ComposeActivity::class.java) === one && "First" in body(one))
+        throwAway(one)
+        waitFor("out") { away() }
     }
 
     @Test fun aMailBeingWrittenIsKeptWhicheverWayIsUsed() {
@@ -345,7 +472,7 @@ class OneCopyDeviceTest {
         repeat(2) { round ->
             val inbox = on(MessageListActivity::class.java)
             inst.runOnMainSync { inbox.findViewById<View>(R.id.moreButton).performClick() }
-            tap(ctx.getString(R.string.menu_accounts))
+            choose(ctx.getString(R.string.drafts_title), ctx.getString(R.string.menu_accounts))
             on(AccountsActivity::class.java)
             tap(if (round == 0) "other@example.test" else "me@example.test")
             waitFor("another inbox") { resumed().let { it is MessageListActivity && it !== inbox && focused(it) } }

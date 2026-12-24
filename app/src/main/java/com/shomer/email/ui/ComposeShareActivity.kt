@@ -80,6 +80,13 @@ class ComposeShareActivity : AppCompatActivity() {
         }
     }
 
+    /** Something else is shared while the account question of an earlier share is still open: ask for the new one. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        recreate()
+    }
+
     companion object {
         private const val MAX_SHARED_TEXT = 48_000
         internal const val EXTRA_SHARE_REJECTED_FILES = "com.shomer.email.shareRejectedFiles"
