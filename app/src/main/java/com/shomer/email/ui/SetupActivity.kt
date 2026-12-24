@@ -174,8 +174,9 @@ class SetupActivity : SoftKeyActivity() {
             provider.setSelection(if (match >= 0) match else presets.size)
         }
 
-        // Soft key (when enabled).
-        setSoftKeys(getString(R.string.setup_save), { saveButton.performClick() })
+        // Soft key (when enabled): Save on the right. The left stays empty, so a press
+        // meant for the old place of Save can never throw away what was typed.
+        setSoftKeys(null, null, getString(R.string.setup_save), { saveButton.performClick() })
 
         fun snapshot(id: String): MailAccount? {
             val preset = presets.getOrNull(provider.selectedItemPosition)

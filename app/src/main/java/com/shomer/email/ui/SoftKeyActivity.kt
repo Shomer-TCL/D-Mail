@@ -13,6 +13,9 @@ import com.shomer.email.input.SoftKeys
  * Adds an optional soft-key hint bar (small labels bottom-left / bottom-right)
  * and dispatches the resolved soft-key codes to per-screen actions. Only the
  * two resolved codes are intercepted — every other key behaves normally.
+ *
+ * Every screen keeps the same order: its main action (Compose, Reply, Send, Save)
+ * on the RIGHT soft key, the secondary one (Folders, Actions, Attach, Back) on the LEFT.
  */
 open class SoftKeyActivity : ScaledActivity() {
 
@@ -20,9 +23,9 @@ open class SoftKeyActivity : ScaledActivity() {
     private var rightAction: (() -> Unit)? = null
     private var bar: View? = null
     /** Compose Send is intentionally the only action that needs a fresh, complete press. */
-    protected open val leftSoftKeyOnRelease = false
+    protected open val rightSoftKeyOnRelease = false
     private data class SoftPress(val code: Int, val downTime: Long, val deviceId: Int)
-    private var leftPress: SoftPress? = null
+    private var rightPress: SoftPress? = null
 
     /**
      * True for a screen where OK clicks on release and a held OK runs the focused row's long-click once (its actions).
@@ -40,7 +43,7 @@ open class SoftKeyActivity : ScaledActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             okHold.reset()
-            leftPress = null
+            rightPress = null
         }
     }
 
@@ -64,7 +67,7 @@ open class SoftKeyActivity : ScaledActivity() {
         leftLabel: String?, left: (() -> Unit)?,
         rightLabel: String? = null, right: (() -> Unit)? = null
     ) {
-        leftPress = null
+        rightPress = null
         leftAction = left
         rightAction = right
         bar?.findViewById<TextView>(R.id.softLeftLabel)?.text = leftLabel ?: ""
@@ -82,7 +85,7 @@ open class SoftKeyActivity : ScaledActivity() {
 
     override fun onPause() {
         okHold.reset()
-        leftPress = null
+        rightPress = null
         super.onPause()
     }
 
@@ -101,22 +104,22 @@ open class SoftKeyActivity : ScaledActivity() {
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val keys = SoftKeys.resolve(this)
-        if (leftSoftKeyOnRelease) {
-            if (keys != null && event.keyCode == keys.first && leftAction != null) {
+        if (rightSoftKeyOnRelease) {
+            if (keys != null && event.keyCode == keys.second && rightAction != null) {
                 val press = SoftPress(event.keyCode, event.downTime, event.deviceId)
                 when (event.action) {
                     KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
-                        leftPress = press.takeUnless { event.isCanceled }
-                    } else leftPress = null // A hold is not a send gesture.
+                        rightPress = press.takeUnless { event.isCanceled }
+                    } else rightPress = null // A hold is not a send gesture.
                     KeyEvent.ACTION_UP -> {
-                        val armed = leftPress == press
-                        leftPress = null
-                        if (armed && !event.isCanceled) leftAction?.invoke()
+                        val armed = rightPress == press
+                        rightPress = null
+                        if (armed && !event.isCanceled) rightAction?.invoke()
                     }
                 }
                 return true
             }
-            if (event.action == KeyEvent.ACTION_DOWN) leftPress = null
+            if (event.action == KeyEvent.ACTION_DOWN) rightPress = null
         }
         if (keys != null) {
             val action: (() -> Unit)? = when (event.keyCode) {

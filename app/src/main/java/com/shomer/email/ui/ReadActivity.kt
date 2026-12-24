@@ -734,8 +734,8 @@ class ReadActivity : SoftKeyActivity() {
     // ---- Soft keys ----
 
     private fun updateSoftKeys() = setSoftKeys(
-        getString(R.string.read_reply), { reply() },
-        getString(R.string.select_actions), { readerActions() }
+        getString(R.string.select_actions), { readerActions() },
+        getString(R.string.read_reply), { reply() }
     )
 
     private fun readerActions() {

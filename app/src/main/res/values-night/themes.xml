@@ -20,6 +20,7 @@
         <item name="android:textColorPrimary">#F2F4F7</item>
         <item name="android:textColorSecondary">#9AA4B2</item>
         <item name="android:statusBarColor">#0B0E13</item>
+        <item name="android:navigationBarColor">#0B0E13</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

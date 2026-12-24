@@ -1499,8 +1499,8 @@ class MessageListActivity : SoftKeyActivity() {
 
     /** Soft keys (when enabled): most-used actions for this screen. */
     private fun normalSoftKeys() = setSoftKeys(
-        getString(R.string.list_compose), { compose() },
-        getString(R.string.list_folders), { pickFolder() }
+        getString(R.string.list_folders), { pickFolder() },
+        getString(R.string.list_compose), { compose() }
     )
 
     private fun endSelect() {

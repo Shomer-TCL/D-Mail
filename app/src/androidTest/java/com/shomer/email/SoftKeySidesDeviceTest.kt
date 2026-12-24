@@ -1,0 +1,250 @@
+package com.shomer.email
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import com.shomer.email.db.MailDb
+import com.shomer.email.input.SoftKeys
+import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.MailAccount
+import com.shomer.email.security.AccountStore
+import com.shomer.email.ui.AccountsActivity
+import com.shomer.email.ui.ComposeActivity
+import com.shomer.email.ui.MessageListActivity
+import com.shomer.email.ui.ReadActivity
+import com.shomer.email.ui.SettingsActivity
+import com.shomer.email.ui.SetupActivity
+import com.shomer.email.ui.TclMenuBar
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/**
+ * Real key presses on the emulator, offline, with made-up mail: the main action of each screen
+ * is on the right soft key, the secondary one on the left, and TCL's empty bar stays hidden.
+ */
+@RunWith(AndroidJUnit4::class)
+class SoftKeySidesDeviceTest {
+    private val inst: Instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val ctx: Context = inst.targetContext
+    private val id = "device-test"
+
+    /** Stand-in for the strip TCL's framework adds: same id, class name contains "MenuBar". */
+    class FakeTclMenuBar(c: Context) : FrameLayout(c) {
+        init {
+            id = TclMenuBar.MENUBAR_ID
+            setBackgroundColor(Color.RED)
+        }
+    }
+
+    @Before fun seed() {
+        SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
+        SoftKeys.setMode(ctx, "custom")
+        Settings.setAutoRefreshMinutes(ctx, -1)
+        AccountStore.save(ctx, MailAccount(id, "Test", "me@example.test", "unused",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true))
+        Settings.setLastRefresh(ctx, id, "INBOX")
+        val now = System.currentTimeMillis()
+        val db = MailDb.get(ctx)
+        listOf("Lunch on Sunday", "Photos from the trip", "Your receipt").forEachIndexed { i, subject ->
+            db.upsertEnvelope(id, "INBOX", ImapService.Envelope(uid = 11L + i, fromName = "Sender ${i + 1}",
+                fromEmail = "sender${i + 1}@example.test", subject = subject, dateMillis = now - i * 3_600_000L,
+                seen = true, flagged = false, hasAttachment = false, uidValidity = 7L, mailboxObservation = 1L + i,
+                replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = ""))
+        }
+        db.saveBody(id, "INBOX", 11L, "Are you free on Sunday at one?\n\nBring the folding chairs.", null, 0, null, 7L)
+        ctx.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE).edit()
+            .putString(id, JSONObject().put("names", JSONArray(listOf("INBOX", "Archive", "Sent")))
+                .put("limited", false).toString()).commit()
+    }
+
+    private fun resumed(): Activity? {
+        var found: Activity? = null
+        inst.runOnMainSync {
+            found = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull()
+        }
+        return found
+    }
+
+    private fun waitFor(what: String, condition: () -> Boolean) {
+        val end = System.currentTimeMillis() + 15_000
+        while (System.currentTimeMillis() < end) {
+            if (condition()) return
+            Thread.sleep(100)
+        }
+        shot("failed")
+        throw AssertionError("Timed out waiting for $what; on top: ${resumed()?.javaClass?.simpleName}")
+    }
+
+    private fun focused(activity: Activity?): Boolean {
+        var focus = false
+        inst.runOnMainSync { focus = activity?.hasWindowFocus() == true }
+        return focus
+    }
+
+    private fun <T : Activity> on(type: Class<T>): T {
+        waitFor(type.simpleName) { resumed().let { type.isInstance(it) && focused(it) } }
+        return type.cast(resumed())!!
+    }
+
+    private fun <T : Activity> open(type: Class<T>, build: Intent.() -> Unit = {}): T {
+        ctx.startActivity(Intent(ctx, type).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).apply(build))
+        return on(type)
+    }
+
+    /**
+     * One press as a real key sends it: the release carries the time its press began. Dialogs and Send
+     * check that; Instrumentation.sendKeyDownUpSync gives the release a press time of its own.
+     */
+    private fun press(key: Int) {
+        val down = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(down, down, KeyEvent.ACTION_DOWN, key, 0))
+        Thread.sleep(60)
+        inst.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, key, 0))
+        inst.waitForIdleSync()
+    }
+    private fun left() = press(KeyEvent.KEYCODE_SOFT_LEFT)
+    private fun right() = press(KeyEvent.KEYCODE_SOFT_RIGHT)
+
+    private fun sees(text: String): Boolean =
+        inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)?.isNotEmpty() == true
+
+    /** A dialog with this text is open, over a screen that no longer has the focus. */
+    private fun dialog(owner: Activity, text: Int, name: String) {
+        waitFor("$name dialog") { !focused(owner) && sees(ctx.getString(text)) }
+        shot(name)
+    }
+
+    private fun back(owner: Activity) {
+        press(KeyEvent.KEYCODE_BACK)
+        waitFor("dialog closed") { focused(owner) }
+    }
+
+    private fun shot(name: String) {
+        inst.waitForIdleSync()
+        Thread.sleep(400)
+        val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
+        val bitmap = inst.uiAutomation.takeScreenshot() ?: return
+        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** Labels of the screen, a picture of it, and TCL's bar put on it the way the phone does. */
+    private fun check(a: Activity, name: String, left: Int?, right: Int?) {
+        var bar: FakeTclMenuBar? = null
+        inst.runOnMainSync {
+            assertEquals(name, View.VISIBLE, a.findViewById<View>(R.id.softkeyBar).visibility)
+            assertEquals("$name left", left?.let { ctx.getString(it) }.orEmpty(),
+                a.findViewById<TextView>(R.id.softLeftLabel).text.toString())
+            assertEquals("$name right", right?.let { ctx.getString(it) }.orEmpty(),
+                a.findViewById<TextView>(R.id.softRightLabel).text.toString())
+            bar = FakeTclMenuBar(a).also {
+                (a.window.decorView as ViewGroup).addView(it, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 30, Gravity.BOTTOM))
+            }
+        }
+        waitFor("$name: the empty TCL bar to be hidden") { bar?.visibility == View.GONE }
+        shot(name)
+    }
+
+    @Test fun mainActionIsOnTheRightSoftKey() {
+        // Message list: Folders / Compose
+        val list = open(MessageListActivity::class.java) { putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id) }
+        waitFor("the made-up mail") { sees("Lunch on Sunday") }
+        check(list, "1-list", R.string.list_folders, R.string.list_compose)
+        left()
+        waitFor("folders") { !focused(list) && sees("Archive") }
+        shot("2-folders")
+        left() // Cancel
+        waitFor("folders closed by the left key") { focused(list) }
+        left()
+        waitFor("folders again") { !focused(list) && sees("Archive") }
+        back(list)
+        right()
+        val compose = on(ComposeActivity::class.java)
+
+        // Writing: Attach or Options / Send. The press that opened it must not reach Send.
+        check(compose, "3-compose",
+            if (FlavorConfig.ATTACHMENTS) R.string.compose_attach else R.string.compose_options, R.string.compose_send)
+        inst.runOnMainSync {
+            compose.findViewById<EditText>(R.id.composeTo).setText("friend@example.test")
+            compose.findViewById<EditText>(R.id.composeBody).setText("Hello")
+        }
+        left()
+        if (FlavorConfig.ATTACHMENTS) dialog(compose, R.string.attach_source_title, "4-compose-left")
+        else {
+            dialog(compose, R.string.draft_save, "4-compose-left")
+            assertTrue(sees(ctx.getString(R.string.contacts_add_to)))
+        }
+        back(compose)
+        right()
+        waitFor("send review") { !focused(compose) && sees("friend@example.test") && sees("me@example.test") }
+        shot("5-send-review")
+        back(compose)
+        assertFalse(compose.isFinishing)
+        inst.runOnMainSync { compose.finish() }
+        on(MessageListActivity::class.java)
+
+        // Reading: Actions / Reply
+        val read = open(ReadActivity::class.java) {
+            putExtra(ReadActivity.EXTRA_ACCOUNT_ID, id)
+            putExtra(ReadActivity.EXTRA_FOLDER, "INBOX")
+            putExtra(ReadActivity.EXTRA_UID_VALIDITY, 7L)
+            putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(11L))
+            putExtra(ReadActivity.EXTRA_INDEX, 0)
+        }
+        check(read, "6-read", R.string.select_actions, R.string.read_reply)
+        left()
+        waitFor("reader actions") { !focused(read) }
+        shot("7-read-actions")
+        back(read)
+        right()
+        val reply = on(ComposeActivity::class.java)
+        inst.runOnMainSync {
+            assertTrue(reply.findViewById<EditText>(R.id.composeTo).text.contains("sender1@example.test"))
+        }
+        shot("8-reply")
+        inst.runOnMainSync { reply.finish() }
+        on(ReadActivity::class.java)
+
+        // Accounts: Settings / Add account
+        val accounts = open(AccountsActivity::class.java)
+        check(accounts, "9-accounts", R.string.settings, R.string.add_account)
+        left()
+        check(on(SettingsActivity::class.java), "10-settings", R.string.soft_back, null)
+        left()
+        on(AccountsActivity::class.java)
+        right()
+        val setup = on(SetupActivity::class.java)
+        check(setup, "11-setup", null, R.string.setup_save)
+        inst.runOnMainSync { setup.findViewById<View>(R.id.password).requestFocus() }
+        left()
+        assertFalse(setup.isFinishing)
+        right() // Save checks the empty address first and goes to it.
+        waitFor("Save asking for the address") {
+            var asked = false
+            inst.runOnMainSync { asked = setup.findViewById<View>(R.id.email).hasFocus() }
+            asked
+        }
+    }
+}
