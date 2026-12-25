@@ -1,6 +1,9 @@
 package com.shomer.email
 
 import android.content.Intent
+import android.graphics.Bitmap
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -96,49 +99,123 @@ class ReaderQuoteDeviceTest {
                 inst.runOnMainSync { result = web.contentHeight to web.height }
                 return result
             }
+            fun nativeReady(): Boolean {
+                var result = false
+                inst.runOnMainSync {
+                    // A growing real document, not the small loading placeholder.
+                    result = activity.hasWindowFocus() && web.isShown && web.height > 0 &&
+                        web.contentHeight > 200 && web.progress == 100
+                }
+                return result
+            }
+            fun atBottom(): Boolean {
+                var result = false
+                inst.runOnMainSync { result = web.hasFocus() && !web.canScrollVertically(1) }
+                return result
+            }
             fun diagnostic(): String {
+                var hit = ""
+                inst.runOnMainSync {
+                    val result = web.hitTestResult
+                    hit = "${result.type}:${result.extra}"
+                }
                 val focus = inst.uiAutomation.rootInActiveWindow
                     ?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 return "scroll=${offset()}, bodyFocused=${bodyFocused()}, dimensions=${dimensions()}, " +
-                    "inputFocus=${focus?.className}:${focus?.text}, moreNodes=" +
-                    nodes(more).joinToString { "visible=${it.isVisibleToUser}, focused=${it.isFocused}" }
+                    "hit=$hit, inputFocus=${focus?.className}:${focus?.text}"
             }
-            fun moreFocused(): Boolean = bodyFocused() &&
-                nodes(more).any { it.isFocused && it.isVisibleToUser }
-            fun ready() = visible("Current synthetic message")
+            fun shot(label: String) {
+                inst.waitForIdleSync()
+                val image = inst.uiAutomation.takeScreenshot() ?: return
+                try {
+                    val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
+                    File(dir, "quote-$label.png").outputStream().use {
+                        image.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                } finally { image.recycle() }
+            }
+            // Native local WebView text matching works without delegated virtual
+            // accessibility nodes. It neither runs JS nor contacts a server.
+            // Use it only outside the scroll-anchor measurement; a match may
+            // highlight or scroll a document, so it cannot stand in for keypad travel.
+            fun findCount(value: String): Int {
+                val count = AtomicInteger(-1)
+                inst.runOnMainSync {
+                    web.setFindListener { _, matches, complete ->
+                        if (complete) count.set(matches)
+                    }
+                    web.findAllAsync(value)
+                }
+                for (i in 0 until 30) {
+                    if (count.get() >= 0) break
+                    Thread.sleep(100)
+                }
+                inst.runOnMainSync {
+                    web.setFindListener(null)
+                    web.clearMatches()
+                }
+                return count.get()
+            }
+            fun waitForText(value: String, present: Boolean) {
+                repeat(12) {
+                    if (nativeReady()) {
+                        val count = findCount(value)
+                        if (count >= 0 && (count > 0) == present) return
+                    }
+                    Thread.sleep(200)
+                }
+                fail("Local reader text '$value' present=$present; ${diagnostic()}")
+            }
 
-            // The compact footer lives below the first three quotes: neither its
-            // accessibility node nor initial body focus is a prerequisite to open.
-            waitFor("visible current message") { ready() }
-            assertFalse(visible("History 4 paragraph 0"))
-            // All travel to the actual footer is by physical-equivalent D-pad.
-            downUntil("Load 3 more must be a visible keypad focus stop", ::moreFocused, ::diagnostic)
-            assertTrue("No fourth quote before expansion", nodes("History 4 paragraph 0").isEmpty())
-            val old = offset()
-            val (compactHeight, viewport) = dimensions()
-            assertTrue("Fixture scrolled down before expansion", old > 0)
-            key(KeyEvent.KEYCODE_DPAD_CENTER)
-            // Wait for the expanded document layout, then check reading position
-            // BEFORE issuing any more directions. Older text need not be on screen yet.
-            waitFor("expanded layout") { dimensions().first > compactHeight }
-            waitFor("same reading position, not top") { offset() >= old - viewport / 2 && bodyFocused() }
-            downUntil("fifth quote must be reachable after expansion",
-                { bodyFocused() && visible("History 5 paragraph 0") }, ::diagnostic)
-            assertTrue(nodes(more).isEmpty())
+            try {
+                // Confirm the synthetic cache was committed before judging the reader.
+                val cached = db.message(id, folder, uid, validity)
+                assertNotNull("Fixture envelope must exist", cached)
+                assertTrue("Fixture body must be cached, not fetched", cached!!.bodyFetched)
+                assertEquals(body, cached.bodyPlain)
+                waitFor("native reader document layout") { nativeReady() }
+                shot("initial")
+                val initialOffset = offset()
+                assertEquals("Fresh reader starts at top", 0, initialOffset)
+                waitForText("Current synthetic message", true)
+                waitForText("History 4 paragraph 0", false)
+                // No text search for the footer: travel there solely by D-pad.
+                // The current-message match is at the top and the absent fourth
+                // quote cannot move the page; still verify actual initial position.
+                assertEquals("Text verification must not move the reader", initialOffset, offset())
+                downUntil("body must receive actual direction-key focus", ::bodyFocused, ::diagnostic)
+                downUntil("visible footer must be reachable by D-pad to document bottom",
+                    ::atBottom, ::diagnostic)
+                val old = offset()
+                val (compactHeight, viewport) = dimensions()
+                assertTrue("Fixture scrolled down before expansion", old > 0)
+                shot("footer")
+                // Actual directional traversal + physical Center must activate the
+                // generated footer. No accessibility click, JS or direct callback.
+                key(KeyEvent.KEYCODE_DPAD_CENTER)
+                waitFor("expanded layout") { dimensions().first > compactHeight }
+                waitFor("same reading position, not top") { offset() >= old - viewport / 2 && bodyFocused() }
+                shot("expanded-anchor")
+                downUntil("expanded document bottom must be reachable", ::atBottom, ::diagnostic)
+                shot("expanded-bottom")
+                waitForText("History 5 paragraph 0", true)
+                waitForText(more, false)
 
-            inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
-            waitFor("Show original action") { visible(original) }
-            assertTrue(nodes(original).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("original page's current message") { ready() }
-            downUntil("original quote prefixes must be visible",
-                { bodyFocused() && visible(">>>>> History 5 paragraph 0") }, ::diagnostic)
-            inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
-            waitFor("Show compact quotes action") { visible(compact) }
-            assertTrue(nodes(compact).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("compact page's current message") { ready() }
-            downUntil("expanded compact history must be restored",
-                { bodyFocused() && visible("History 5 paragraph 0") }, ::diagnostic)
-            assertFalse(visible(">>>>> History 5 paragraph 0"))
+                inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
+                waitFor("Show original action") { visible(original) }
+                assertTrue(nodes(original).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                waitForText(">>>>> History 5 paragraph 0", true)
+                shot("original")
+                inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
+                waitFor("Show compact quotes action") { visible(compact) }
+                assertTrue(nodes(compact).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                waitForText(">>>>> History 5 paragraph 0", false)
+                waitForText("History 5 paragraph 0", true)
+                shot("compact-restored")
+            } catch (failure: Throwable) {
+                shot("failure")
+                throw AssertionError("Reader quote device: ${diagnostic()}", failure)
+            }
             assertEquals("Reading never edits stored body", body,
                 db.message(id, folder, uid, validity)?.bodyPlain)
         } finally {
