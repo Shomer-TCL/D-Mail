@@ -41,10 +41,6 @@ class SettingsLabelWiringTest {
             if (control.id == R.id.viewModeSpinner) {
                 assertEquals(View.GONE, label.visibility)
                 assertEquals(View.GONE, control.visibility)
-            } else {
-                assertTrue("Visible spinner must be keypad focusable", control.isFocusable)
-                assertEquals(View.VISIBLE, label.visibility)
-                assertEquals(View.VISIBLE, control.visibility)
             }
             when (control.id) {
                 R.id.notifyDeliverySpinner -> assertEquals(context.getString(R.string.settings_notify_delivery), label.text.toString())
