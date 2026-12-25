@@ -61,7 +61,10 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
         return AccountRemoval.withCurrentAccount(ctx, account) {
             if (!enabled(ctx, account)) return@withCurrentAccount false
             val db = MailDb.get(ctx)
-            if (!db.observeMailbox(account.id, "INBOX", batch.uidValidity, batch.mailboxObservation)) {
+            val observed = runCatching {
+                db.cacheInboxEnvelopes(account.id, batch.uidValidity, batch.mailboxObservation, batch.envelopes)
+            }.getOrDefault(false) || db.observeMailbox(account.id, "INBOX", batch.uidValidity, batch.mailboxObservation)
+            if (!observed) {
                 // The foreground may have a newer observation. Retry on the ordinary
                 // cadence without advancing or claiming this check was successful.
                 return@withCurrentAccount false

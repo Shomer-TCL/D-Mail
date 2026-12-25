@@ -194,10 +194,49 @@ class ImapService(
         store.getFolder(folderName).unreadMessageCount
     }
 
+    /** Account picker STATUS and optional bounded list metadata from the same connection. */
+    internal data class InboxOverview(val unread: Int, val page: Page?)
+
+    internal fun inboxOverview(cachedValidity: Long, cachedNewest: Long, seedSize: Int): InboxOverview = withStore { store ->
+        require(folderName == "INBOX")
+        val folder = store.getFolder(folderName) as IMAPFolder
+        val unread = folder.unreadMessageCount
+        // STATUS remains useful even if the optional list metadata cannot be obtained.
+        // UIDNEXT/UIDVALIDITY can avoid opening the folder when the cache is already current.
+        val page = runCatching {
+            val current = runCatching {
+                InboxMetadataWindow.canSkip(cachedValidity, cachedNewest, folder.uidValidity, folder.uidNext)
+            }.getOrDefault(false)
+            if (current) return@runCatching null
+
+            val stamp = observationBarrier()
+            folder.open(Folder.READ_ONLY)
+            try {
+                val validity = folder.uidValidity
+                check(validity in 1..UidPaging.MAX_UID && folder.mode == Folder.READ_ONLY)
+                val total = folder.messageCount
+                val range = InboxMetadataWindow.range(cachedValidity, cachedNewest, validity, total, seedSize) {
+                    folder.getUID(folder.getMessage(it))
+                }
+                val envelopes = range?.let {
+                    verifiedUidMessages(folder, it, InboxMetadataWindow.MAX_MEMBERS)
+                        .map { message -> toEnvelope(folder, message, stamp) }
+                        .sortedByDescending { message -> message.uid }
+                }.orEmpty()
+                // This is only a cache seed/delta, never a verified complete paging window.
+                Page(envelopes, total, null, validity, stamp)
+            } finally {
+                runCatching { folder.close(false) }
+            }
+        }.getOrNull()
+        InboxOverview(unread, page)
+    }
+
     internal data class NoticeHeader(val sender: String, val subject: String)
     internal data class NotificationBatch(
         val uidValidity: Long, val mailboxObservation: Long, val through: Long,
-        val hasMore: Boolean, val unreadUids: List<Long>, val headers: Map<Long, NoticeHeader> = emptyMap()
+        val hasMore: Boolean, val unreadUids: List<Long>, val headers: Map<Long, NoticeHeader> = emptyMap(),
+        val envelopes: List<Envelope> = emptyList()
     )
 
     /** Discovery verifies a bounded number of exact UID/flag results. Optional previews are tiny. */
@@ -224,7 +263,21 @@ class ImapService(
                 .takeLast(com.shomer.email.notify.PendingMailNotice.PREVIEW_LIMIT)
             notificationHeaders(folder, latest)
         }.getOrDefault(emptyMap()) else emptyMap()
-        NotificationBatch(validity, observation, chunk.through, chunk.more, newUids, headers)
+        // Cache only the exact already verified new unread UIDs. This metadata
+        // fetch does not depend on the lock-screen preview preference, and a
+        // failed metadata fetch must not prevent an otherwise valid notification.
+        val envelopes = runCatching {
+            InboxMetadataWindow.exact(newUids,
+                resolve = { ids ->
+                    folder.getMessagesByUID(ids).also { messages ->
+                        if (messages.size == ids.size && messages.all { message -> message != null })
+                            folder.fetch(messages, envelopeProfile())
+                    }.toList()
+                },
+                uidOf = { folder.getUID(it) }
+            ).map { toEnvelope(folder, it, observation) }
+        }.getOrDefault(emptyList())
+        NotificationBatch(validity, observation, chunk.through, chunk.more, newUids, headers, envelopes)
     }
 
     /**
@@ -306,7 +359,7 @@ class ImapService(
         ).toTypedArray()
 
     /** Envelope, flags, BODYSTRUCTURE metadata and UID: never body bytes. */
-    private fun envelopeProfile(includeAttachmentIndicator: Boolean = true): FetchProfile {
+    internal fun envelopeProfile(includeAttachmentIndicator: Boolean = true): FetchProfile {
         val fp = FetchProfile()
         fp.add(FetchProfile.Item.ENVELOPE)
         fp.add(FetchProfile.Item.FLAGS)

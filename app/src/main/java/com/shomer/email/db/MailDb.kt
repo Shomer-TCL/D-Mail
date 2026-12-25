@@ -334,6 +334,26 @@ class MailDb internal constructor(context: Context) :
         return true
     }
 
+    /** Live signal for metadata arriving just as the user opens the inbox. No mail data in the signal. */
+    internal val inboxEnvelopeChanges = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 16)
+
+    /**
+     * Commit a partial metadata delta under the same generation/observation fence as a regular page.
+     * Never use a verifiedRange here: unread-only membership cannot prove that omitted mail was deleted.
+     */
+    @Synchronized
+    internal fun cacheInboxEnvelopes(accountId: String, validity: Long, observation: Long,
+                                     envelopes: List<ImapService.Envelope>): Boolean {
+        if (envelopes.size > com.shomer.email.mail.InboxMetadataWindow.MAX_MEMBERS) return false
+        val previousValidity = mailboxUidValidity(accountId, "INBOX")
+        val accepted = if (envelopes.isEmpty()) observeMailbox(accountId, "INBOX", validity, observation)
+        else cachePage(accountId, "INBOX", ImapService.Page(envelopes, totalCount = 0,
+            nextBeforeUid = null, uidValidity = validity, mailboxObservation = observation))
+        if (accepted && (previousValidity != validity || envelopes.isNotEmpty()))
+            inboxEnvelopeChanges.tryEmit(accountId)
+        return accepted
+    }
+
     /** Upsert envelope fields, preserving any cached body. */
     @Synchronized
     fun upsertEnvelope(accountId: String, folder: String, e: ImapService.Envelope) {

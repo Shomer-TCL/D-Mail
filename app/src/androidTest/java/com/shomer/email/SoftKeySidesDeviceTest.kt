@@ -168,6 +168,27 @@ class SoftKeySidesDeviceTest {
         shot(name)
     }
 
+    /** 0.1.4 has no forced initial field focus for Compose or Forward.
+     * New reply focus must not move these launches into the body; the keypad
+     * must still let the user reach the initially empty recipient field. */
+    private fun assertRecipientEntryUnchanged(editor: ComposeActivity) {
+        inst.runOnMainSync {
+            val recipient = editor.findViewById<EditText>(R.id.composeTo)
+            assertTrue(recipient.text.isEmpty() && recipient.isFocusable && recipient.isEnabled)
+            assertFalse("Only replies should force initial body focus",
+                editor.findViewById<EditText>(R.id.composeBody).hasFocus())
+        }
+        fun recipientFocused(): Boolean {
+            var focused = false
+            inst.runOnMainSync { focused = editor.findViewById<EditText>(R.id.composeTo).hasFocus() }
+            return focused
+        }
+        if (!recipientFocused()) press(KeyEvent.KEYCODE_DPAD_DOWN)
+        repeat(8) { if (!recipientFocused()) press(KeyEvent.KEYCODE_DPAD_UP) }
+        repeat(8) { if (!recipientFocused()) press(KeyEvent.KEYCODE_DPAD_DOWN) }
+        assertTrue("Recipient remains reachable with the physical keypad", recipientFocused())
+    }
+
     private fun assertReplyReady(reply: ComposeActivity): String {
         var original = ""
         inst.runOnMainSync {
@@ -252,6 +273,51 @@ class SoftKeySidesDeviceTest {
         }
     }
 
+    @Test fun prefetchedUnreadEnvelopeIsVisibleWhenOpeningAccountOffline() {
+        val fixture = MailAccount("metadata-device-fixture", "Cached fixture", "metadata@example.test", "unused",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        AccountStore.save(ctx, fixture)
+        Settings.setLastRefresh(ctx, fixture.id, "INBOX")
+        val db = MailDb.get(ctx)
+        val stamp = ImapService.observationBarrier()
+        assertTrue(db.cacheInboxEnvelopes(fixture.id, 81L, stamp, listOf(
+            ImapService.Envelope(44L, "Cached sender", "cached-sender@example.test", "New cached mail",
+                System.currentTimeMillis(), seen = false, flagged = true, hasAttachment = true,
+                uidValidity = 81L, mailboxObservation = stamp)
+        )))
+        val accounts = open(AccountsActivity::class.java)
+        try {
+            inst.runOnMainSync {
+                val position = AccountStore.list(ctx).indexOfFirst { it.id == fixture.id }
+                assertTrue(position >= 0)
+                accounts.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.accountList)
+                    .scrollToPosition(position)
+            }
+            waitFor("cached fixture account") { sees(fixture.email) }
+            inst.runOnMainSync {
+                val list = accounts.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.accountList)
+                val row = (0 until list.childCount).map { list.getChildAt(it) }.first {
+                    it.findViewById<TextView>(R.id.accountEmail).text.toString() == fixture.email
+                }
+                assertTrue(row.requestFocus())
+            }
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            val inbox = on(MessageListActivity::class.java)
+            waitFor("prefetched sender and subject without network") { sees("Cached sender") && sees("New cached mail") }
+            inst.runOnMainSync {
+                assertEquals(View.VISIBLE, inbox.findViewById<View>(R.id.unreadDot).visibility)
+            }
+            assertTrue(db.message(fixture.id, "INBOX", 44L, 81L)?.bodyFetched == false)
+            assertTrue(db.message(fixture.id, "INBOX", 44L, 81L)?.seen == false)
+            shot("prefetched-inbox")
+            inst.runOnMainSync { inbox.finish() }
+            on(AccountsActivity::class.java)
+        } finally {
+            inst.runOnMainSync { if (!accounts.isFinishing) accounts.finish() }
+            com.shomer.email.mail.AccountRemoval.tryRemove(ctx, fixture.id)
+        }
+    }
+
     @Test fun mainActionIsOnTheRightSoftKey() {
         // Message list: Menu / Compose
         val list = open(MessageListActivity::class.java) { putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id) }
@@ -279,9 +345,7 @@ class SoftKeySidesDeviceTest {
         back(list)
         right()
         val compose = on(ComposeActivity::class.java)
-        inst.runOnMainSync {
-            assertTrue("Fresh Compose starts at recipient", compose.findViewById<EditText>(R.id.composeTo).hasFocus())
-        }
+        assertRecipientEntryUnchanged(compose)
 
         // Writing: Attach or Options / Send. The press that opened it must not reach Send.
         check(compose, "3-compose",
@@ -352,10 +416,7 @@ class SoftKeySidesDeviceTest {
 
         chooseReaderAction(read, R.string.action_forward)
         val forward = on(ComposeActivity::class.java)
-        inst.runOnMainSync {
-            val recipient = forward.findViewById<EditText>(R.id.composeTo)
-            assertTrue("Forward still starts with empty recipient focused", recipient.hasFocus() && recipient.text.isEmpty())
-        }
+        assertRecipientEntryUnchanged(forward)
         shot("8b-forward")
         inst.runOnMainSync { forward.finish() }
         on(ReadActivity::class.java)

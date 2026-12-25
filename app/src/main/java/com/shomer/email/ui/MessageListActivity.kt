@@ -216,6 +216,12 @@ class MessageListActivity : SoftKeyActivity() {
         )
         list.adapter = adapter
         lifecycleScope.launch {
+            db.inboxEnvelopeChanges.collect { accountId ->
+                if (account.id == accountId && folder == "INBOX" &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) renderCache(focusFirst = false)
+            }
+        }
+        lifecycleScope.launch {
             db.responseChanges.collect { (accountId, mailbox) ->
                 if (account.id == accountId && folder == mailbox &&
                     lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) renderCache(focusFirst = false)

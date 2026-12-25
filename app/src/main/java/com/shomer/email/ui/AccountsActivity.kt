@@ -16,6 +16,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
+import com.shomer.email.Settings
 import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.AccountRemoval
@@ -143,7 +144,23 @@ class AccountsActivity : SoftKeyActivity() {
         counters = lifecycleScope.launch {
             for (row in snapshot) launch {
                 val live = withContext(Dispatchers.IO) {
-                    runCatching { ImapService(row.account, "INBOX").unreadCount() }.getOrNull()
+                    runCatching {
+                        val validity = db.mailboxUidValidity(row.account.id, "INBOX")
+                        val newest = if (validity > 0) db.newestUid(row.account.id, "INBOX", validity) else 0L
+                        val result = ImapService(row.account, "INBOX").inboxOverview(
+                            validity, newest, Settings.pageSize(this@AccountsActivity))
+                        AccountRemoval.withCurrentAccount(this@AccountsActivity, row.account) {
+                            result.page?.let { page ->
+                                // Cache before advertising the live count. The count still succeeds
+                                // if optional background metadata could not be fetched or saved.
+                                runCatching {
+                                    db.cacheInboxEnvelopes(row.account.id, page.uidValidity,
+                                        page.mailboxObservation, page.envelopes)
+                                }
+                            }
+                            result.unread.takeIf { it >= 0 }
+                        }
+                    }.getOrNull()
                 }
                 if (live != null && revision == reloadVersion &&
                     lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
