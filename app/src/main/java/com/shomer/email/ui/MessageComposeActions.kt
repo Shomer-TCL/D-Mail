@@ -98,6 +98,7 @@ internal object MessageComposeActions {
         val refs = (source.refs.ifBlank { source.inReplyTo }.split(Regex("\\s+")) + source.messageId)
             .filter { it.isNotBlank() }.distinct().joinToString(" ")
         val draft = composer(context, account)
+            .putExtra(ComposeActivity.EXTRA_FOCUS_REPLY_BODY, true)
             .putExtra(ComposeActivity.EXTRA_RESPONSE_ORIGIN, com.shomer.email.mail.ResponseOrigin.of(account, source, false))
             .putExtra(ComposeActivity.EXTRA_TO, recipients.to).putExtra(ComposeActivity.EXTRA_CC, recipients.cc)
             .putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Re:"))

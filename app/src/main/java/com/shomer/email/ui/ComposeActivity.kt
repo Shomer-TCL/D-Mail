@@ -62,6 +62,7 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_SUBJECT = "subject"
         const val EXTRA_BODY = "body"
         const val EXTRA_IN_REPLY_TO = "inReplyTo"
+        internal const val EXTRA_FOCUS_REPLY_BODY = "focusReplyBody"
         internal const val EXTRA_RESPONSE_ORIGIN = "responseOrigin"
         const val EXTRA_REFERENCES = "references"
         /** true = don't add the signature (reopened draft / outbox mail already has it). */
@@ -370,6 +371,14 @@ class ComposeActivity : SoftKeyActivity() {
                 if (state.containsKey("contactPermissionResult"))
                     permissionContactResult = state.getBoolean("contactPermissionResult")
             }
+        }
+
+        // Only a newly launched Reply / Reply all starts in the body. A reopened
+        // draft or recreated editor keeps its existing focus/selection policy.
+        if (savedInstanceState == null && requested == null && draftId == 0L && d == null &&
+            intent.getBooleanExtra(EXTRA_FOCUS_REPLY_BODY, false)) {
+            body.requestFocus()
+            body.setSelection(0) // Before the signature and any quoted original.
         }
 
         window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->

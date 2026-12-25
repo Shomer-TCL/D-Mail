@@ -71,7 +71,7 @@ class SoftKeySidesDeviceTest {
             db.upsertEnvelope(id, "INBOX", ImapService.Envelope(uid = 11L + i, fromName = "Sender ${i + 1}",
                 fromEmail = "sender${i + 1}@example.test", subject = subject, dateMillis = now - i * 3_600_000L,
                 seen = true, flagged = false, hasAttachment = false, uidValidity = 7L, mailboxObservation = 1L + i,
-                replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = "",
+                replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = "copy@example.test",
                 replied = i == 0, forwarded = i == 0))
         }
         db.saveBody(id, "INBOX", 11L, "Are you free on Sunday at one?\n\nBring the folding chairs.", null, 0, null, 7L)
@@ -168,6 +168,32 @@ class SoftKeySidesDeviceTest {
         shot(name)
     }
 
+    private fun assertReplyReady(reply: ComposeActivity): String {
+        var original = ""
+        inst.runOnMainSync {
+            assertTrue(reply.findViewById<EditText>(R.id.composeTo).text.contains("sender1@example.test"))
+            val body = reply.findViewById<EditText>(R.id.composeBody)
+            assertTrue("Fresh reply body focused", body.hasFocus())
+            assertEquals(0, body.selectionStart)
+            assertEquals(0, body.selectionEnd)
+            original = body.text.toString()
+            assertTrue("Quoted original preserved", original.contains("> Are you free on Sunday"))
+        }
+        return original
+    }
+
+    /** Open the real keypad action menu, then activate its exact accessible row. */
+    private fun chooseReaderAction(read: ReadActivity, action: Int) {
+        val label = ctx.getString(action)
+        left()
+        waitFor("reader action $label") { !focused(read) && sees(label) }
+        val entry = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
+            ?.firstOrNull { it.text?.toString() == label }
+        assertTrue("Activate actual reader action $label",
+            entry?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+        inst.waitForIdleSync()
+    }
+
     @Test fun mainActionIsOnTheRightSoftKey() {
         // Message list: Menu / Compose
         val list = open(MessageListActivity::class.java) { putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id) }
@@ -195,6 +221,9 @@ class SoftKeySidesDeviceTest {
         back(list)
         right()
         val compose = on(ComposeActivity::class.java)
+        inst.runOnMainSync {
+            assertTrue("Fresh Compose starts at recipient", compose.findViewById<EditText>(R.id.composeTo).hasFocus())
+        }
 
         // Writing: Attach or Options / Send. The press that opened it must not reach Send.
         check(compose, "3-compose",
@@ -240,11 +269,37 @@ class SoftKeySidesDeviceTest {
         back(read)
         right()
         val reply = on(ComposeActivity::class.java)
+        val original = assertReplyReady(reply)
+        press(KeyEvent.KEYCODE_A)
         inst.runOnMainSync {
-            assertTrue(reply.findViewById<EditText>(R.id.composeTo).text.contains("sender1@example.test"))
+            val body = reply.findViewById<EditText>(R.id.composeBody)
+            assertTrue("Typing immediately inserts before quoted original",
+                body.text.toString().equals("a$original", ignoreCase = true))
+            body.setText(original)
+            body.setSelection(0)
         }
         shot("8-reply")
         inst.runOnMainSync { reply.finish() }
+        on(ReadActivity::class.java)
+
+        chooseReaderAction(read, R.string.action_reply_all)
+        val replyAll = on(ComposeActivity::class.java)
+        assertReplyReady(replyAll)
+        inst.runOnMainSync {
+            assertTrue(replyAll.findViewById<EditText>(R.id.composeCc).text.contains("copy@example.test"))
+        }
+        shot("8a-reply-all")
+        inst.runOnMainSync { replyAll.finish() }
+        on(ReadActivity::class.java)
+
+        chooseReaderAction(read, R.string.action_forward)
+        val forward = on(ComposeActivity::class.java)
+        inst.runOnMainSync {
+            val recipient = forward.findViewById<EditText>(R.id.composeTo)
+            assertTrue("Forward still starts with empty recipient focused", recipient.hasFocus() && recipient.text.isEmpty())
+        }
+        shot("8b-forward")
+        inst.runOnMainSync { forward.finish() }
         on(ReadActivity::class.java)
 
         // Accounts: Settings / Add account
