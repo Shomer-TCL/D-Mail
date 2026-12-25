@@ -136,6 +136,19 @@ object PendingMail {
         return saved
     }
 
+    /** Explicitly confirmed, exact source/account-bound unsubscribe; no composer or SMTP shortcut. */
+    internal fun queueUnsubscribe(ctx: Context, account: MailAccount, source: MailDb.CachedMessage,
+        request: ListUnsubscribe.Request): Long? {
+        // Validate the visible sender identity by the same routine used for normal MIME.
+        SenderIdentity.address(account)
+        val queued = AccountRemoval.withCurrentAccount(ctx, account) {
+            MailDb.get(ctx).enqueueUnsubscribe(account, source, request) ?: 0L
+        } ?: error("Sending account changed")
+        if (queued == 0L) return null
+        runCatching { scheduleOutboxItem(ctx, queued) }
+        return queued
+    }
+
     fun scheduleOutboxItem(ctx: Context, id: Long, now: Boolean = false): androidx.work.Operation {
         val req = OneTimeWorkRequestBuilder<OutboxWorker>()
             .setConstraints(online)

@@ -6,6 +6,9 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.ListUnsubscribe
+import com.shomer.email.mail.OutboxState
+import com.shomer.email.mail.SmtpRoute
 import com.shomer.email.mail.PendingTextBudget
 import com.shomer.email.mail.MailboxLimits
 import com.shomer.email.mail.BodyExtractor
@@ -22,7 +25,7 @@ import com.shomer.email.mail.UidPaging
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 6) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 7) {
 
     data class CachedMessage(
         val accountId: String,
@@ -51,7 +54,8 @@ class MailDb internal constructor(context: Context) :
         val originalCcAddresses: String? = null,
         val bodyTooLarge: Boolean = false,
         val replied: Boolean = false,
-        val forwarded: Boolean = false
+        val forwarded: Boolean = false,
+        val listUnsubscribe: String? = null
     ) {
         val hasReplyHeaders: Boolean get() =
             replyToAddresses != null && originalToAddresses != null && originalCcAddresses != null
@@ -116,6 +120,7 @@ class MailDb internal constructor(context: Context) :
         createMailboxes(db)
         migratePendingV5(db)
         migrateResponsesV6(db)
+        migrateUnsubscribeV7(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -159,6 +164,15 @@ class MailDb internal constructor(context: Context) :
         if (oldVersion < 4) upgradeMailboxesV4(db)
         if (oldVersion < 5) migratePendingV5(db)
         if (oldVersion < 6) migrateResponsesV6(db)
+        if (oldVersion < 7) migrateUnsubscribeV7(db)
+    }
+
+    private fun migrateUnsubscribeV7(db: SQLiteDatabase) {
+        ensureColumn(db, "messages", "listUnsubscribe", "TEXT")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS unsubscribe_requests(
+            accountId TEXT NOT NULL, folder TEXT NOT NULL, generation INTEGER NOT NULL, uid INTEGER NOT NULL,
+            outboxId INTEGER NOT NULL UNIQUE, status INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(accountId,folder,generation,uid))""")
     }
 
     private fun migrateResponsesV6(db: SQLiteDatabase) {
@@ -276,6 +290,7 @@ class MailDb internal constructor(context: Context) :
         if (mailboxUidValidity(accountId, folder) == uidValidity) return
         db.delete("messages", "accountId=? AND folder=?", arrayOf(accountId, folder))
         db.delete("sent_responses", "accountId=? AND folder=? AND generation<>?", arrayOf(accountId, folder, uidValidity.toString()))
+        db.delete("unsubscribe_requests", "accountId=? AND folder=? AND generation<>?", arrayOf(accountId, folder, uidValidity.toString()))
         val row = ContentValues().apply {
             put("accountId", accountId)
             put("folder", folder)
@@ -382,6 +397,7 @@ class MailDb internal constructor(context: Context) :
             MailboxLimits.optionalAddress(e.replyToAddresses)?.let { put("replyToAddresses", it) }
             MailboxLimits.optionalAddress(e.originalToAddresses)?.let { put("originalToAddresses", it) }
             MailboxLimits.optionalAddress(e.originalCcAddresses)?.let { put("originalCcAddresses", it) }
+            e.listUnsubscribe?.let { put("listUnsubscribe", ListUnsubscribe.cachedHeader(arrayOf(it))) }
             // Only overwrite threading headers when the fetch brought them.
             if (e.messageId.isNotEmpty()) put("messageId", MailboxLimits.thread(e.messageId))
             if (e.inReplyTo.isNotEmpty()) put("inReplyTo", MailboxLimits.thread(e.inReplyTo))
@@ -517,6 +533,7 @@ class MailDb internal constructor(context: Context) :
             "length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $max)"
         val cols = listColumns + arrayOf(checkedAddressColumn("replyToAddresses"), checkedAddressColumn("originalToAddresses"),
             checkedAddressColumn("originalCcAddresses"), "bodyFetched", "blockedParts",
+            "CASE WHEN length(listUnsubscribe)>${ListUnsubscribe.MAX_HEADER_LENGTH} THEN '' ELSE listUnsubscribe END AS listUnsubscribe",
             "CASE WHEN $tooLarge THEN NULL ELSE bodyPlain END AS bodyPlain",
             "CASE WHEN $tooLarge THEN NULL ELSE bodyHtml END AS bodyHtml",
             "CASE WHEN $tooLarge THEN NULL ELSE attachmentsJson END AS attachmentsJson",
@@ -588,6 +605,7 @@ class MailDb internal constructor(context: Context) :
             db.delete("messages", "accountId=?", onlyAccount)
             db.delete("mailboxes", "accountId=?", onlyAccount)
             db.delete("sent_responses", "accountId=?", onlyAccount)
+            if (accountRemoved) db.delete("unsubscribe_requests", "accountId=?", onlyAccount)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         if (accountRemoved) observations.keys.removeAll { it.first == accountId }
@@ -624,7 +642,8 @@ class MailDb internal constructor(context: Context) :
         uidValidity = c.getLong(c.getColumnIndexOrThrow("uidValidity")),
         replyToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("replyToAddresses")) else null,
         originalToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalToAddresses")) else null,
-        originalCcAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalCcAddresses")) else null
+        originalCcAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalCcAddresses")) else null,
+        listUnsubscribe = if (includeBody) c.getString(c.getColumnIndexOrThrow("listUnsubscribe")) else null
     )
 
     // ---- Drafts and outbox ----
@@ -973,6 +992,57 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
+    internal enum class UnsubscribeStatus { QUEUED, ACCEPTED, UNCERTAIN }
+
+    private fun unsubscribeKey(source: CachedMessage) =
+        arrayOf(source.accountId, source.folder, source.uidValidity.toString(), source.uid.toString())
+
+    internal fun unsubscribeStatus(source: CachedMessage): UnsubscribeStatus? =
+        readableDatabase.rawQuery("""SELECT status FROM unsubscribe_requests
+            WHERE accountId=? AND folder=? AND generation=? AND uid=?""", unsubscribeKey(source)).use {
+            if (!it.moveToFirst()) null else when (it.getInt(0)) {
+                1 -> UnsubscribeStatus.ACCEPTED
+                2 -> UnsubscribeStatus.UNCERTAIN
+                else -> UnsubscribeStatus.QUEUED
+            }
+        }
+
+    /** A previously uncached exact header can be filled without replacing newer envelope flags. */
+    @Synchronized
+    internal fun fillListUnsubscribe(source: CachedMessage, header: String) {
+        if (source.uidValidity <= 0L || mailboxUidValidity(source.accountId, source.folder) != source.uidValidity ||
+            accountRemoved(source.accountId)) return
+        writableDatabase.update("messages", ContentValues().apply {
+            put("listUnsubscribe", ListUnsubscribe.cachedHeader(arrayOf(header)))
+        }, "accountId=? AND folder=? AND uidValidity=? AND uid=? AND listUnsubscribe IS NULL",
+            unsubscribeKey(source))
+    }
+
+    /** Atomic exact-source admission and normal durable Outbox insert. Called under account gate. */
+    @Synchronized
+    internal fun enqueueUnsubscribe(account: com.shomer.email.mail.MailAccount, source: CachedMessage,
+        request: ListUnsubscribe.Request): Long? {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            require(source.accountId == account.id && source.uid in 1..UidPaging.MAX_UID && source.uidValidity > 0 &&
+                mailboxUidValidity(account.id, source.folder) == source.uidValidity && !accountRemoved(account.id))
+            val current = message(account.id, source.folder, source.uid, source.uidValidity)
+            require(current != null && current.listUnsubscribe == source.listUnsubscribe &&
+                ListUnsubscribe.parse(current.listUnsubscribe) == request)
+            if (unsubscribeStatus(source) != null) return null
+            val row = Pending(accountId = account.id, to = request.recipient, cc = "",
+                subject = request.subject, body = request.body, smtpRoute = SmtpRoute.from(account))
+            val saved = enqueueOutbox(row, null)
+            db.insertOrThrow("unsubscribe_requests", null, ContentValues().apply {
+                put("accountId", account.id); put("folder", source.folder)
+                put("generation", source.uidValidity); put("uid", source.uid); put("outboxId", saved.id)
+            })
+            db.setTransactionSuccessful()
+            return saved.id
+        } finally { db.endTransaction() }
+    }
+
     fun compareOutbox(id: Long, expected: Int, next: Int, detail: String = ""): Boolean =
         writableDatabase.update("outbox", ContentValues().apply {
             put("attempts", next)
@@ -989,7 +1059,8 @@ class MailDb internal constructor(context: Context) :
         var changed: Pair<String, String>? = null
         db.beginTransaction()
         try {
-            if (!compareOutbox(p.id, expected, com.shomer.email.mail.OutboxState.ACCEPTED)) return false
+            if (!compareOutbox(p.id, expected, OutboxState.ACCEPTED)) return false
+            db.execSQL("UPDATE unsubscribe_requests SET status=1 WHERE outboxId=?", arrayOf(p.id))
             val origin = com.shomer.email.mail.ResponseOrigin.decode(p.responseOrigin)
             if (origin != null && p.accountId == account.id && origin.matches(account) &&
                 mailboxUidValidity(account.id, origin.folder) == origin.generation && !accountRemoved(account.id)) {
@@ -1005,8 +1076,22 @@ class MailDb internal constructor(context: Context) :
         return true
     }
 
-    fun removeOutbox(id: Long, expected: Int): Boolean =
-        writableDatabase.delete("outbox", "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) == 1
+    fun removeOutbox(id: Long, expected: Int): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val args = arrayOf(id.toString())
+            if (db.delete("outbox", "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) != 1)
+                return false
+            // A definitely-unsent canceled or manually edited row permits an intentional new
+            // request. An accepted or uncertain row keeps its receipt: never claim it was unsent.
+            if (OutboxState.unsent(expected)) db.delete("unsubscribe_requests", "outboxId=?", args)
+            else if (expected == OutboxState.UNCERTAIN)
+                db.execSQL("UPDATE unsubscribe_requests SET status=2 WHERE outboxId=?", arrayOf(id))
+            db.setTransactionSuccessful()
+            return true
+        } finally { db.endTransaction() }
+    }
 
     fun editOutbox(id: Long): Long? {
         val db = writableDatabase

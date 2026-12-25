@@ -54,7 +54,7 @@ class InboxMetadataWindowTest {
         val profile = ImapService(account).envelopeProfile()
         assertEquals(setOf(FetchProfile.Item.ENVELOPE, FetchProfile.Item.FLAGS,
             FetchProfile.Item.CONTENT_INFO, UIDFolder.FetchProfileItem.UID), profile.items.toSet())
-        assertEquals(setOf("Message-ID", "References", "In-Reply-To", "Reply-To", "To", "Cc"),
+        assertEquals(setOf("Message-ID", "References", "In-Reply-To", "Reply-To", "To", "Cc", "List-Unsubscribe"),
             profile.headerNames.toSet())
     }
 }

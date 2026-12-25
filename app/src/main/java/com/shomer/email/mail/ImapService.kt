@@ -55,7 +55,8 @@ class ImapService(
         val originalToAddresses: String? = null,
         val originalCcAddresses: String? = null,
         val replied: Boolean = false,
-        val forwarded: Boolean = false
+        val forwarded: Boolean = false,
+        val listUnsubscribe: String? = null
     )
 
     data class FullMessage(
@@ -372,6 +373,7 @@ class ImapService(
         fp.add("Reply-To")
         fp.add("To")
         fp.add("Cc")
+        fp.add("List-Unsubscribe")
         return fp
     }
 
@@ -434,7 +436,8 @@ class ImapService(
             mailboxObservation = observation,
             replyToAddresses = addressHeader(m, "Reply-To"),
             originalToAddresses = addressHeader(m, "To"),
-            originalCcAddresses = addressHeader(m, "Cc")
+            originalCcAddresses = addressHeader(m, "Cc"),
+            listUnsubscribe = runCatching { ListUnsubscribe.cachedHeader(m.getHeader("List-Unsubscribe")) }.getOrNull()
         )
     }
 
@@ -470,6 +473,16 @@ class ImapService(
             folder.fetch(arrayOf(m), envelopeProfile(includeAttachmentIndicator = false))
             toEnvelope(folder, m, stamp, includeAttachmentIndicator = false).takeIf { it.uid == uid }
         }
+
+    /** Legacy cached message: only this exact header, no body or flags. */
+    internal fun fetchListUnsubscribe(uid: Long): String? = withFolder(uidTarget = true) { folder ->
+        val m = folder.getMessageByUID(uid) ?: return@withFolder null
+        folder.fetch(arrayOf(m), FetchProfile().apply {
+            add(UIDFolder.FetchProfileItem.UID)
+            add("List-Unsubscribe")
+        })
+        if (folder.getUID(m) != uid) null else ListUnsubscribe.cachedHeader(m.getHeader("List-Unsubscribe"))
+    }
 
     /** One bounded read-only connection; discard results immediately when the visitor departs. */
     fun fetchBodies(uids: Collection<Long>, shouldContinue: () -> Boolean, onBody: (FullMessage) -> Unit) {

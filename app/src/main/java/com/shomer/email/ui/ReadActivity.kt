@@ -20,6 +20,7 @@ import com.shomer.email.attach.AttachmentCache
 import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.MailtoLink
+import com.shomer.email.mail.ListUnsubscribe
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.MailboxLimits
 import com.shomer.email.mail.BodyExtractor
@@ -83,6 +84,9 @@ class ReadActivity : SoftKeyActivity() {
     private var bodyFailure: ReaderBodyFailure? = null
     private var bodyAwaiting = false
     private val bodyLane = ReaderBodyLane<Result<ReaderBodyFailure?>>()
+    private var unsubscribeDialog: AlertDialog? = null
+    private var unsubscribeHeaderJob: Job? = null
+    private var unsubscribeHeaderWanted: Pair<Long, MailDb.CachedMessage>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -162,6 +166,9 @@ class ReadActivity : SoftKeyActivity() {
     private fun load() {
         // Late results from the old message cannot change the current reader state.
         val requestToken = messageScope.next()
+        unsubscribeDialog?.dismiss()
+        unsubscribeDialog = null
+        unsubscribeHeaderWanted = null
         bodyLane.clear()
         bodyAwaiting = false
         if (index !in uids.indices) { finish(); return }
@@ -188,6 +195,10 @@ class ReadActivity : SoftKeyActivity() {
             )
         }
         val cached = db.message(account.id, folder, uid, mailboxUidValidity)
+        if (cached != null && cached.listUnsubscribe == null && (cached.bodyFetched || cached.bodyTooLarge)) {
+            unsubscribeHeaderWanted = requestToken to cached
+            startUnsubscribeHeader()
+        }
 
         if (cached?.bodyTooLarge == true) {
             val hint = getString(R.string.read_body_too_large)
@@ -222,6 +233,22 @@ class ReadActivity : SoftKeyActivity() {
         bodyAwaiting = true
         bodyLane.want(ReaderBodyLane.Target(uid, requestToken))
         startBodyFetch()
+    }
+
+    /** One running and at most the latest pending legacy header refresh, never a polling loop. */
+    private fun startUnsubscribeHeader() {
+        if (!readerInForeground || isFinishing || isDestroyed || unsubscribeHeaderJob != null) return
+        val wanted = unsubscribeHeaderWanted ?: return
+        unsubscribeHeaderWanted = null
+        if (!messageScope.isCurrent(wanted.first) || uids.getOrNull(index) != wanted.second.uid) return
+        unsubscribeHeaderJob = lifecycleScope.launch {
+            try {
+                ReaderUnsubscribe.refreshMissingHeader(applicationContext, db, account, wanted.second)
+            } finally {
+                unsubscribeHeaderJob = null
+                startUnsubscribeHeader()
+            }
+        }
     }
 
     private fun startBodyFetch() {
@@ -397,6 +424,7 @@ class ReadActivity : SoftKeyActivity() {
         readerInForeground = true
         if (::account.isInitialized && ::db.isInitialized && !isFinishing) {
             val cached = current()
+            startUnsubscribeHeader()
             if (bodyAwaiting) {
                 // A request that completed while paused may already have cached the body.
                 uids.getOrNull(index)?.let { uid ->
@@ -414,6 +442,8 @@ class ReadActivity : SoftKeyActivity() {
 
     override fun onPause() {
         readerInForeground = false
+        unsubscribeDialog?.dismiss()
+        unsubscribeDialog = null
         cancelCompose()
         // Pausing is not navigation. Hold a completed body or failure for the
         // same reader, so a foreground return does not silently retry it.
@@ -963,6 +993,9 @@ class ReadActivity : SoftKeyActivity() {
             entries.add(getString(R.string.read_details_title) to { current()?.let(::showMessageDetails) })
             entries.add(getString(R.string.action_reply_all) to { reply(all = true) })
             entries.add(getString(R.string.action_forward) to { forward() })
+            if (ListUnsubscribe.parse(message.listUnsubscribe) != null) {
+                entries.add(getString(R.string.action_unsubscribe) to { offerUnsubscribe(message, token) })
+            }
             val targetSeen = !ReaderSeenWrites.displayedSeen(seenTarget(message.uid), message.seen)
             entries.add(getString(if (targetSeen) R.string.action_mark_read else R.string.action_mark_unread) to {
                 markSeen(message.uid, targetSeen, explicit = true)
@@ -991,6 +1024,20 @@ class ReadActivity : SoftKeyActivity() {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()
+    }
+
+    private fun offerUnsubscribe(source: MailDb.CachedMessage, token: Long) {
+        if (unsubscribeDialog != null) return
+        fun valid() = readerInForeground && !isFinishing && !isDestroyed && messageScope.isCurrent(token) &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            db.mailboxUidValidity(account.id, folder) == source.uidValidity &&
+            current()?.let { it.accountId == source.accountId && it.folder == source.folder &&
+                it.uid == source.uid && it.uidValidity == source.uidValidity &&
+                it.listUnsubscribe == source.listUnsubscribe } == true
+        unsubscribeDialog = ReaderUnsubscribe.offer(this, db, account, source, ::valid)
+        unsubscribeDialog?.let { dialog ->
+            dialog.setOnDismissListener { if (unsubscribeDialog === dialog) unsubscribeDialog = null }
+        }
     }
 
     /** Show the cached address data, not guesses from a display name or the reply composer. */

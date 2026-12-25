@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="action_unsubscribe">Unsubscribe by email</string>
+    <string name="unsubscribe_confirmation">Send this unsubscribe email? The sender may learn that your address is active.\n\nFrom: %1$s &lt;%2$s&gt;\nTo: %3$s\nSubject: %4$s\n\nBody:\n%5$s</string>
+    <string name="unsubscribe_empty">(empty)</string>
+    <string name="unsubscribe_send">Send email</string>
+    <string name="unsubscribe_unavailable">Could not queue unsubscribe. The message or account may have changed. No new email was queued.</string>
+    <string name="unsubscribe_already_requested">An unsubscribe email was already queued. Check Outbox for delivery status or retry.</string>
+    <string name="unsubscribe_already_accepted">The unsubscribe email was already accepted by the mail server. Unsubscribe itself is not confirmed.</string>
+    <string name="unsubscribe_uncertain">An earlier unsubscribe email may have been sent. Delivery was not confirmed; no duplicate was queued.</string>
+</resources>
