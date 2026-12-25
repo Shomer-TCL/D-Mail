@@ -14,6 +14,7 @@ import android.webkit.WebViewClient
 import com.shomer.email.FlavorConfig
 import com.shomer.email.Settings
 import java.io.ByteArrayInputStream
+import java.util.UUID
 
 /**
  * Privacy enforcement for rendering, using the capabilities compiled into each edition.
@@ -36,6 +37,8 @@ class SafeWebView @JvmOverloads constructor(
 
     internal var onActionClicked: ((ReaderMarkup.Action) -> Unit)? = null
     private var actions: Map<String, ReaderMarkup.Action> = emptyMap()
+    private var readerPage: String? = null
+    private var pendingScroll: Pair<Int, Int>? = null
 
     /** Reading position 0–100 while the body scrolls. */
     var onScrollPercent: ((Int) -> Unit)? = null
@@ -77,6 +80,21 @@ class SafeWebView @JvmOverloads constructor(
         isFocusableInTouchMode = true
 
         webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (url == null || url != readerPage || pendingScroll == null) return
+                val anchor = pendingScroll ?: return
+                // The document is still local; wait for its layout rather than applying
+                // the old scroll offset to a placeholder or another message.
+                postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) {
+                        if (readerPage == url && pendingScroll == anchor) {
+                            pendingScroll = null
+                            scrollTo(anchor.first, anchor.second)
+                        }
+                    }
+                })
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest
@@ -136,6 +154,8 @@ class SafeWebView @JvmOverloads constructor(
 
     /** Neutral placeholder (e.g. "Loading…"). */
     fun showPlaceholder(text: String) {
+        readerPage = null
+        pendingScroll = null
         lockNetwork()
         settings.textZoom = (Settings.textScale(context) * 100).toInt()
         setBackgroundColor(textBgColor())
@@ -144,7 +164,11 @@ class SafeWebView @JvmOverloads constructor(
         loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
     }
 
-    internal fun showEmail(prepared: ReaderMarkup.Prepared, limitedText: String) {
+    internal fun showEmail(prepared: ReaderMarkup.Prepared, limitedText: String, preserveScroll: Boolean = false) {
+        val anchor = if (preserveScroll) pendingScroll ?: (scrollX to scrollY) else null
+        val page = if (anchor == null) null else "https://dmail-reader.invalid/${UUID.randomUUID()}/"
+        readerPage = page
+        pendingScroll = anchor
         settings.textZoom = (Settings.textScale(context) * 100).toInt()
         lockNetwork()
         setBackgroundColor(textBgColor())
@@ -161,7 +185,7 @@ class SafeWebView @JvmOverloads constructor(
         val body = prepared.body
         val doc = "<html><head>${headMeta(prepared.resources.isNotEmpty())}<style>${baseCss()}</style></head>" +
             "<body>$body$footer</body></html>"
-        loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
+        loadDataWithBaseURL(page, doc, "text/html", "utf-8", null)
     }
 
     private fun headMeta(allowLocal: Boolean): String {
@@ -177,6 +201,10 @@ class SafeWebView @JvmOverloads constructor(
         return "body{background:$bg;color:$fg;font-family:$font;font-size:16px;margin:8px;overflow-wrap:anywhere;}" +
             "pre{white-space:pre-wrap;word-wrap:break-word;font-family:$font;margin:0;}" +
             "a{color:$link;text-decoration:underline;}img{max-width:100%;height:auto;}" +
-            "table{max-width:100%;width:100%;table-layout:fixed;}blockquote{margin-inline:12px;}"
+            "table{max-width:100%;width:100%;table-layout:fixed;}blockquote{margin-inline:12px;}" +
+            ".dmail-quote{border-inline-start:2px solid currentColor;padding-inline-start:6px;margin:10px 0;}" +
+            ".dmail-quote-header{font-size:0.82em;font-weight:bold;white-space:pre-wrap;margin-bottom:4px;}" +
+            ".dmail-quote-more{margin:12px 0;}.dmail-quote-more a{display:block;padding:6px;}" +
+            ".dmail-quote-more a:focus{outline:2px solid currentColor;}"
     }
 }

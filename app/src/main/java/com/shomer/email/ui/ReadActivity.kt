@@ -76,6 +76,9 @@ class ReadActivity : SoftKeyActivity() {
     private var readerInForeground = false
     private val messageScope = ReadMessageScope()
     private var renderJob: Job? = null
+    private var quoteLimit = ReaderQuotes.PAGE
+    private var originalQuotes = false
+    private var quoteCount = 0
     private var imageConsentDialog: AlertDialog? = null
     private var bodyFailure: ReaderBodyFailure? = null
     private var bodyAwaiting = false
@@ -108,6 +111,7 @@ class ReadActivity : SoftKeyActivity() {
         web.onActionClicked = { action ->
             if (readerInForeground && hasWindowFocus()) when (action) {
                 is ReaderMarkup.Action.Link -> onTapped(action.url)
+                is ReaderMarkup.Action.MoreQuotes -> loadMoreQuotes(action.shown)
                 is ReaderMarkup.Action.Image -> if (action.source in imageSources.urls) {
                     if (canLoadImage(action.source)) requestImages(listOf(action.source))
                     else blockedImages[action.source]?.let {
@@ -163,6 +167,9 @@ class ReadActivity : SoftKeyActivity() {
         if (index !in uids.indices) { finish(); return }
         bodyFailure = null
         renderJob?.cancel()
+        quoteLimit = ReaderQuotes.PAGE
+        originalQuotes = false
+        quoteCount = 0
         cancelCompose()
         attachmentAction.pause()
         cancelImages()
@@ -317,13 +324,16 @@ class ReadActivity : SoftKeyActivity() {
         metaText.isFocusable = active
     }
 
-    private fun render(msg: MailDb.CachedMessage, reset: Boolean = true) {
+    private fun render(msg: MailDb.CachedMessage, reset: Boolean = true, preserveScroll: Boolean = false) {
         val mode = if (ReadPrivacyPolicy.mayRenderImages(viewMode != SafeWebView.RenderMode.TEXT)) viewMode
             else SafeWebView.RenderMode.TEXT
         val token = messageScope.token
         val showLinks = Settings.showLinks(this)
         val contacts = Settings.tapContacts(this)
         val raster = loadedImages.toMap()
+        val shown = quoteLimit
+        val original = originalQuotes
+        val moreLabel = getString(R.string.read_load_more_quotes)
         renderJob?.cancel()
         if (reset) {
             imageSources = ReaderImages.Sources()
@@ -332,13 +342,29 @@ class ReadActivity : SoftKeyActivity() {
         }
         renderJob = lifecycleScope.launch {
             val prepared = withContext(Dispatchers.Default) {
-                ReaderMarkup.prepare(msg.bodyPlain, msg.bodyHtml, mode, showLinks, contacts, raster) { ensureActive() }
+                ReaderMarkup.prepare(msg.bodyPlain, msg.bodyHtml, mode, showLinks, contacts, raster,
+                    shown, original, moreLabel) { ensureActive() }
             }
             if (!messageScope.isCurrent(token) || isFinishing) return@launch
             imageSources = prepared.sources
-            web.showEmail(prepared, getString(R.string.read_render_limited))
+            if (!original) quoteCount = prepared.quoteCount
+            web.showEmail(prepared, getString(R.string.read_render_limited), preserveScroll)
             updateImagesLine()
         }
+    }
+
+    private fun loadMoreQuotes(shown: Int) {
+        if (originalQuotes || shown != quoteLimit || shown >= quoteCount) return
+        val msg = current()?.takeIf { it.bodyFetched && !it.bodyTooLarge } ?: return
+        quoteLimit += ReaderQuotes.PAGE
+        render(msg, reset = false, preserveScroll = true)
+    }
+
+    private fun toggleOriginalQuotes() {
+        val msg = current()?.takeIf { it.bodyFetched && !it.bodyTooLarge } ?: return
+        if (quoteCount == 0 && !originalQuotes) return
+        originalQuotes = !originalQuotes
+        render(msg, reset = false, preserveScroll = false)
     }
 
     // ---- Attachments (Plus/Pro) ----
@@ -941,6 +967,10 @@ class ReadActivity : SoftKeyActivity() {
             entries.add(getString(if (targetSeen) R.string.action_mark_read else R.string.action_mark_unread) to {
                 markSeen(message.uid, targetSeen, explicit = true)
             })
+            if (message.bodyFetched && !message.bodyTooLarge && (quoteCount > 0 || originalQuotes)) {
+                entries.add(getString(if (originalQuotes) R.string.read_show_compact_quotes
+                    else R.string.read_show_original_quotes) to { toggleOriginalQuotes() })
+            }
             if (FlavorConfig.IMAGES && message.bodyFetched && !message.bodyTooLarge) {
                 entries.add(getString(R.string.read_view_mode) to { pickViewMode() })
                 if (ReaderOriginalImage.maySave() && viewMode != SafeWebView.RenderMode.TEXT &&

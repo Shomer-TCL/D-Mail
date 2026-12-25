@@ -402,6 +402,9 @@
     <string name="read_prepare_compose">Preparing your draft…</string>
     <string name="compose_original_not_available">The original text is unavailable. You can reply without including it.</string>
     <string name="compose_reply_without_quote">Reply without quote</string>
+    <string name="read_load_more_quotes">Load 3 more</string>
+    <string name="read_show_original_quotes">Show original</string>
+    <string name="read_show_compact_quotes">Show compact quotes</string>
     <string name="read_render_limited">Only the beginning of this message could be displayed.</string>
     <string name="img_remote_once_explanation">Loading remote images for this message can tell the image host that it was opened. Only direct public HTTPS image links are allowed.</string>
     <string name="read_details_account">Mailbox account</string>

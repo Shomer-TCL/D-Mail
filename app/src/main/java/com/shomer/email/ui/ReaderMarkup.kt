@@ -12,9 +12,11 @@ internal object ReaderMarkup {
     sealed interface Action {
         data class Link(val url: String) : Action
         data class Image(val source: String) : Action
+        data class MoreQuotes(val shown: Int) : Action
     }
     data class Prepared(val body: String, val sources: ReaderImages.Sources,
-        val actions: Map<String, Action>, val resources: Map<String, ReaderImages.Raster>, val limited: Boolean)
+        val actions: Map<String, Action>, val resources: Map<String, ReaderImages.Raster>, val limited: Boolean,
+        val quoteCount: Int = 0)
     private const val MAX_INPUT = 256 * 1024
     private const val MAX_NODES = 5_000
     private const val MAX_ACTIONS = 512
@@ -28,7 +30,8 @@ internal object ReaderMarkup {
 
     fun prepare(plain: String?, html: String?, mode: SafeWebView.RenderMode, showLinks: Boolean,
                 contacts: Boolean, images: Map<String, ReaderImages.Raster>,
-                checkActive: () -> Unit = {}): Prepared {
+                quoteLimit: Int = ReaderQuotes.PAGE, original: Boolean = false,
+                moreLabel: String = "Load 3 more", checkActive: () -> Unit = {}): Prepared {
         val markup = !html.isNullOrBlank() && (mode == SafeWebView.RenderMode.HTML || plain.isNullOrBlank())
         val rich = markup && mode == SafeWebView.RenderMode.HTML
         val input = (if (markup) html else plain).orEmpty()
@@ -89,11 +92,46 @@ internal object ReaderMarkup {
             }
         }
         val truncated = truncateUtf16(input, MAX_INPUT)
+        var quoteCount = 0
+        var moreAction: String? = null
+        fun closePart() { if (!rich) output.append("</pre>") }
+        fun openPart() { if (!rich) output.append("<pre>") }
+        fun openQuote(header: String?) {
+            output.append("<div class=\"dmail-quote\">")
+            if (header != null) {
+                output.append("<div class=\"dmail-quote-header\">")
+                output.append(escape(header))
+                output.append("</div>")
+            }
+            openPart()
+        }
+        fun closeQuote() {
+            closePart()
+            output.append("</div>")
+        }
+        fun <T> compact(plan: ReaderQuotes.Plan<T>, render: (T) -> Unit) {
+            quoteCount = plan.prior.size
+            val shown = quoteLimit.coerceIn(ReaderQuotes.PAGE, maxOf(ReaderQuotes.PAGE, quoteCount))
+            // Reserve the pagination action before untrusted content fills the action budget.
+            moreAction = if (shown < quoteCount) href(Action.MoreQuotes(shown)) else null
+            openPart()
+            render(plan.current)
+            closePart()
+            for (part in plan.prior.take(shown)) {
+                if (output.length >= MAX_OUTPUT || limited) { limited = true; break }
+                openQuote(part.header)
+                render(part.body)
+                closeQuote()
+            }
+        }
         if (!markup) {
-            text(truncated, linkify = true)
+            val plan = if (!limited && !original) ReaderQuotes.plain(truncated, checkActive) else null
+            if (plan == null) { openPart(); text(truncated, linkify = true) }
+            else compact(plan) { text(it, linkify = true) }
             if (mode == SafeWebView.RenderMode.TEXT_IMG && !html.isNullOrBlank()) {
                 // Multipart/alternative often supplies both plain text and HTML.
                 // Keep the plain version; only surface image placeholders from the alternate.
+                if (plan != null) openPart()
                 val root = MailText.parsedBody(truncateUtf16(html, MAX_INPUT))
                 val nodes = ArrayDeque<Node>()
                 root.childNodes().asReversed().forEach(nodes::addLast)
@@ -109,14 +147,17 @@ internal object ReaderMarkup {
                     } else next.childNodes().asReversed().forEach(nodes::addLast)
                 }
                 if (nodes.isNotEmpty()) imageLimited = true
+                if (plan != null) closePart()
             }
+            if (plan == null) closePart()
         } else {
             val root = MailText.parsedBody(truncated)
             data class Frame(val node: Node, val insideAnchor: Boolean, val close: String? = null)
-            val stack = ArrayDeque<Frame>()
-            root.childNodes().asReversed().forEach { stack.addLast(Frame(it, false)) }
             var count = 0
-            while (stack.isNotEmpty()) {
+            fun renderNodes(nodes: List<Node>) {
+                val stack = ArrayDeque<Frame>()
+                nodes.asReversed().forEach { stack.addLast(Frame(it, false)) }
+                while (stack.isNotEmpty()) {
                 if (count++ % 64 == 0) checkActive()
                 val (node, insideAnchor, close) = stack.removeLast()
                 if (close != null) { output.append(close); continue }
@@ -140,12 +181,19 @@ internal object ReaderMarkup {
                         node.childNodes().asReversed().forEach { stack.addLast(Frame(it, insideAnchor || tag == "a")) }
                     }
                 }
+                }
             }
+            val plan = if (!limited && !original) ReaderQuotes.html(root, checkActive) else null
+            if (plan == null) { openPart(); renderNodes(root.childNodes()); closePart() }
+            else compact(plan, ::renderNodes)
+        }
+        if (!limited) moreAction?.let { more ->
+            output.append("<p class=\"dmail-quote-more\"><a href=\"$more\">${escape(moreLabel)}</a></p>")
         }
         if (output.length > MAX_OUTPUT) { output.setLength(MAX_OUTPUT); limited = true }
         return Prepared(
-            if (rich) output.toString() else "<pre>$output</pre>",
-            ReaderImages.Sources(sources.toList(), imageLimited), actions, resources, limited
+            output.toString(),
+            ReaderImages.Sources(sources.toList(), imageLimited), actions, resources, limited, quoteCount
         )
     }
 
