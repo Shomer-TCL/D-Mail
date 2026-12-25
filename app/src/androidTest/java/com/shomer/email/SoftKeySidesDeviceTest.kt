@@ -215,25 +215,112 @@ class SoftKeySidesDeviceTest {
         inst.waitForIdleSync()
     }
 
-    private fun chooseDeliveryOption(activity: SettingsActivity, spinnerId: Int, label: String) {
+    /** Jump the test fixture to a specific setting, then wait for the same visible
+     * keypad target a user would reach by scrolling. Focus alone can be offscreen. */
+    private fun focusVisibleSetting(activity: SettingsActivity, viewId: Int) {
+        waitFor("Settings owns window focus") { focused(activity) }
+        waitFor("setting is laid out") {
+            var laidOut = false
+            inst.runOnMainSync {
+                val view = activity.findViewById<View>(viewId)
+                laidOut = view.width > 0 && view.height > 0
+            }
+            laidOut
+        }
+        inst.runOnMainSync {
+            val view = activity.findViewById<View>(viewId)
+            assertTrue("Delivery control can take keypad focus", view.requestFocus())
+            view.requestRectangleOnScreen(android.graphics.Rect(0, 0, view.width, view.height), true)
+        }
+        waitFor("setting is visible and focused") { settingReady(activity, viewId) }
+    }
+
+    private fun settingReady(activity: SettingsActivity, viewId: Int): Boolean {
+        var ready = false
+        inst.runOnMainSync {
+            val view = activity.findViewById<View>(viewId)
+            val visible = android.graphics.Rect()
+            ready = activity.hasWindowFocus() && view.hasFocus() && view.height > 0 &&
+                view.getGlobalVisibleRect(visible) && visible.height() >= view.height
+        }
+        return ready
+    }
+
+    private fun settingFocused(activity: SettingsActivity, viewId: Int): Boolean {
+        var focused = false
+        inst.runOnMainSync { focused = activity.findViewById<View>(viewId).hasFocus() }
+        return focused
+    }
+
+    /** In normal use, move from the delivery spinner down past its battery
+     * explanation to the polling interval with actual keypad navigation. */
+    private fun reachIntervalByDpad(activity: SettingsActivity) {
+        waitFor("delivery focus restored") {
+            settingReady(activity, R.id.notifyDeliverySpinner)
+        }
+        repeat(8) {
+            if (!settingFocused(activity, R.id.notifyPollSpinner)) press(KeyEvent.KEYCODE_DPAD_DOWN)
+        }
+        waitFor("polling interval reached and visible by keypad") {
+            settingReady(activity, R.id.notifyPollSpinner)
+        }
+    }
+
+    private fun findPickerList(node: android.view.accessibility.AccessibilityNodeInfo?):
+        android.view.accessibility.AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.className?.toString()?.endsWith("ListView") == true) return node
+        for (i in 0 until node.childCount) {
+            findPickerList(node.getChild(i))?.let { return it }
+        }
+        return null
+    }
+
+    private fun chooseDeliveryOption(activity: SettingsActivity, spinnerId: Int, label: String,
+                                     viaDeliveryDpad: Boolean = false) {
+        if (viaDeliveryDpad) {
+            assertEquals(R.id.notifyPollSpinner, spinnerId)
+            reachIntervalByDpad(activity)
+        } else {
+            focusVisibleSetting(activity, spinnerId)
+        }
+        var optionCount = 0
+        var initial = 0
+        var target = -1
         inst.runOnMainSync {
             val spinner = activity.findViewById<android.widget.Spinner>(spinnerId)
-            assertTrue("Delivery control can take keypad focus", spinner.requestFocus())
-            assertTrue(spinner.hasFocus())
+            optionCount = spinner.adapter.count
+            initial = spinner.selectedItemPosition
+            target = (0 until optionCount).firstOrNull { spinner.adapter.getItem(it).toString() == label } ?: -1
+            assertTrue("Expected option belongs to this spinner", target >= 0 && target != initial)
         }
         press(KeyEvent.KEYCODE_DPAD_CENTER)
-        waitFor("picker has option $label") { sees(label) }
-        val entry = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
-            ?.firstOrNull { it.text?.toString() == label }
+        fun picker() = findPickerList(inst.uiAutomation.rootInActiveWindow)
+        waitFor("actual spinner picker is open") { picker() != null }
+        fun visibleEntry() = picker()?.findAccessibilityNodeInfosByText(label)
+            ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == label }
+        // On the small display the last item can lie beyond the visible popup.
+        // Scroll its real ListView with physical D-pad presses, never guess a tap.
+        val direction = if (target > initial) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+        repeat(optionCount + 1) {
+            if (visibleEntry() == null) {
+                press(direction)
+                waitFor("picker remains open while scrolling") { picker() != null }
+            }
+        }
+        waitFor("visible picker option $label") { visibleEntry() != null }
+        val entry = checkNotNull(visibleEntry())
         assertTrue("Pick actual displayed option $label",
-            entry?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+            entry.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
         inst.waitForIdleSync()
-        waitFor("selected $label") {
+        waitFor("picker closed and selected $label") {
             var selected = false
             inst.runOnMainSync {
-                selected = activity.findViewById<android.widget.Spinner>(spinnerId).selectedItem.toString() == label
+                val spinner = activity.findViewById<android.widget.Spinner>(spinnerId)
+                selected = activity.hasWindowFocus() && spinner.hasFocus() &&
+                    spinner.selectedItem.toString() == label
             }
-            selected
+            selected && picker() == null
         }
     }
 
@@ -249,13 +336,11 @@ class SoftKeySidesDeviceTest {
         try {
             chooseDeliveryOption(settings, R.id.notifyDeliverySpinner, "Push (IMAP IDLE)")
             assertEquals("push", Settings.notifyDeliveryMode(ctx))
-            chooseDeliveryOption(settings, R.id.notifyPollSpinner, "Every 60 min")
+            chooseDeliveryOption(settings, R.id.notifyPollSpinner, "Every 60 min", viaDeliveryDpad = true)
             assertEquals(60, Settings.notifyPollMinutes(ctx))
             assertEquals("off", Settings.notifyMode(ctx))
             shot("delivery-push-settings")
-            inst.runOnMainSync {
-                assertTrue(settings.findViewById<View>(R.id.notifyStatusButton).requestFocus())
-            }
+            focusVisibleSetting(settings, R.id.notifyStatusButton)
             press(KeyEvent.KEYCODE_DPAD_CENTER)
             waitFor("selected delivery status") { sees("Selected delivery: Push (IMAP IDLE)") &&
                 sees("Fallback polling interval: 60 min") && sees("Notifications are off.") }
