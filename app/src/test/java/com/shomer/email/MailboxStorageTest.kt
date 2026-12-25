@@ -29,7 +29,10 @@ class MailboxStorageTest {
             assertEquals("<other>", row.refs)
             assertTrue(row.hasReplyHeaders)
             assertEquals("reply@example.test", row.replyToAddresses)
-            assertEquals(6, db.readableDatabase.version)
+            assertEquals("mailbox@example.test", row.originalToAddresses)
+            assertEquals("", row.originalCcAddresses)
+            assertEquals(unsubscribeHeader, row.listUnsubscribe)
+            assertEquals(7, db.readableDatabase.version)
         }
     }
 
@@ -67,9 +70,12 @@ class MailboxStorageTest {
             assertEquals(20L, checkNotNull(db.pending("drafts", 1)).serverUid)
             assertEquals(0L, checkNotNull(db.pending("drafts", 1)).serverUidValidity)
             assertEquals("Offline old body", db.message("a", "INBOX", 9)?.bodyPlain)
+            assertNull(db.message("a", "INBOX", 9)?.listUnsubscribe)
+            assertEquals(7, db.readableDatabase.version)
             db.upsertEnvelope("a", "INBOX", envelope())
             assertNull(db.message("a", "INBOX", 9, 52)?.bodyPlain)
             assertTrue(db.message("a", "INBOX", 9, 52)?.hasReplyHeaders == true)
+            assertEquals(unsubscribeHeader, db.message("a", "INBOX", 9, 52)?.listUnsubscribe)
         }
     }
 
@@ -112,9 +118,12 @@ class MailboxStorageTest {
         }
     }
 
+    private val unsubscribeHeader = "<MAILTO:Leave+Token@Example.test?subject=Unsubscribe%20me>"
+
     private fun envelope(validity: Long = 52, stamp: Long = 1) =
         ImapService.Envelope(9, "Sender", "sender@example.test", "Subject", 0, false, false, false,
             messageId = "<sample>", inReplyTo = "<origin>", refs = "<other>", uidValidity = validity,
             mailboxObservation = stamp, replyToAddresses = "reply@example.test",
-            originalToAddresses = "mailbox@example.test", originalCcAddresses = "")
+            originalToAddresses = "mailbox@example.test", originalCcAddresses = "",
+            listUnsubscribe = unsubscribeHeader)
 }

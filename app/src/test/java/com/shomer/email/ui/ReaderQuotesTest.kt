@@ -72,7 +72,7 @@ class ReaderQuotesTest {
         val html = """<p>Current <b>body</b></p>
             <div class="gmail_quote"><div>On Monday, <a href="mailto:a@example.test">First</a> wrote:</div>
             <blockquote><p>Recent</p><blockquote><p>Second</p><blockquote><p>Third</p>
-            <blockquote><p>Fourth <a href="https://example.test/older">link</a><img src="https://example.test/p.png"></p>
+            <blockquote><p>Fourth <a href="https://example.test/older">link</a><img src="https://example.com/p.png"><img src="https://example.test/blocked.png"></p>
             </blockquote></blockquote></blockquote></blockquote></div>"""
         val plan = ReaderQuotes.html(MailText.parsedBody(html))!!
         assertEquals(4, plan.prior.size)
@@ -82,12 +82,20 @@ class ReaderQuotesTest {
             assertEquals(4, first.quoteCount)
             assertFalse(first.body.contains("Fourth"))
             assertFalse(first.body.contains("example.test"))
+            assertFalse(first.body.contains("example.com"))
+            assertTrue(first.sources.urls.isEmpty())
             assertEquals(ReaderMarkup.Action.MoreQuotes(3), first.actions.values.single())
             val next = ReaderMarkup.prepare(null, html, mode, false, false, emptyMap(), quoteLimit = 6)
             assertTrue(next.body.contains("Fourth"))
             assertFalse(next.body.contains("example.test"))
+            assertFalse(next.body.contains("example.com"))
             assertFalse(next.actions.values.any { it is ReaderMarkup.Action.Link })
-            assertEquals(mode != SafeWebView.RenderMode.TEXT, next.actions.values.any { it is ReaderMarkup.Action.Image })
+            // .test is deliberately rejected by HttpFetcher.target; canonical example.com is only
+            // an opaque fixture reference here (the renderer never contacts its host).
+            val expected = if (mode == SafeWebView.RenderMode.TEXT) emptyList() else listOf("https://example.com/p.png")
+            assertEquals(expected, next.sources.urls)
+            assertEquals(expected.map { ReaderMarkup.Action.Image(it) }, next.actions.values.filterIsInstance<ReaderMarkup.Action.Image>())
+            assertEquals(mode != SafeWebView.RenderMode.TEXT, next.sources.limited)
         }
     }
 
