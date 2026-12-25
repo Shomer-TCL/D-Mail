@@ -35,6 +35,18 @@ class ReaderQuoteDeviceTest {
     private fun key(code: Int) {
         inst.sendKeyDownUpSync(code)
         inst.waitForIdleSync()
+        // WebView's compositor may finish a direction-key scroll after the UI queue is idle.
+        Thread.sleep(100)
+    }
+
+    private fun visible(text: String): Boolean = nodes(text).any { it.isVisibleToUser }
+
+    private fun downUntil(label: String, condition: () -> Boolean, diagnostic: () -> String) {
+        repeat(100) {
+            if (condition()) return
+            key(KeyEvent.KEYCODE_DPAD_DOWN)
+        }
+        assertTrue("$label; ${diagnostic()}", condition())
     }
 
     @Test fun keypadLoadsOlderQuotesWithoutReturningToTopAndOriginalOptionRestoresBody() {
@@ -79,30 +91,54 @@ class ReaderQuoteDeviceTest {
                 inst.runOnMainSync { result = web.hasFocus() }
                 return result
             }
-            waitFor("compact page and action") { nodes(more).isNotEmpty() && bodyFocused() }
-            assertTrue(nodes("History 4 paragraph 0").isEmpty())
-            // Navigate using the hardware-equivalent direction keys, never injecting JS.
-            for (i in 0 until 100) {
-                if (nodes(more).any { it.isFocused && it.isVisibleToUser }) break
-                key(KeyEvent.KEYCODE_DPAD_DOWN)
+            fun dimensions(): Pair<Int, Int> {
+                var result = 0 to 0
+                inst.runOnMainSync { result = web.contentHeight to web.height }
+                return result
             }
-            assertTrue("Load 3 more is a real keypad focus stop",
-                nodes(more).any { it.isFocused && it.isVisibleToUser })
+            fun diagnostic(): String {
+                val focus = inst.uiAutomation.rootInActiveWindow
+                    ?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                return "scroll=${offset()}, bodyFocused=${bodyFocused()}, dimensions=${dimensions()}, " +
+                    "inputFocus=${focus?.className}:${focus?.text}, moreNodes=" +
+                    nodes(more).joinToString { "visible=${it.isVisibleToUser}, focused=${it.isFocused}" }
+            }
+            fun moreFocused(): Boolean = bodyFocused() &&
+                nodes(more).any { it.isFocused && it.isVisibleToUser }
+            fun ready() = visible("Current synthetic message")
+
+            // The compact footer lives below the first three quotes: neither its
+            // accessibility node nor initial body focus is a prerequisite to open.
+            waitFor("visible current message") { ready() }
+            assertFalse(visible("History 4 paragraph 0"))
+            // All travel to the actual footer is by physical-equivalent D-pad.
+            downUntil("Load 3 more must be a visible keypad focus stop", ::moreFocused, ::diagnostic)
+            assertTrue("No fourth quote before expansion", nodes("History 4 paragraph 0").isEmpty())
             val old = offset()
+            val (compactHeight, viewport) = dimensions()
             assertTrue("Fixture scrolled down before expansion", old > 0)
             key(KeyEvent.KEYCODE_DPAD_CENTER)
-            waitFor("older quoted messages") { nodes("History 5 paragraph 0").isNotEmpty() }
-            waitFor("same reading position, not top") { offset() >= old - web.height / 2 && bodyFocused() }
+            // Wait for the expanded document layout, then check reading position
+            // BEFORE issuing any more directions. Older text need not be on screen yet.
+            waitFor("expanded layout") { dimensions().first > compactHeight }
+            waitFor("same reading position, not top") { offset() >= old - viewport / 2 && bodyFocused() }
+            downUntil("fifth quote must be reachable after expansion",
+                { bodyFocused() && visible("History 5 paragraph 0") }, ::diagnostic)
             assertTrue(nodes(more).isEmpty())
 
             inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
-            waitFor("Show original action") { nodes(original).isNotEmpty() }
-            assertTrue(nodes(original).first().performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("original changed view") { nodes(">>>>> History 5 paragraph 0").isNotEmpty() }
+            waitFor("Show original action") { visible(original) }
+            assertTrue(nodes(original).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("original page's current message") { ready() }
+            downUntil("original quote prefixes must be visible",
+                { bodyFocused() && visible(">>>>> History 5 paragraph 0") }, ::diagnostic)
             inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
-            waitFor("Show compact quotes action") { nodes(compact).isNotEmpty() }
-            assertTrue(nodes(compact).first().performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("compact restored") { nodes("History 5 paragraph 0").isNotEmpty() }
+            waitFor("Show compact quotes action") { visible(compact) }
+            assertTrue(nodes(compact).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("compact page's current message") { ready() }
+            downUntil("expanded compact history must be restored",
+                { bodyFocused() && visible("History 5 paragraph 0") }, ::diagnostic)
+            assertFalse(visible(">>>>> History 5 paragraph 0"))
             assertEquals("Reading never edits stored body", body,
                 db.message(id, folder, uid, validity)?.bodyPlain)
         } finally {
