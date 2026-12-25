@@ -2,6 +2,19 @@
 set -euo pipefail
 trap 'echo "android-e2e.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 
+# Run exactly one edition for matrix CI, or all four with no argument as before.
+flavors=(kosher plus pro gefilte)
+if (( $# > 1 )); then
+  echo "Usage: $0 [kosher|plus|pro|gefilte]" >&2
+  exit 2
+fi
+if (( $# == 1 )); then
+  case "$1" in
+    kosher|plus|pro|gefilte) flavors=("$1") ;;
+    *) echo "Unknown D-Mail edition: $1" >&2; exit 2 ;;
+  esac
+fi
+
 # Use a fresh, non-Google AOSP device. Do not point this check at a physical phone.
 image='system-images;android-30;default;x86_64'
 sdkmanager 'emulator' "$image"
@@ -54,7 +67,7 @@ adb shell wm density 160
 
 shopt -s nullglob
 failed=
-for flavor in kosher plus pro gefilte; do
+for flavor in "${flavors[@]}"; do
   apks=(app/build/outputs/apk/"$flavor"/debug/*.apk)
   (( ${#apks[@]} == 1 ))
   case "$flavor" in
@@ -69,10 +82,23 @@ for flavor in kosher plus pro gefilte; do
   (( ${#tests[@]} == 1 ))
   adb install "${tests[0]}"
   adb shell wm size 240x320
-  result=$(timeout 480s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner" || true)
+  instrument_status=0
+  result=$(timeout 480s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner") || instrument_status=$?
   printf '%s\n' "$result"
+  (( instrument_status == 0 )) || failed+=" $flavor"
   mkdir -p "shots/$flavor"
-  adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor" || true
+  if ! adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor"; then
+    echo "Could not retrieve the $flavor device evidence" >&2
+    failed+=" $flavor"
+  fi
+  pictures=("shots/$flavor/"*.png)
+  if (( ${#pictures[@]} == 0 )); then
+    echo "No $flavor device screenshots were produced" >&2
+    failed+=" $flavor"
+  fi
+  for picture in "${pictures[@]}"; do
+    [[ -s "$picture" ]] || failed+=" $flavor"
+  done
   adb shell wm size reset
   grep -q '^OK (' <<<"$result" || failed+=" $flavor"
   adb shell am force-stop "$package"

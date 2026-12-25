@@ -3,6 +3,7 @@ package com.shomer.email.ui
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
@@ -22,6 +23,7 @@ import com.shomer.email.Settings
 import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.InboxOpenHandoff
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.notify.Notifier
 import kotlinx.coroutines.flow.collect
@@ -53,13 +55,14 @@ class MessageListActivity : SoftKeyActivity() {
     companion object {
         const val EXTRA_ACCOUNT_ID = "accountId"
         const val EXTRA_FOLDER = "folder"
+        internal const val EXTRA_INBOX_OPEN_HANDOFF = "inboxOpenHandoff"
         internal const val DISPLAY_WINDOW = 180
         private const val MAX_FILTER = 50
         private const val MAX_SEARCH_QUERY = 250
         private const val REFRESH_STALE_MS = 15 * 60_000L
 
-        internal fun shouldAutoRefresh(minutes: Int, last: Long, now: Long): Boolean =
-            minutes > 0 || (minutes == -1 && (last <= 0 || now - last > REFRESH_STALE_MS))
+        internal fun shouldAutoRefresh(minutes: Int, last: Long, now: Long, justRefreshed: Boolean = false): Boolean =
+            !justRefreshed && (minutes > 0 || (minutes == -1 && (last <= 0 || now - last > REFRESH_STALE_MS)))
     }
 
     private lateinit var account: MailAccount
@@ -161,6 +164,10 @@ class MessageListActivity : SoftKeyActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingExport.restore()
+        val notified = intent.data?.authority == "notification"
+        val receipt = InboxOpenHandoff.process.takeForEntry(intent.getStringExtra(EXTRA_INBOX_OPEN_HANDOFF),
+            newEntry = savedInstanceState == null, notification = notified)
+        intent.removeExtra(EXTRA_INBOX_OPEN_HANDOFF)
         val explicitAccount = intent.getStringExtra(EXTRA_ACCOUNT_ID)
         val loaded = runCatching {
             if (intent.hasExtra(EXTRA_ACCOUNT_ID)) AccountStore.get(this, explicitAccount)
@@ -248,8 +255,14 @@ class MessageListActivity : SoftKeyActivity() {
         renderCache(focusFirst = true)
         if (searchQuery == null) {
             // The notification promised new mail: fetch it, so the list really shows it.
-            if (savedInstanceState == null && intent.data?.authority == "notification") refresh(silent = true)
-            else autoOpen()
+            if (savedInstanceState == null && notified) refresh(silent = true)
+            else {
+                val justRefreshed = receipt != null && runCatching {
+                    receipt.matches(account, folder, Settings.pageSize(this), SystemClock.elapsedRealtime(),
+                        db.inboxMetadataCache(account.id))
+                }.getOrDefault(false)
+                autoOpen(justRefreshed)
+            }
         }
         if (selected != null) selectionSoftKeys()
     }
@@ -337,9 +350,10 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
-    private fun autoOpen() {
+    private fun autoOpen(justRefreshed: Boolean = false) {
+        // The receipt only suppresses this entry decision, not a full refresh timestamp or paging boundary.
         if (shouldAutoRefresh(Settings.autoRefreshMinutes(this),
-                Settings.lastRefresh(this, account.id, folder), System.currentTimeMillis())) refresh(silent = true)
+                Settings.lastRefresh(this, account.id, folder), System.currentTimeMillis(), justRefreshed)) refresh(silent = true)
     }
 
     private fun scheduleAutoRefresh() {

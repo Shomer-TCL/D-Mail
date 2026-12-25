@@ -16,9 +16,24 @@ permissions:
 jobs:
   android-11:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - flavor: kosher
+            edition: Kosher
+          - flavor: plus
+            edition: Plus
+          - flavor: pro
+            edition: Pro
+          - flavor: gefilte
+            edition: Gefilte
     env:
       ANDROID_SERIAL: emulator-5554
+      FLAVOR: ${{ matrix.flavor }}
+      EDITION: ${{ matrix.edition }}
     steps:
       - name: Put Android SDK command-line tools on PATH
         # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.
@@ -47,21 +62,23 @@ jobs:
           unzip -q gradle-8.7.zip
           printf '%s\n' "$RUNNER_TEMP/gradle-8.7/bin" >> "$GITHUB_PATH"
           sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
-      - name: Run the privacy and unit suites; build all four debug editions
+      - name: Verify bounded Maven retry policy
+        run: python3 tools/ci/test-maven-retry.py
+      - name: Run this edition's privacy/unit suites and build debug and instrumentation APKs
         run: |
-          gradle --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
-            :app:testKosherDebugUnitTest :app:testPlusDebugUnitTest \
-            :app:testProDebugUnitTest :app:testGefilteDebugUnitTest :app:assembleDebug \
-            :app:assembleKosherDebugAndroidTest :app:assemblePlusDebugAndroidTest \
-            :app:assembleProDebugAndroidTest :app:assembleGefilteDebugAndroidTest
-      - name: Exercise setup validation and the soft keys offline on every edition
-        run: bash tools/ci/android-e2e.sh
-      - name: Keep the 240x320 pictures and test reports
+          python3 tools/ci/maven-retry.py --test-results "app/build/test-results/test${EDITION}DebugUnitTest" -- \
+            gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
+            ":app:test${EDITION}DebugUnitTest" ":app:assemble${EDITION}Debug" \
+            ":app:assemble${EDITION}DebugAndroidTest"
+      - name: Exercise this edition's setup validation and soft keys offline
+        run: bash tools/ci/android-e2e.sh "$FLAVOR"
+      - name: Keep this edition's 240x320 pictures and test reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dmail-pictures
+          name: dmail-pictures-${{ matrix.flavor }}-attempt-${{ github.run_attempt }}
           path: |
-            shots/
-            app/build/reports/tests/
+            shots/${{ matrix.flavor }}/
+            app/build/reports/tests/test${{ matrix.edition }}DebugUnitTest/
+            app/build/test-results/test${{ matrix.edition }}DebugUnitTest/
           if-no-files-found: warn

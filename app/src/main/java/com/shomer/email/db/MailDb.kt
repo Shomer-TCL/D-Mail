@@ -369,6 +369,22 @@ class MailDb internal constructor(context: Context) :
         return accepted
     }
 
+    /** Bounded, generation-qualified cache proof for the account picker's one-shot inbox entry. */
+    @Synchronized
+    internal fun inboxMetadataCache(accountId: String): com.shomer.email.mail.InboxMetadataCache {
+        val validity = mailboxUidValidity(accountId, "INBOX")
+        val observation = observations[accountId to "INBOX"] ?: 0L
+        val args = arrayOf(accountId, validity.toString())
+        val count = readableDatabase.rawQuery("SELECT COUNT(*) FROM messages WHERE accountId=? AND folder='INBOX' AND uidValidity=?",
+            args).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        val newest = readableDatabase.rawQuery(
+            "SELECT uid FROM messages WHERE accountId=? AND folder='INBOX' AND uidValidity=? ORDER BY uid DESC LIMIT " +
+                com.shomer.email.mail.InboxMetadataWindow.MAX_MEMBERS, args).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) }
+        }
+        return com.shomer.email.mail.InboxMetadataCache(validity, observation, count, newest)
+    }
+
     /** Upsert envelope fields, preserving any cached body. */
     @Synchronized
     fun upsertEnvelope(accountId: String, folder: String, e: ImapService.Envelope) {

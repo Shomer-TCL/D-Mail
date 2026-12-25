@@ -2,6 +2,7 @@ package com.shomer.email.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -21,6 +22,8 @@ import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.InboxOpenHandoff
+import com.shomer.email.mail.InboxOpenReceipt
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
@@ -31,7 +34,8 @@ import kotlinx.coroutines.withContext
 /** Account picker: every signed-in account with its unread count. */
 class AccountsActivity : SoftKeyActivity() {
 
-    private data class Row(val account: MailAccount, var unread: Int, var live: Boolean)
+    private data class Row(val account: MailAccount, var unread: Int, var live: Boolean,
+                           var receipt: InboxOpenReceipt? = null)
 
     private val rows = ArrayList<Row>()
     private lateinit var adapter: Adapter
@@ -147,18 +151,26 @@ class AccountsActivity : SoftKeyActivity() {
                     runCatching {
                         val validity = db.mailboxUidValidity(row.account.id, "INBOX")
                         val newest = if (validity > 0) db.newestUid(row.account.id, "INBOX", validity) else 0L
-                        val result = ImapService(row.account, "INBOX").inboxOverview(
-                            validity, newest, Settings.pageSize(this@AccountsActivity))
+                        val pageSize = Settings.pageSize(this@AccountsActivity)
+                        val result = ImapService(row.account, "INBOX").inboxOverview(validity, newest, pageSize)
                         AccountRemoval.withCurrentAccount(this@AccountsActivity, row.account) {
-                            result.page?.let { page ->
-                                // Cache before advertising the live count. The count still succeeds
-                                // if optional background metadata could not be fetched or saved.
+                            // Cache before advertising the live count. Count alone is never
+                            // a receipt; failed, missing or superseded metadata does not qualify.
+                            val accepted = result.page?.let { page ->
                                 runCatching {
                                     db.cacheInboxEnvelopes(row.account.id, page.uidValidity,
                                         page.mailboxObservation, page.envelopes)
+                                }.getOrDefault(false)
+                            } ?: true
+                            val receipt = if (accepted) runCatching {
+                                result.head?.let { head ->
+                                    val cache = db.inboxMetadataCache(row.account.id)
+                                    val fetched = result.page?.envelopes?.map { it.uid }.orEmpty()
+                                    InboxOpenReceipt.create(row.account, head, accepted, cache, pageSize, fetched,
+                                        SystemClock.elapsedRealtime())
                                 }
-                            }
-                            result.unread.takeIf { it >= 0 }
+                            }.getOrNull() else null
+                            result.unread.takeIf { it >= 0 }?.let { it to receipt }
                         }
                     }.getOrNull()
                 }
@@ -166,8 +178,9 @@ class AccountsActivity : SoftKeyActivity() {
                     lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                     val position = rows.indexOfFirst { it === row }
                     if (position != RecyclerView.NO_POSITION) {
-                        row.unread = live
+                        row.unread = live.first
                         row.live = true
+                        row.receipt = live.second
                         adapter.notifyItemChanged(position)
                     }
                 }
@@ -185,9 +198,18 @@ class AccountsActivity : SoftKeyActivity() {
             return
         }
         lastAccountFocus = account.id
+        val row = rows.firstOrNull { it.account == live }
+        val receipt = row?.receipt?.takeIf {
+            val now = SystemClock.elapsedRealtime()
+            now >= it.completedAt && now - it.completedAt <= InboxOpenReceipt.FRESH_MS
+        }
+        // Only transfer a receipt from this completed visit, once.
+        row?.receipt = null
+        val token = InboxOpenHandoff.process.offer(receipt)
         startActivity(
             Intent(this, MessageListActivity::class.java)
                 .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
+                .putExtra(MessageListActivity.EXTRA_INBOX_OPEN_HANDOFF, token)
                 // Coming from an inbox's own menu, this replaces that inbox.
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
         )

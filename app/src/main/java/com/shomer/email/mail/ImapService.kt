@@ -196,20 +196,26 @@ class ImapService(
     }
 
     /** Account picker STATUS and optional bounded list metadata from the same connection. */
-    internal data class InboxOverview(val unread: Int, val page: Page?)
+    internal data class InboxOverview(val unread: Int, val page: Page?, val head: InboxMetadataHead? = null)
 
     internal fun inboxOverview(cachedValidity: Long, cachedNewest: Long, seedSize: Int): InboxOverview = withStore { store ->
         require(folderName == "INBOX")
         val folder = store.getFolder(folderName) as IMAPFolder
+        val statusStamp = observationBarrier()
         val unread = folder.unreadMessageCount
         // STATUS remains useful even if the optional list metadata cannot be obtained.
-        // UIDNEXT/UIDVALIDITY can avoid opening the folder when the cache is already current.
-        val page = runCatching {
-            val current = runCatching {
-                InboxMetadataWindow.canSkip(cachedValidity, cachedNewest, folder.uidValidity, folder.uidNext)
-            }.getOrDefault(false)
-            if (current) return@runCatching null
+        // Distinguish an explicitly verified current head from an absent/failed page.
+        val current = runCatching {
+            val validity = folder.uidValidity
+            val next = folder.uidNext
+            if (InboxMetadataWindow.canSkip(cachedValidity, cachedNewest, validity, next))
+                InboxMetadataHead(validity, cachedNewest, folder.messageCount, statusStamp)
+                    .takeIf { it.total > 0 }
+            else null
+        }.getOrNull()
+        if (current != null) return@withStore InboxOverview(unread, null, current)
 
+        val page = runCatching {
             val stamp = observationBarrier()
             folder.open(Folder.READ_ONLY)
             try {
@@ -230,7 +236,15 @@ class ImapService(
                 runCatching { folder.close(false) }
             }
         }.getOrNull()
-        InboxOverview(unread, page)
+        val head = page?.let {
+            // A nonempty mailbox with no returned envelopes may have lost its old
+            // head (e.g. expunge). Do not claim an inbox entry is covered in that case.
+            val newest = it.envelopes.maxOfOrNull { e -> e.uid } ?: 0L
+            if (it.totalCount == 0 || newest > 0)
+                InboxMetadataHead(it.uidValidity, newest, it.totalCount, it.mailboxObservation)
+            else null
+        }
+        InboxOverview(unread, page, head)
     }
 
     internal data class NoticeHeader(val sender: String, val subject: String)
