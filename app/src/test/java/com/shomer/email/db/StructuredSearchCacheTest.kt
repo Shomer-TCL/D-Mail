@@ -1,5 +1,6 @@
 package com.shomer.email.db
 
+import android.app.Application
 import com.shomer.email.mail.AttachmentState
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.SearchChoice
@@ -16,7 +17,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28])
+@Config(sdk = [30], application = Application::class)
 class StructuredSearchCacheTest {
     private lateinit var db: MailDb
 

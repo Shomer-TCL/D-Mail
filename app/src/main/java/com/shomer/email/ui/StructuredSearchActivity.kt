@@ -799,7 +799,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
                 getString(R.string.structured_attachment_suffix) else ""
             holder.origin.text = getString(R.string.structured_origin_fmt, row.account.email, msg.folder,
                 if (row.verified) "" else getString(R.string.structured_cached_suffix)) + " · " +
-                MessageDateLabel.inbox(msg.dateMillis, System.currentTimeMillis()) { android.text.format.DateFormat.is24HourFormat(this@StructuredSearchActivity) }
+                MessageDateLabel.inbox(msg.dateMillis, System.currentTimeMillis(),
+                    use24Hour = { android.text.format.DateFormat.is24HourFormat(this@StructuredSearchActivity) })
             holder.itemView.contentDescription = listOf(holder.who.text, holder.subject.text, holder.origin.text).joinToString(". ")
             fun boundRow() = rowAt(holder.bindingAdapterPosition)?.takeIf { it.origin == holder.bound }
             holder.itemView.setOnClickListener { boundRow()?.let(::open) }
