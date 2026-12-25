@@ -1,6 +1,9 @@
 package com.shomer.email.mail
 
+import java.net.IDN
+import java.util.Locale
 import java.util.Properties
+import java.util.UUID
 import javax.mail.Authenticator
 import javax.mail.Message
 import javax.mail.PasswordAuthentication
@@ -14,6 +17,23 @@ import javax.mail.internet.InternetAddress
 import javax.mail.internet.MimeBodyPart
 import javax.mail.internet.MimeMessage
 import javax.mail.internet.MimeMultipart
+
+/** Generate RFC dot-atom Message-IDs without depending on the handset's hostname. */
+internal object OutgoingMessageId {
+    private const val FALLBACK_DOMAIN = "dmail.invalid"
+    private val label = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+    fun domain(mailbox: String): String {
+        val original = mailbox.substringAfterLast('@', "")
+        if (original.isBlank() || original.any { it.isWhitespace() || Character.isISOControl(it) })
+            return FALLBACK_DOMAIN
+        val ascii = runCatching { IDN.toASCII(original.removeSuffix("."), IDN.USE_STD3_ASCII_RULES) }
+            .getOrNull()?.lowercase(Locale.ROOT) ?: return FALLBACK_DOMAIN
+        return ascii.takeIf { it.length in 1..253 && it.split('.').all(label::matches) } ?: FALLBACK_DOMAIN
+    }
+
+    fun create(mailbox: String): String = "<${UUID.randomUUID()}@${domain(mailbox)}>"
+}
 
 class SmtpService(private val account: MailAccount) {
 
@@ -113,7 +133,15 @@ class SmtpService(private val account: MailAccount) {
         includeSenderName: Boolean = true
     ): MimeMessage {
         MailPartLimits.requireOutgoingCount(attachments.size)
-        val msg = MimeMessage(session())
+        val msg = object : MimeMessage(session()) {
+            override fun updateMessageID() {
+                // JavaMail normally chooses the local hostname in saveChanges().
+                // Once assigned, keep the ID through later saves, including the
+                // separate explicit ID used by the durable draft mirror.
+                if (getHeader("Message-ID") == null)
+                    setHeader("Message-ID", OutgoingMessageId.create(account.email))
+            }
+        }
         // The app label stays local. The separately configured personal name is
         // MIME encoded; the address and SMTP authentication remain unchanged.
         msg.setFrom(SenderIdentity.address(account, includeSenderName))
