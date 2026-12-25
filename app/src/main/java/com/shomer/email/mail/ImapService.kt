@@ -2,6 +2,7 @@ package com.shomer.email.mail
 
 import android.content.Context
 import com.sun.mail.imap.IMAPFolder
+import com.sun.mail.imap.IMAPStore
 import com.sun.mail.iap.Argument
 import com.sun.mail.imap.protocol.BASE64MailboxEncoder
 import com.sun.mail.imap.protocol.IMAPProtocol
@@ -76,7 +77,7 @@ class ImapService(
         val searchIncomplete: Boolean = false
     )
 
-    private fun session(): Session {
+    private fun session(idleSockets: IdleSocketOwner? = null): Session {
         val props = Properties()
         props["mail.store.protocol"] = "imap"
         props["mail.imap.host"] = account.imapHost
@@ -94,6 +95,13 @@ class ImapService(
         // PEEK: reading a body must NOT implicitly mark the message seen —
         // offline prefetch depends on this. Seen is set explicitly.
         props["mail.imap.peek"] = "true"
+        if (idleSockets != null) {
+            // Track only raw sockets so cancellation can interrupt a blocked JavaMail IDLE.
+            // JavaMail still wraps them using the platform TLS factory and validates the hostname.
+            // A tracking failure must never fall back to an unowned socket.
+            props["mail.imap.socketFactory"] = idleSockets
+            props["mail.imap.socketFactory.fallback"] = "false"
+        }
         return Session.getInstance(props)
     }
 
@@ -129,6 +137,32 @@ class ImapService(
             } finally {
                 runCatching { folder.close(false) }
             }
+        }
+    }
+
+    /** Read-only IDLE transport; arrivals are hints for the normal UID-verified notification worker.
+     * The caller owns a deadline which closes all sockets even if the server stops responding. */
+    internal fun idleInbox(sockets: IdleSocketOwner, ready: () -> Boolean, changed: () -> Boolean): Boolean {
+        val store = session(sockets).getStore("imap") as IMAPStore
+        var folder: IMAPFolder? = null
+        try {
+            store.connect(account.imapHost, account.imapUsername, account.password)
+            if (!store.hasCapability("IDLE")) return false
+            val inbox = store.getFolder("INBOX") as IMAPFolder
+            folder = inbox
+            inbox.open(Folder.READ_ONLY)
+            check(inbox.uidValidity in 1..UidPaging.MAX_UID && inbox.mode == Folder.READ_ONLY)
+            if (!ready()) return true
+            while (!sockets.closed) {
+                inbox.idle(true)
+                if (sockets.closed || !changed()) break
+            }
+            return true
+        } finally {
+            // JavaMail's forceClose waits for IDLE on its own; close the raw sockets first.
+            sockets.close()
+            runCatching { folder?.forceClose() }
+            runCatching { store.close() }
         }
     }
 

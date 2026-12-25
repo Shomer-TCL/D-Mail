@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <!-- New-mail notifications (optional feature, off by default). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Only used when the owner explicitly selects push (IMAP IDLE). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <application
         android:name=".DMailApp"
@@ -38,6 +41,8 @@
         <activity android:name=".ui.KeyInfoActivity" android:exported="false" />
 
         <receiver android:name=".notify.MailNoticeAcknowledgeReceiver" android:exported="false" />
+        <service android:name=".notify.MailIdleService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- Shares files we explicitly grant: attachments (Plus/Pro/Max). -->
         <provider

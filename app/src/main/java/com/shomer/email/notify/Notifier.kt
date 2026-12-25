@@ -4,12 +4,15 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.net.Uri
 import com.shomer.email.db.MailDb
 import com.shomer.email.notify.MailCheckStatus.success
@@ -18,6 +21,8 @@ import com.shomer.email.security.AccountStore
 import java.util.concurrent.Executors
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -68,19 +73,64 @@ object Notifier {
         ensureScheduled(context)
     }
 
-    /** Schedule or cancel the 15-minute background check to match settings. */
+    /** Keep ordinary polling in both modes; Android can defer any interval. */
     fun ensureScheduled(context: Context) {
         val wm = WorkManager.getInstance(context)
         if (Settings.notifyMode(context) == "off") {
             wm.cancelUniqueWork(WORK_NAME)
             return
         }
-        val request = PeriodicWorkRequestBuilder<MailCheckWorker>(15, TimeUnit.MINUTES)
+        val request = PeriodicWorkRequestBuilder<MailCheckWorker>(Settings.notifyPollMinutes(context).toLong(), TimeUnit.MINUTES)
             .setConstraints(
                 Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
             )
             .build()
         wm.enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
+    }
+
+    private val deliveryExecutor = Executors.newSingleThreadExecutor()
+    private val deliveryMain = Handler(Looper.getMainLooper())
+
+    /**
+     * Only an actual visible activity may start the optional foreground service. Application
+     * startup from WorkManager and polling workers never start a push connection.
+     */
+    fun applyDeliverySettings(context: Context, fromVisibleUi: Boolean = false) {
+        val ctx = context.applicationContext
+        ensureScheduled(ctx)
+        if (Settings.notifyDeliveryMode(ctx) == "push") MailIdleService.createChannel(ctx)
+        if (!MailIdleService.permitted(ctx)) {
+            ctx.stopService(Intent(ctx, MailIdleService::class.java))
+        }
+        MailIdleService.refreshIfRunning()
+        val activity = context as? Activity ?: return
+        if (!fromVisibleUi || Settings.notifyMode(ctx) == "off" || !canPost(ctx)) return
+        // Account decryption and stale-account scans stay off the UI thread.
+        deliveryExecutor.execute {
+            val accounts = runCatching {
+                AccountStore.list(ctx).filter { Settings.accountNotifiable(ctx, it.id) }
+            }.getOrDefault(emptyList())
+            val now = System.currentTimeMillis()
+            val interval = Settings.notifyPollMinutes(ctx) * 60_000L
+            for (account in accounts) {
+                if (Settings.accountNotifiable(ctx, account.id) && canPost(ctx) &&
+                    MailIdlePolicy.stale(MailCheckStatus.read(ctx, account.id).lastSuccess, now, interval)) {
+                    runCatching { enqueueAccountCheck(ctx, account.id) }
+                }
+            }
+            deliveryMain.post {
+                // Android 12+ prohibits ordinary background starts. An activity can finish
+                // while accounts load, and the user can switch modes while we wait.
+                val visible = (activity as? LifecycleOwner)?.lifecycle?.currentState
+                    ?.isAtLeast(Lifecycle.State.STARTED) == true
+                if (visible && !activity.isFinishing && !activity.isDestroyed &&
+                    accounts.any { Settings.accountNotifiable(ctx, it.id) } && MailIdleService.permitted(ctx)) {
+                    runCatching {
+                        ContextCompat.startForegroundService(activity, Intent(ctx, MailIdleService::class.java))
+                    }
+                }
+            }
+        }
     }
 
     internal fun enqueueAccountCheck(context: Context, id: String, continuation: Boolean = false) {
@@ -203,6 +253,8 @@ object Notifier {
         headerRevisions.remove(accountId)
         cancelAccountWork(context, accountId)
         MailCheckStatus.forget(context, accountId, pendingKey(accountId))
+        mailIdleHints.clear(accountId)
+        MailIdleService.refreshIfRunning()
     }
 
     /** Apply settings and retire now-ineligible notifications under the same gate as posting. */

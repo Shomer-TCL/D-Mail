@@ -1,6 +1,7 @@
 package com.shomer.email.notify
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.shomer.email.Settings
@@ -30,8 +31,9 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
         val id = inputData.getString(ACCOUNT_ID) ?: return Result.success()
         val account = AccountStore.get(ctx, id) ?: return Result.success()
         if (!enabled(ctx, account)) return Result.success()
+        val hint = mailIdleHints.pending(id, SystemClock.elapsedRealtime())
         val hasMore = try {
-            checkAccount(ctx, account)
+            checkAccount(ctx, account, hint)
         } catch (e: Exception) {
             val outcome = MailCheckStatus.exception(e)
             val eligible = AccountRemoval.withCurrentAccount(ctx, account) {
@@ -51,7 +53,7 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
         !isStopped && Settings.accountNotifiable(ctx, account.id) && Notifier.canPost(ctx) &&
             AccountStore.get(ctx, account.id) == account
 
-    private fun checkAccount(ctx: Context, account: MailAccount): Boolean {
+    private fun checkAccount(ctx: Context, account: MailAccount, hint: Long?): Boolean {
         val ticket = Notifier.begin(ctx, account.id)
         val batch = ImapService(account, "INBOX").notificationBatch(
             ticket.cursor, ticket.previewUids, ticket.showPreviews
@@ -65,7 +67,9 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
                 return@withCurrentAccount false
             }
             fun current() = enabled(ctx, account) && db.mailboxUidValidity(account.id, "INBOX") == batch.uidValidity
-            Notifier.acceptBatch(ctx, account, ticket, batch, current = ::current) && batch.hasMore
+            val accepted = Notifier.acceptBatch(ctx, account, ticket, batch, current = ::current)
+            if (accepted && !batch.hasMore) mailIdleHints.complete(account.id, hint)
+            accepted && batch.hasMore
         } == true
     }
 

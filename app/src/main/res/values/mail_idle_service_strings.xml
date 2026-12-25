@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mail_idle_channel">Mail push service</string>
+    <string name="mail_idle_title">Mail push enabled</string>
+    <string name="mail_idle_text">IMAP IDLE where supported; polling fallback</string>
+    <string name="mail_idle_stop">Use polling</string>
+</resources>
