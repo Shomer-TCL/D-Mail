@@ -116,6 +116,7 @@ internal class ComposerJournal(context: Context) {
         val raw = JSONObject().put("id", p.id).put("account", p.accountId).put("baseline", edit.baseline)
             .put("to", p.to).put("cc", p.cc).put("subject", p.subject).put("body", p.body)
             .put("inReplyTo", p.inReplyTo).put("refs", p.refs).put("files", files)
+            .put("responseOrigin", p.responseOrigin)
             .put("sharedCursor", edit.sharedCursor)
         edit.sourceRevision?.let { raw.put("sourceRevision", it) }
         edit.resumeCheckpoint?.let { raw.put("resumeCheckpoint", it) }
@@ -149,6 +150,7 @@ internal class ComposerJournal(context: Context) {
             id = f.getLong("id"), accountId = f.getString("account"),
             to = f.getString("to"), cc = f.getString("cc"), subject = f.getString("subject"),
             body = f.getString("body"), inReplyTo = f.getString("inReplyTo"), refs = f.getString("refs"),
+            responseOrigin = f.optString("responseOrigin"),
             files = (0 until a.length()).map {
                 val row = a.getJSONObject(it)
                 MailDb.PendingFile(row.getString("path"), row.getString("name"), row.getString("mime"))

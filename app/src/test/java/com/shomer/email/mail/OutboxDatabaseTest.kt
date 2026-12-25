@@ -75,4 +75,54 @@ class OutboxDatabaseTest {
         assertEquals(0, db.pendingCount("outbox"))
         assertFalse(db.hasQueuedComposer("failed"))
     }
+
+    @Test fun responseOriginsOnlyMarkAcceptedExactSourcesAndSurviveRefresh() {
+        val account = MailAccount("account", "", "me@example.test", "unused",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        fun envelope(generation: Long, stamp: Long) = ImapService.Envelope(
+            9, "Sender", "sender@example.test", "Subject", 0L, false, false, false,
+            uidValidity = generation, mailboxObservation = stamp)
+        listOf("INBOX", "Archive").forEach { db.upsertEnvelope(account.id, it, envelope(52, 1)) }
+        db.upsertEnvelope("other", "INBOX", envelope(52, 1))
+        val source = checkNotNull(db.message(account.id, "INBOX", 9, 52))
+        fun status() = checkNotNull(db.listRows(account.id, "INBOX").singleOrNull())
+        fun queued(forwarded: Boolean): MailDb.Pending {
+            val origin = ResponseOrigin.of(account, source, forwarded)
+            val draft = db.savePending("drafts", sample().copy(responseOrigin = origin))
+            val saved = checkNotNull(db.pending("drafts", draft))
+            assertEquals(origin, saved.responseOrigin)
+            val id = db.enqueueOutbox(saved, null, saved).id
+            return checkNotNull(db.pending("outbox", id))
+        }
+        val unsent = queued(false)
+        assertFalse(status().replied)
+        assertFalse(status().forwarded)
+        assertTrue(db.compareOutbox(unsent.id, 0, OutboxState.claim(0)))
+        assertTrue(db.compareOutbox(unsent.id, OutboxState.claim(0), OutboxState.handoff(0)))
+        assertTrue(db.compareOutbox(unsent.id, OutboxState.handoff(0), OutboxState.UNCERTAIN))
+        assertFalse(status().replied)
+        assertFalse(db.acceptOutbox(unsent, OutboxState.handoff(0), account))
+        for (forwarded in listOf(false, true)) {
+            val pending = queued(forwarded)
+            assertTrue(db.compareOutbox(pending.id, 0, OutboxState.claim(0)))
+            assertTrue(db.compareOutbox(pending.id, OutboxState.claim(0), OutboxState.handoff(0)))
+            assertTrue(db.acceptOutbox(pending, OutboxState.handoff(0), account))
+            assertTrue(db.removeOutbox(pending.id, OutboxState.ACCEPTED))
+        }
+        assertTrue(status().replied)
+        assertTrue(status().forwarded)
+        assertFalse(status().seen)
+        db.upsertEnvelope(account.id, "INBOX", envelope(52, 2))
+        assertTrue(status().replied && status().forwarded)
+        assertFalse(checkNotNull(db.message(account.id, "Archive", 9, 52)).replied)
+        assertFalse(checkNotNull(db.message("other", "INBOX", 9, 52)).forwarded)
+        val old = queued(true)
+        db.upsertEnvelope(account.id, "INBOX", envelope(53, 3))
+        assertTrue(db.compareOutbox(old.id, 0, OutboxState.claim(0)))
+        assertTrue(db.compareOutbox(old.id, OutboxState.claim(0), OutboxState.handoff(0)))
+        assertTrue(db.acceptOutbox(old, OutboxState.handoff(0), account))
+        assertFalse(status().replied || status().forwarded)
+        db.upsertEnvelope(account.id, "INBOX", envelope(53, 4).copy(replied = true, forwarded = true))
+        assertTrue(status().replied && status().forwarded) // native server flags also render
+    }
 }

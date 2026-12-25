@@ -45,7 +45,7 @@ class ComposeSendReviewTest {
     private fun soft(action: Int, down: Long, repeat: Int = 0, flags: Int = 0) =
         KeyEvent(down, down + action + repeat, action, KeyEvent.KEYCODE_SOFT_RIGHT, repeat, 0, 0, 0, flags)
 
-    @Test fun aFreshSendReleaseShowsExactAddressesAndBackKeepsEditing() {
+    @Test fun aFreshSendReleaseShowsCompactConfirmationAndBackKeepsEditing() {
         val controller = open()
         val activity = controller.get()
         val before = ShadowDialog.getLatestDialog()
@@ -57,7 +57,9 @@ class ComposeSendReviewTest {
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         assertTrue(dialog.isShowing)
         val text = dialog.findViewById<TextView>(android.R.id.message)!!.text.toString()
-        assertEquals("From: sender <sender@example.test>\n\nTo:\nto@example.test\nsecond@example.test\n\nCc:\ncopy@example.test", text)
+        assertEquals("Confirm sending?", text)
+        assertEquals("Send", dialog.getButton(DialogInterface.BUTTON_NEGATIVE).text.toString())
+        assertEquals("Go back", dialog.getButton(DialogInterface.BUTTON_POSITIVE).text.toString())
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(dialog.getButton(DialogInterface.BUTTON_NEGATIVE).hasFocus())
         assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
@@ -72,19 +74,42 @@ class ComposeSendReviewTest {
         controller.pause().stop().destroy()
     }
 
-    @Test fun sendReviewShowsConfiguredNameAndMailbox() {
+    @Test fun namedSenderStillUsesCompactConfirmation() {
         val controller = open("Renée Sender")
         val activity = controller.get()
         activity.findViewById<Button>(R.id.sendButton).performClick()
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         val text = dialog.findViewById<TextView>(android.R.id.message)!!.text.toString()
-        assertTrue(text.substringBefore("\n\nTo:").contains("Renée Sender"))
-        assertTrue(text.substringBefore("\n\nTo:").contains("<sender@example.test>"))
+        assertEquals("Confirm sending?", text)
         assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
         dialog.dismiss()
         controller.pause().stop().destroy()
     }
     
+    @Test fun heldRightAndOrphanReleaseCannotSendAndFreshRightReturnsToDraft() {
+        val controller = open()
+        val activity = controller.get()
+        activity.dispatchKeyEvent(soft(KeyEvent.ACTION_DOWN, 1))
+        activity.dispatchKeyEvent(soft(KeyEvent.ACTION_UP, 1))
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        shadowOf(Looper.getMainLooper()).idle()
+        dialog.dispatchKeyEvent(soft(KeyEvent.ACTION_UP, 1))
+        dialog.dispatchKeyEvent(soft(KeyEvent.ACTION_DOWN, 2))
+        dialog.dispatchKeyEvent(soft(KeyEvent.ACTION_DOWN, 2, repeat = 1))
+        dialog.dispatchKeyEvent(soft(KeyEvent.ACTION_UP, 2))
+        assertTrue(dialog.isShowing)
+        assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
+        dialog.dispatchKeyEvent(soft(KeyEvent.ACTION_DOWN, 3))
+        dialog.dispatchKeyEvent(soft(KeyEvent.ACTION_UP, 3))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(dialog.isShowing)
+        activity.dispatchKeyEvent(soft(KeyEvent.ACTION_UP, 3))
+        assertSame(dialog, ShadowDialog.getLatestDialog())
+        assertEquals("Keep this draft", activity.findViewById<EditText>(R.id.composeBody).text.toString())
+        assertTrue(MailDb.get(ctx).pendingList(PendingMail.OUTBOX, id).isEmpty())
+        controller.pause().stop().destroy()
+    }
+
     @Test fun holdsCanceledEventsAndOldReleasesCannotOpenSendReview() {
         val controller = open()
         val activity = controller.get()
@@ -122,7 +147,7 @@ class ComposeSendReviewTest {
         val review = ShadowDialog.getLatestDialog() as AlertDialog
         val original = checkNotNull(db.pending(PendingMail.DRAFTS, draftId))
         db.savePending(PendingMail.DRAFTS, original.copy(body = "Newer saved edit"))
-        review.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        review.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
         waitFor { ShadowDialog.getLatestDialog() !== review }
         val conflict = ShadowDialog.getLatestDialog() as AlertDialog
         assertEquals(activity.getString(R.string.stale_send_detail),
@@ -153,7 +178,7 @@ class ComposeSendReviewTest {
         activity.findViewById<Button>(R.id.sendButton).performClick()
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         activity.findViewById<EditText>(R.id.composeTo).setText("different@example.test")
-        dialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse(dialog.isShowing)
         assertFalse(activity.isFinishing)

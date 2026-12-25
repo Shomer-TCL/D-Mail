@@ -24,6 +24,7 @@ import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.notify.Notifier
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import com.shomer.email.mail.MailAccount
@@ -214,6 +215,12 @@ class MessageListActivity : SoftKeyActivity() {
             onLongPress = { position -> showActions(position) }
         )
         list.adapter = adapter
+        lifecycleScope.launch {
+            db.responseChanges.collect { (accountId, mailbox) ->
+                if (account.id == accountId && folder == mailbox &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) renderCache(focusFirst = false)
+            }
+        }
         updateTitle()
 
         findViewById<Button>(R.id.composeButton).setOnClickListener { compose() }
@@ -617,7 +624,8 @@ class MessageListActivity : SoftKeyActivity() {
                     else g[0].copy(
                         subject = getString(R.string.thread_row_fmt, g.size, g[0].subject),
                         seen = g.all { it.seen },
-                        flagged = g.any { it.flagged }
+                        flagged = g.any { it.flagged },
+                        replied = g.any { it.replied }, forwarded = g.any { it.forwarded }
                     )
                 }
             }
@@ -1521,9 +1529,34 @@ class MessageListActivity : SoftKeyActivity() {
 
     /** Soft keys (when enabled): most-used actions for this screen. */
     private fun normalSoftKeys() = setSoftKeys(
-        getString(R.string.list_folders), { pickFolder() },
+        getString(R.string.list_soft_menu), { listSoftMenu() },
         getString(R.string.list_compose), { compose() }
     )
+
+    private fun listSoftMenu() {
+        val owner = account
+        val visit = folderVisit
+        var chosen: Int? = null
+        val dialog = AlertDialog.Builder(this)
+            .setItems(arrayOf(getString(R.string.list_refresh), getString(R.string.list_folders),
+                getString(R.string.list_more))) { _, choice -> chosen = choice }
+            .showWithSoftKeys()
+        dialog.listView?.apply {
+            requestFocus()
+            setSelection(0)
+        }
+        dialog.setOnDismissListener {
+            val choice = chosen ?: return@setOnDismissListener
+            val id = listOf(R.id.refreshButton, R.id.foldersButton, R.id.moreButton)[choice]
+            val revision = navigationRevision
+            lifecycleScope.launch {
+                fun current() = account == owner && visit == folderVisit && revision == navigationRevision &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
+                repeat(8) { if (current() && !hasWindowFocus()) delay(25) }
+                if (current() && hasWindowFocus()) findViewById<Button>(id).performClick()
+            }
+        }
+    }
 
     private fun endSelect() {
         selectionTarget = null

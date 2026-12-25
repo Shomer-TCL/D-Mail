@@ -74,7 +74,7 @@ class SoftKeySidesTest {
 
     @Test fun listOpensComposeFromTheRight() {
         val a = open(MessageListActivity::class.java)
-        assertEquals("Folders" to "Compose", labels(a))
+        assertEquals("Menu" to "Compose", labels(a))
         while (shadowOf(a).nextStartedActivity != null) Unit
         press(a, KeyEvent.KEYCODE_SOFT_RIGHT)
         assertEquals(ComposeActivity::class.java.name, started(a))

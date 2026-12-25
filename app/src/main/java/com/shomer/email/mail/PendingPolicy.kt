@@ -44,7 +44,7 @@ internal object PendingTextBudget {
     const val MAX_HEADER_BYTES = 32 * 1024
     const val MAX_FILE_METADATA_BYTES = 128 * 1024
 
-    fun accepts(p: MailDb.Pending): Boolean = !p.tooLarge &&
+    fun accepts(p: MailDb.Pending): Boolean = !p.tooLarge && p.responseOrigin.length <= 8192 &&
         p.body.fits(MAX_BODY_BYTES) &&
         listOf(p.to, p.cc, p.subject, p.inReplyTo, p.refs).let { values ->
             values.all { it.fits(MAX_HEADER_BYTES) } &&

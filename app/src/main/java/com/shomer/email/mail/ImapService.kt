@@ -52,7 +52,9 @@ class ImapService(
         val mailboxObservation: Long = 0,
         val replyToAddresses: String? = null,
         val originalToAddresses: String? = null,
-        val originalCcAddresses: String? = null
+        val originalCcAddresses: String? = null,
+        val replied: Boolean = false,
+        val forwarded: Boolean = false
     )
 
     data class FullMessage(
@@ -332,6 +334,8 @@ class ImapService(
                 ?: runCatching { m.sentDate }.getOrNull())?.time ?: 0L,
             seen = m.isSet(Flags.Flag.SEEN),
             flagged = m.isSet(Flags.Flag.FLAGGED),
+            replied = m.isSet(Flags.Flag.ANSWERED),
+            forwarded = m.flags.contains("\$Forwarded"),
             // Heuristic from BODYSTRUCTURE only — indicator, nothing downloaded.
             hasAttachment = includeAttachmentIndicator &&
                 runCatching { m.isMimeType("multipart/mixed") }.getOrDefault(false),
@@ -439,6 +443,17 @@ class ImapService(
                 } as ServerSearch.Result
                 return@all !verified.truncated && verified.newest.toSet() == ids.toSet()
             }
+        }
+
+    /** Use IMAP permanent flags where supported; never alter Seen or other flags. */
+    internal fun markResponse(uid: Long, forwarded: Boolean): Boolean =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            val flag = if (forwarded) Flags("\$Forwarded") else Flags(Flags.Flag.ANSWERED)
+            val allowed = folder.permanentFlags
+            if (!allowed.contains(flag) && !(forwarded && allowed.contains(Flags.Flag.USER))) return@withFolder false
+            if (!allPresent(folder, listOf(uid))) return@withFolder false
+            storeFlag(folder, listOf(uid), if (forwarded) "\$Forwarded" else "\\Answered", true)
+            true
         }
 
     fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = setFlags(uids, "\\Seen", seen)

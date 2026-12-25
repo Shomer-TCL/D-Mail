@@ -37,6 +37,9 @@
     <string name="list_title_fmt">%1$s · %2$s</string>
     <string name="list_compose">Compose</string>
     <string name="list_refresh">Refresh</string>
+    <string name="list_soft_menu">Menu</string>
+    <string name="message_replied">Replied</string>
+    <string name="message_forwarded">Forwarded</string>
     <string name="list_folders">Folders</string>
     <string name="list_more">More</string>
     <string name="list_load_older">Load older messages</string>

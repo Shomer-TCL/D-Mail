@@ -67,6 +67,16 @@
             android:layout_height="wrap_content"
             android:orientation="horizontal">
 
+            <ImageView android:id="@+id/repliedFlag"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:src="@drawable/ic_replied" android:visibility="gone"
+                android:contentDescription="@string/message_replied" />
+
+            <ImageView android:id="@+id/forwardedFlag"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:src="@drawable/ic_forwarded" android:visibility="gone"
+                android:contentDescription="@string/message_forwarded" />
+
             <TextView android:id="@+id/starFlag"
                 android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:text="@string/star_flag"

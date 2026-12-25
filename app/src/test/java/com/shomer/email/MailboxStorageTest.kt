@@ -29,7 +29,7 @@ class MailboxStorageTest {
             assertEquals("<other>", row.refs)
             assertTrue(row.hasReplyHeaders)
             assertEquals("reply@example.test", row.replyToAddresses)
-            assertEquals(5, db.readableDatabase.version)
+            assertEquals(6, db.readableDatabase.version)
         }
     }
 
@@ -61,6 +61,8 @@ class MailboxStorageTest {
         }
         MailDb(ctx).use { db ->
             assertEquals("Preserve drafts", db.pending("drafts", 1)?.body)
+            assertEquals("", db.pending("drafts", 1)?.responseOrigin)
+            assertEquals("", db.pending("outbox", 1)?.responseOrigin)
             assertEquals("Preserve outbox", db.pending("outbox", 1)?.body)
             assertEquals(20L, checkNotNull(db.pending("drafts", 1)).serverUid)
             assertEquals(0L, checkNotNull(db.pending("drafts", 1)).serverUidValidity)

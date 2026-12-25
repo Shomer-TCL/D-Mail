@@ -62,6 +62,7 @@ class ComposeActivity : SoftKeyActivity() {
         const val EXTRA_SUBJECT = "subject"
         const val EXTRA_BODY = "body"
         const val EXTRA_IN_REPLY_TO = "inReplyTo"
+        internal const val EXTRA_RESPONSE_ORIGIN = "responseOrigin"
         const val EXTRA_REFERENCES = "references"
         /** true = don't add the signature (reopened draft / outbox mail already has it). */
         const val EXTRA_NO_SIGNATURE = "noSignature"
@@ -90,6 +91,7 @@ class ComposeActivity : SoftKeyActivity() {
     private var sourceRevision: Long? = null
     private var staleSend = false
     private var inReplyTo = ""
+    private var responseOrigin = ""
     private var references = ""
     /** Hold OK in the message body = voice note (attachment flavors only). */
     private val holdToRecord = HoldToRecord(
@@ -298,6 +300,8 @@ class ComposeActivity : SoftKeyActivity() {
         references = intent.getStringExtra(EXTRA_REFERENCES) ?: ""
 
         val d = recovered?.draft ?: saved
+        responseOrigin = d?.responseOrigin ?: intent.getStringExtra(EXTRA_RESPONSE_ORIGIN).orEmpty()
+        if (com.shomer.email.mail.ResponseOrigin.decode(responseOrigin)?.matches(account) != true) responseOrigin = ""
         to.setText(d?.to ?: intent.getStringExtra(EXTRA_TO) ?: "")
         cc.setText(d?.cc ?: intent.getStringExtra(EXTRA_CC) ?: "")
         subject.setText(d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT) ?: "")
@@ -405,40 +409,27 @@ class ComposeActivity : SoftKeyActivity() {
             Toast.makeText(this, R.string.compose_missing_to, Toast.LENGTH_SHORT).show()
             return
         }
-        val recipients = runCatching {
+        runCatching {
             SmtpService.validateRecipients(message.to, message.cc)
-            fun addresses(raw: String) = if (raw.isBlank()) "" else
-                InternetAddress.parse(raw.trim().trimEnd(',')).joinToString("\n") { it.address }
-            addresses(message.to) to addresses(message.cc)
         }.getOrElse {
             Toast.makeText(this, R.string.outbox_invalid_recipient, Toast.LENGTH_LONG).show()
             return
         }
         // Snapshot the fields before opening the dialog. A late edit or attachment
         // callback must not send a different draft than the one just confirmed.
-        val from = runCatching { SenderIdentity.address(account).toUnicodeString() }.getOrElse {
+        runCatching { SenderIdentity.address(account).toUnicodeString() }.getOrElse {
             Toast.makeText(this, R.string.setup_invalid_email, Toast.LENGTH_LONG).show()
             return
         }
         val reviewed = formState()
-        val summary = buildString {
-            append(getString(R.string.send_review_from, from))
-            append("\n\n")
-            append(getString(R.string.send_review_to, recipients.first))
-            if (recipients.second.isNotBlank()) {
-                append("\n\n")
-                append(getString(R.string.send_review_cc, recipients.second))
-            }
-        }
         val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.send_review_title)
-            .setMessage(summary)
-            .setNegativeButton(R.string.compose_keep_editing, null)
-            .setPositiveButton(R.string.send_review_queue) { _, _ ->
-                if (queueing || !canSendCurrentDraft()) return@setPositiveButton
+            .setMessage(R.string.send_review_title)
+            .setPositiveButton(R.string.send_review_back, null)
+            .setNegativeButton(R.string.compose_send) { _, _ ->
+                if (queueing || !canSendCurrentDraft()) return@setNegativeButton
                 if (formState() != reviewed) {
                     Toast.makeText(this, R.string.send_review_changed, Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
+                    return@setNegativeButton
                 }
                 queueInOutbox()
             }
@@ -447,8 +438,8 @@ class ComposeActivity : SoftKeyActivity() {
         sendConfirmation = dialog
         holdToRecord.cancel()
         dialog.show()
-        dialog.wireSoftKeys()
-        // First OK after opening is safe. Directional movement is needed to Queue.
+        dialog.wireSendConfirmationKeys()
+        // The explicit Send button is on the left and starts focused.
         dialog.getButton(DialogInterface.BUTTON_NEGATIVE).apply {
             isFocusableInTouchMode = true
             requestFocus()
@@ -777,7 +768,7 @@ class ComposeActivity : SoftKeyActivity() {
         inReplyTo = inReplyTo, refs = references,
         files = attached.map { MailDb.PendingFile(it.file.path, it.name, it.mime) },
         serverUid = draft?.serverUid ?: -1, serverFolder = draft?.serverFolder ?: "",
-        serverUidValidity = draft?.serverUidValidity ?: 0
+        serverUidValidity = draft?.serverUidValidity ?: 0, responseOrigin = responseOrigin
     )
 
     private fun saveDraft() {

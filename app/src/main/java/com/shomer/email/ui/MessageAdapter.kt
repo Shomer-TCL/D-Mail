@@ -87,6 +87,8 @@ class MessageAdapter(
         val date: TextView = v.findViewById(R.id.dateText)
         val star: TextView = v.findViewById(R.id.starFlag)
         val attachment: TextView = v.findViewById(R.id.attachmentFlag)
+        val replied: ImageView = v.findViewById(R.id.repliedFlag)
+        val forwarded: ImageView = v.findViewById(R.id.forwardedFlag)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
@@ -130,6 +132,8 @@ class MessageAdapter(
         holder.date.alpha = alpha
 
         holder.star.visibility = if (e.flagged) View.VISIBLE else View.GONE
+        holder.replied.visibility = if (e.replied) View.VISIBLE else View.GONE
+        holder.forwarded.visibility = if (e.forwarded) View.VISIBLE else View.GONE
         // Indicator only: the attachment itself is never downloaded.
         holder.attachment.visibility = if (e.hasAttachment) View.VISIBLE else View.GONE
 

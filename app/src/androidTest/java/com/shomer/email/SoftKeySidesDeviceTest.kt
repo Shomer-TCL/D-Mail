@@ -71,7 +71,8 @@ class SoftKeySidesDeviceTest {
             db.upsertEnvelope(id, "INBOX", ImapService.Envelope(uid = 11L + i, fromName = "Sender ${i + 1}",
                 fromEmail = "sender${i + 1}@example.test", subject = subject, dateMillis = now - i * 3_600_000L,
                 seen = true, flagged = false, hasAttachment = false, uidValidity = 7L, mailboxObservation = 1L + i,
-                replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = ""))
+                replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = "",
+                replied = i == 0, forwarded = i == 0))
         }
         db.saveBody(id, "INBOX", 11L, "Are you free on Sunday at one?\n\nBring the folding chairs.", null, 0, null, 7L)
         ctx.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE).edit()
@@ -168,17 +169,29 @@ class SoftKeySidesDeviceTest {
     }
 
     @Test fun mainActionIsOnTheRightSoftKey() {
-        // Message list: Folders / Compose
+        // Message list: Menu / Compose
         val list = open(MessageListActivity::class.java) { putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id) }
         waitFor("the made-up mail") { sees("Lunch on Sunday") }
-        check(list, "1-list", R.string.list_folders, R.string.list_compose)
+        check(list, "1-list", R.string.list_soft_menu, R.string.list_compose)
+        inst.runOnMainSync {
+            val replied = list.findViewById<View>(R.id.repliedFlag)
+            val forwarded = list.findViewById<View>(R.id.forwardedFlag)
+            assertEquals(View.VISIBLE, replied.visibility)
+            assertEquals(View.VISIBLE, forwarded.visibility)
+            assertEquals("Replied", replied.contentDescription)
+            assertEquals("Forwarded", forwarded.contentDescription)
+        }
         left()
+        waitFor("menu") { !focused(list) && sees("Refresh") && sees("Folders") && sees("More") }
+        shot("2-menu")
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        right()
         waitFor("folders") { !focused(list) && sees("Archive") }
         shot("2-folders")
         left() // Cancel
         waitFor("folders closed by the left key") { focused(list) }
         left()
-        waitFor("folders again") { !focused(list) && sees("Archive") }
+        waitFor("menu again") { !focused(list) && sees("Refresh") && sees("Folders") && sees("More") }
         back(list)
         right()
         val compose = on(ComposeActivity::class.java)
@@ -198,9 +211,16 @@ class SoftKeySidesDeviceTest {
         }
         back(compose)
         right()
-        waitFor("send review") { !focused(compose) && sees("friend@example.test") && sees("me@example.test") }
+        waitFor("send confirmation") { !focused(compose) && sees("Confirm sending?") && sees("Go back") && sees("Send") }
         shot("5-send-review")
-        back(compose)
+        val down = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(down, down, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SOFT_RIGHT, 0))
+        inst.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SOFT_RIGHT, 1))
+        inst.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SOFT_RIGHT, 0))
+        assertTrue(sees("Confirm sending?"))
+        right()
+        waitFor("back to draft") { focused(compose) }
+        assertTrue(MailDb.get(ctx).pendingList("outbox", id).isEmpty())
         assertFalse(compose.isFinishing)
         inst.runOnMainSync { compose.finish() }
         on(MessageListActivity::class.java)

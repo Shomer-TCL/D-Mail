@@ -1,10 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="send_review_title">Review before sending</string>
-    <string name="send_review_from">From: %1$s</string>
-    <string name="send_review_to">To:\n%1$s</string>
-    <string name="send_review_cc">Cc:\n%1$s</string>
-    <string name="send_review_queue">Queue send</string>
+    <string name="send_review_title">Confirm sending?</string>
+    <string name="send_review_back">Go back</string>
     <string name="send_review_changed">Draft changed. Review it again before sending.</string>
     <string name="stale_send_title">Saved draft changed</string>
     <string name="stale_send_detail">Nothing was queued. A different editor changed or removed this draft. Save your edits separately, or keep editing here.</string>

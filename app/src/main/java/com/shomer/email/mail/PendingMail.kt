@@ -418,12 +418,21 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
             db.compareOutbox(id, if (started) handoff else claim, attempt, ctx.getString(detail))
             return if (OutboxState.ready(attempt)) Result.retry() else Result.success()
         }
-        if (!db.compareOutbox(id, handoff, OutboxState.ACCEPTED)) return Result.success()
+        if (!db.acceptOutbox(p, handoff, account)) return Result.success()
         return keepSent(db, p, account)
     }
 
     private fun keepSent(db: MailDb, p: MailDb.Pending, account: MailAccount?): Result {
         val ctx = applicationContext
+        // A flag failure is not an SMTP failure. Never resubmit an accepted email.
+        // The exact local response receipt is already durable, including unsupported servers.
+        if (account != null) runCatching {
+            val origin = ResponseOrigin.decode(p.responseOrigin)
+            val current = AccountStore.get(ctx, p.accountId)
+            if (origin != null && current != null && origin.matches(current) &&
+                db.mailboxUidValidity(current.id, origin.folder) == origin.generation)
+                ImapService(current, origin.folder, origin.generation).markResponse(origin.uid, origin.forwarded)
+        }
         val raw = PendingMail.mimeFile(ctx, p.id)
         // Even accepted rows can encounter missing credentials or files after a crash.
         // Never convert this recovery problem to deletion or another SMTP submission.

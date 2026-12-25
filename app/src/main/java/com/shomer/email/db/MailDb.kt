@@ -22,7 +22,7 @@ import com.shomer.email.mail.UidPaging
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 5) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 6) {
 
     data class CachedMessage(
         val accountId: String,
@@ -49,7 +49,9 @@ class MailDb internal constructor(context: Context) :
         val replyToAddresses: String? = null,
         val originalToAddresses: String? = null,
         val originalCcAddresses: String? = null,
-        val bodyTooLarge: Boolean = false
+        val bodyTooLarge: Boolean = false,
+        val replied: Boolean = false,
+        val forwarded: Boolean = false
     ) {
         val hasReplyHeaders: Boolean get() =
             replyToAddresses != null && originalToAddresses != null && originalCcAddresses != null
@@ -78,7 +80,8 @@ class MailDb internal constructor(context: Context) :
         val updatedMillis: Long = System.currentTimeMillis(),
         val serverUidValidity: Long = 0,
         val smtpRoute: String = "",
-        val tooLarge: Boolean = false
+        val tooLarge: Boolean = false,
+        val responseOrigin: String = ""
     )
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -112,6 +115,7 @@ class MailDb internal constructor(context: Context) :
         createPendingTables(db)
         createMailboxes(db)
         migratePendingV5(db)
+        migrateResponsesV6(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -154,6 +158,15 @@ class MailDb internal constructor(context: Context) :
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 4) upgradeMailboxesV4(db)
         if (oldVersion < 5) migratePendingV5(db)
+        if (oldVersion < 6) migrateResponsesV6(db)
+    }
+
+    private fun migrateResponsesV6(db: SQLiteDatabase) {
+        for (name in listOf("replied", "forwarded")) ensureColumn(db, "messages", name, "INTEGER NOT NULL DEFAULT 0")
+        for (table in listOf("drafts", "outbox")) ensureColumn(db, table, "responseOrigin", "TEXT NOT NULL DEFAULT ''")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS sent_responses(
+            accountId TEXT NOT NULL, folder TEXT NOT NULL, generation INTEGER NOT NULL, uid INTEGER NOT NULL,
+            forwarded INTEGER NOT NULL, PRIMARY KEY(accountId,folder,generation,uid,forwarded))""")
     }
 
     private fun migratePendingV5(db: SQLiteDatabase) {
@@ -262,6 +275,7 @@ class MailDb internal constructor(context: Context) :
     private fun syncMailboxRow(db: SQLiteDatabase, accountId: String, folder: String, uidValidity: Long) {
         if (mailboxUidValidity(accountId, folder) == uidValidity) return
         db.delete("messages", "accountId=? AND folder=?", arrayOf(accountId, folder))
+        db.delete("sent_responses", "accountId=? AND folder=? AND generation<>?", arrayOf(accountId, folder, uidValidity.toString()))
         val row = ContentValues().apply {
             put("accountId", accountId)
             put("folder", folder)
@@ -341,6 +355,8 @@ class MailDb internal constructor(context: Context) :
             put("dateMillis", e.dateMillis)
             put("seen", if (e.seen) 1 else 0)
             put("flagged", if (e.flagged) 1 else 0)
+            put("replied", if (e.replied) 1 else 0)
+            put("forwarded", if (e.forwarded) 1 else 0)
             put("hasAttachment", if (e.hasAttachment) 1 else 0)
             put("uidValidity", e.uidValidity)
             MailboxLimits.optionalAddress(e.replyToAddresses)?.let { put("replyToAddresses", it) }
@@ -404,7 +420,13 @@ class MailDb internal constructor(context: Context) :
         "CASE WHEN length(fromEmail)>${MailboxLimits.ADDRESS} THEN '' ELSE fromEmail END AS fromEmail",
         "substr(subject,1,${MailboxLimits.SUBJECT}) AS subject",
         "dateMillis", "seen", "flagged", "hasAttachment",
+        responseColumn("replied", 0), responseColumn("forwarded", 1),
         checkedThreadColumn("messageId"), checkedThreadColumn("inReplyTo"), checkedThreadColumn("refs"), "uidValidity")
+
+    private fun responseColumn(name: String, type: Int) =
+        "CASE WHEN $name<>0 OR EXISTS(SELECT 1 FROM sent_responses r WHERE r.accountId=messages.accountId " +
+            "AND r.folder=messages.folder AND r.generation=messages.uidValidity AND r.uid=messages.uid " +
+            "AND r.forwarded=$type) THEN 1 ELSE 0 END AS $name"
 
     private fun checkedThreadColumn(name: String) =
         "CASE WHEN length($name)>${MailboxLimits.THREAD_HEADER} THEN '' ELSE $name END AS $name"
@@ -545,6 +567,7 @@ class MailDb internal constructor(context: Context) :
                 ContentValues().apply { put("accountId", accountId) }, SQLiteDatabase.CONFLICT_IGNORE)
             db.delete("messages", "accountId=?", onlyAccount)
             db.delete("mailboxes", "accountId=?", onlyAccount)
+            db.delete("sent_responses", "accountId=?", onlyAccount)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         if (accountRemoved) observations.keys.removeAll { it.first == accountId }
@@ -567,6 +590,8 @@ class MailDb internal constructor(context: Context) :
         dateMillis = c.getLong(c.getColumnIndexOrThrow("dateMillis")),
         seen = c.getInt(c.getColumnIndexOrThrow("seen")) == 1,
         flagged = c.getInt(c.getColumnIndexOrThrow("flagged")) == 1,
+        replied = c.getInt(c.getColumnIndexOrThrow("replied")) == 1,
+        forwarded = c.getInt(c.getColumnIndexOrThrow("forwarded")) == 1,
         hasAttachment = c.getInt(c.getColumnIndexOrThrow("hasAttachment")) == 1,
         bodyPlain = if (includeBody) c.getString(c.getColumnIndexOrThrow("bodyPlain")) else null,
         bodyHtml = if (includeBody) c.getString(c.getColumnIndexOrThrow("bodyHtml")) else null,
@@ -617,6 +642,7 @@ class MailDb internal constructor(context: Context) :
         put("lastError", p.lastError)
         put("updatedMillis", p.updatedMillis)
         put("smtpRoute", p.smtpRoute)
+        put("responseOrigin", p.responseOrigin)
     }
 
     private val pendingText = listOf("toAddr", "cc", "subject", "body", "inReplyTo", "refs", "files")
@@ -625,7 +651,7 @@ class MailDb internal constructor(context: Context) :
         "${pendingSize(pendingText.filterNot { it == "body" || it == "files" })} > ${PendingTextBudget.MAX_HEADER_BYTES} OR " +
         "${pendingSize(listOf("files"))} > ${PendingTextBudget.MAX_FILE_METADATA_BYTES})"
     private val pendingColumns = arrayOf("id","accountId","serverUid","serverFolder","serverUidValidity",
-        "attempts","lastError","updatedMillis","smtpRoute","$oversizedPending AS tooLarge") +
+        "attempts","lastError","updatedMillis","smtpRoute","CASE WHEN length(responseOrigin)<=8192 THEN responseOrigin ELSE '' END AS responseOrigin","$oversizedPending AS tooLarge") +
         pendingText.map { "CASE WHEN $oversizedPending THEN ${if (it == "files") "'[]'" else "''"} ELSE $it END AS $it" }
 
     private fun readPending(c: Cursor) = Pending(
@@ -645,6 +671,7 @@ class MailDb internal constructor(context: Context) :
         updatedMillis = c.getLong(c.getColumnIndexOrThrow("updatedMillis")),
         serverUidValidity = c.getLong(c.getColumnIndexOrThrow("serverUidValidity")),
         smtpRoute = c.getString(c.getColumnIndexOrThrow("smtpRoute")),
+        responseOrigin = c.getString(c.getColumnIndexOrThrow("responseOrigin")),
         tooLarge = c.getInt(c.getColumnIndexOrThrow("tooLarge")) != 0
     )
 
@@ -931,6 +958,32 @@ class MailDb internal constructor(context: Context) :
             put("attempts", next)
             put("lastError", detail)
         }, "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) == 1
+
+    internal val responseChanges = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
+
+    /** Commit the confirmed SMTP acceptance and local source flag together. */
+    @Synchronized
+    internal fun acceptOutbox(p: Pending, expected: Int, account: com.shomer.email.mail.MailAccount): Boolean {
+        require(expected in -(com.shomer.email.mail.OutboxState.LIMIT + 10)..-11)
+        val db = writableDatabase
+        var changed: Pair<String, String>? = null
+        db.beginTransaction()
+        try {
+            if (!compareOutbox(p.id, expected, com.shomer.email.mail.OutboxState.ACCEPTED)) return false
+            val origin = com.shomer.email.mail.ResponseOrigin.decode(p.responseOrigin)
+            if (origin != null && p.accountId == account.id && origin.matches(account) &&
+                mailboxUidValidity(account.id, origin.folder) == origin.generation && !accountRemoved(account.id)) {
+                db.insertWithOnConflict("sent_responses", null, ContentValues().apply {
+                    put("accountId", account.id); put("folder", origin.folder); put("generation", origin.generation)
+                    put("uid", origin.uid); put("forwarded", if (origin.forwarded) 1 else 0)
+                }, SQLiteDatabase.CONFLICT_IGNORE)
+                changed = account.id to origin.folder
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        changed?.let { responseChanges.tryEmit(it) }
+        return true
+    }
 
     fun removeOutbox(id: Long, expected: Int): Boolean =
         writableDatabase.delete("outbox", "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) == 1

@@ -80,3 +80,38 @@ internal fun AlertDialog.wireSoftKeys(): AlertDialog {
     }
     return dialog
 }
+
+/** This one confirmation intentionally reverses the usual soft-key actions. */
+internal fun AlertDialog.wireSendConfirmationKeys() {
+    val keys = SoftKeys.resolve(context)
+    val decor = window?.decorView ?: return
+    val send = getButton(DialogInterface.BUTTON_NEGATIVE)
+    val back = getButton(DialogInterface.BUTTON_POSITIVE)
+    data class Press(val key: Int, val device: Int, val source: Int, val downTime: Long, val button: Button)
+    var armed: Press? = null
+    decor.viewTreeObserver.addOnWindowFocusChangeListener { if (!it) armed = null }
+    setOnKeyListener { _, key, event ->
+        val button = when {
+            key == keys?.first -> send
+            key == keys?.second -> back
+            com.shomer.email.dpad.isOk(key) -> if (back.hasFocus()) back else send
+            else -> null
+        }
+        if (button == null) {
+            if (event.action == KeyEvent.ACTION_DOWN) armed = null
+            return@setOnKeyListener false
+        }
+        val current = Press(key, event.deviceId, event.source, event.downTime, button)
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> armed = current.takeIf {
+                event.repeatCount == 0 && !event.isCanceled && isShowing && button.isEnabled
+            }
+            KeyEvent.ACTION_UP -> {
+                val accepted = armed == current
+                armed = null
+                if (accepted && !event.isCanceled && isShowing && button.isEnabled) button.performClick()
+            }
+        }
+        true // Never pass unmatched/repeated soft-key or OK events into another click path.
+    }
+}
