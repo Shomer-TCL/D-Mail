@@ -156,6 +156,33 @@ class ReaderQuoteDeviceTest {
                 }
                 return count.get()
             }
+            fun chooseQuoteMenu(label: String, screenshot: String) {
+                // The alert's first selected row is Message details. In this synthetic
+                // message (no unsubscribe header or attachments) the fifth row is
+                // always the quote toggle, before any edition-specific View mode item.
+                inst.runOnMainSync {
+                    activity.findViewById<android.view.View>(R.id.deleteButton).performClick()
+                }
+                waitFor("Actions list owns native input focus") {
+                    inst.uiAutomation.rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                        ?.className?.toString() == "android.widget.ListView"
+                }
+                repeat(4) { key(KeyEvent.KEYCODE_DPAD_DOWN) }
+                // The 240x320 dialog initially exposes only three rows; do not
+                // wait on the offscreen fifth row before moving. If Android supplies
+                // that now-visible native node, verify it; the content postcondition
+                // below independently proves the actual Center selected the quote action.
+                val entry = nodes(label)
+                if (entry.isNotEmpty()) assertTrue("Quote action should now be visible",
+                    entry.any { it.isVisibleToUser })
+                shot(screenshot)
+                key(KeyEvent.KEYCODE_DPAD_CENTER)
+                waitFor("Actions closed after physical Center") {
+                    var focused = false
+                    inst.runOnMainSync { focused = activity.hasWindowFocus() }
+                    focused
+                }
+            }
             fun waitForText(value: String, present: Boolean) {
                 repeat(12) {
                     if (nativeReady()) {
@@ -201,14 +228,10 @@ class ReaderQuoteDeviceTest {
                 waitForText("History 5 paragraph 0", true)
                 waitForText(more, false)
 
-                inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
-                waitFor("Show original action") { visible(original) }
-                assertTrue(nodes(original).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                chooseQuoteMenu(original, "menu-original-selected")
                 waitForText(">>>>> History 5 paragraph 0", true)
                 shot("original")
-                inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.deleteButton).performClick() }
-                waitFor("Show compact quotes action") { visible(compact) }
-                assertTrue(nodes(compact).first { it.isVisibleToUser }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                chooseQuoteMenu(compact, "menu-compact-selected")
                 waitForText(">>>>> History 5 paragraph 0", false)
                 waitForText("History 5 paragraph 0", true)
                 shot("compact-restored")
