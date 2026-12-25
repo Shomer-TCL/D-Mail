@@ -663,20 +663,28 @@ class ImapService(
             true
         }
 
-    /** Bytes + mime of an embedded cid: image. Pro only. */
-    fun fetchEmbeddedByCid(uid: Long, cid: String, maxBytes: Int = 3_000_000): Pair<ByteArray, String>? =
-        withFolder(uidTarget = true) { folder ->
-            val m = folder.getMessageByUID(uid) ?: return@withFolder null
-            val part = BodyExtractor.findCidPart(m, cid) ?: return@withFolder null
+    /** Bounded decoded bytes of an embedded cid: image. Image-enabled editions only. */
+    internal fun fetchEmbeddedByCid(uid: Long, cid: String, maxBytes: Int, checkActive: () -> Unit = {}): ImageSource.Result {
+        require(com.shomer.email.FlavorConfig.IMAGES)
+        val limit = minOf(maxBytes, ImageSource.MAX_BYTES)
+        if (limit <= 0) return ImageSource.Result.Failure.TOO_LARGE
+        return withFolder(uidTarget = true) { folder ->
+            checkActive()
+            val m = folder.getMessageByUID(uid) ?: return@withFolder ImageSource.Result.Failure.UNSUPPORTED
+            val part = (try { BodyExtractor.findCidPartChecked(m, cid) }
+            catch (_: BodyExtractor.LimitExceeded) { return@withFolder ImageSource.Result.Failure.TOO_LARGE })
+                ?: return@withFolder ImageSource.Result.Failure.UNSUPPORTED
             val mime = runCatching { part.contentType.substringBefore(';').trim().lowercase() }
                 .getOrDefault("image/*")
-            if (part.size > maxBytes) return@withFolder null
-            val output = java.io.ByteArrayOutputStream()
-            part.inputStream.use { input ->
-                com.shomer.email.attach.AttachmentCache.copyBounded(input, output, maxBytes.toLong())
-            }
-            output.toByteArray() to mime
+            // BODYSTRUCTURE's reported size can include base64 overhead. Bound
+            // the transfer estimate, and decide the real limit on decoded input.
+            if (part.size > ImageSource.MAX_CID_WIRE_BYTES)
+                return@withFolder ImageSource.Result.Failure.TOO_LARGE
+            val bytes = part.inputStream.use { ImageSource.read(it, limit, checkActive) }
+                ?: return@withFolder ImageSource.Result.Failure.TOO_LARGE
+            if (bytes.isEmpty()) ImageSource.Result.Failure.UNSUPPORTED else ImageSource.Result.Data(bytes, mime)
         }
+    }
 
     /** Best-effort Trash folder detection. */
     /** The server's Drafts folder: the \\Drafts special-use mark first, then by name. */

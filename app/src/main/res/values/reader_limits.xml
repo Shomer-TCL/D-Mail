@@ -1,4 +1,8 @@
 <resources>
     <string name="read_body_too_large">This message is too large or complex to display safely on this phone.</string>
     <string name="read_images_bounded">Only some images could be loaded. Large, unsupported, or extra images remain blocked.</string>
+    <string name="read_image_too_large">Image exceeds the safe download or size limit.</string>
+    <string name="read_image_unsupported">Image format or source is not supported.</string>
+    <string name="read_image_retry">Some images could not be reached. Select them to try again.</string>
+    <string name="read_image_budget">Image cache limit reached. Try an image individually.</string>
 </resources>

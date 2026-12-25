@@ -8,7 +8,6 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.UnknownHostException
@@ -78,38 +77,37 @@ internal object HttpFetcher {
         }
     }
 
-    fun getImage(raw: String, maxBytes: Int, checkActive: () -> Unit = {}): Pair<ByteArray, String>? {
+    fun getImage(raw: String, maxBytes: Int, checkActive: () -> Unit = {}): ImageSource.Result {
         require(FlavorConfig.IMAGES)
-        if (maxBytes <= 0) return null
-        val url = target(raw) ?: return null
+        val limit = minOf(maxBytes, ImageSource.MAX_BYTES)
+        if (limit <= 0) return ImageSource.Result.Failure.TOO_LARGE
+        val url = target(raw) ?: return ImageSource.Result.Failure.UNSUPPORTED
         val request = Request.Builder().url(url)
             .header("Accept", "image/*").header("Accept-Encoding", "identity")
             .get().build()
         try {
             checkActive()
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body ?: return null
-                if (body.contentLength() > maxBytes ||
-                    response.header("Content-Encoding")?.equals("identity", true) == false) return null
+                if (!response.isSuccessful) return httpFailure(response.code)
+                val body = response.body ?: return ImageSource.Result.Failure.UNSUPPORTED
+                if (body.contentLength() > limit) return ImageSource.Result.Failure.TOO_LARGE
+                if (response.header("Content-Encoding")?.equals("identity", true) == false)
+                    return ImageSource.Result.Failure.UNSUPPORTED
                 val mime = body.contentType()?.takeIf { it.type == "image" }?.let { "${it.type}/${it.subtype}" }
-                    ?: return null
-                val data = body.byteStream().use { inStream ->
-                    val sink = ByteArrayOutputStream()
-                    val chunk = ByteArray(8192)
-                    while (true) {
-                        checkActive()
-                        val got = inStream.read(chunk, 0, minOf(chunk.size, maxBytes - sink.size() + 1))
-                        if (got < 0) break
-                        if (got == 0 || got > maxBytes - sink.size()) return null
-                        sink.write(chunk, 0, got)
-                    }
-                    sink.toByteArray()
-                }
-                return data to mime
+                    ?: return ImageSource.Result.Failure.UNSUPPORTED
+                val data = body.byteStream().use { ImageSource.read(it, limit, checkActive) }
+                    ?: return ImageSource.Result.Failure.TOO_LARGE
+                return if (data.isEmpty()) ImageSource.Result.Failure.UNSUPPORTED
+                    else ImageSource.Result.Data(data, mime)
             }
         } catch (_: java.io.IOException) {
-            return null
+            return ImageSource.Result.Failure.RETRYABLE
         }
     }
+
+    // Redirects, credentials and non-image responses remain prohibited; only
+    // transient request/server failures can be explicitly tried again.
+    internal fun httpFailure(code: Int): ImageSource.Result.Failure =
+        if (code == 408 || code == 429 || code in 500..599) ImageSource.Result.Failure.RETRYABLE
+        else ImageSource.Result.Failure.UNSUPPORTED
 }

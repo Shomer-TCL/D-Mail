@@ -126,10 +126,15 @@ object BodyExtractor {
     /** The blocked part with the given Content-ID. Pro only. */
     fun findCidPart(root: Part, cid: String): Part? {
         require(FlavorConfig.IMAGES) { "images are not available in this flavor" }
+        return runCatching { findCidPartChecked(root, cid) }.getOrNull()
+    }
+
+    /** The same gated CID lookup, allowing the reader to distinguish a failed
+     * IMAP structure fetch from a genuinely absent/non-image part. */
+    internal fun findCidPartChecked(root: Part, cid: String): Part? {
+        require(FlavorConfig.IMAGES) { "images are not available in this flavor" }
         val want = cid.trim().removePrefix("<").removeSuffix(">")
-        return runCatching {
-            traverse(root, out = null, seekIndex = -1, seekCid = want, walk = Walk(), depth = 0)
-        }.getOrNull()
+        return traverse(root, out = null, seekIndex = -1, seekCid = want, walk = Walk(), depth = 0)
     }
 
     /**

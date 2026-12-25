@@ -25,6 +25,7 @@ import com.shomer.email.mail.MailboxLimits
 import com.shomer.email.mail.BodyExtractor
 import com.shomer.email.mail.HttpFetcher
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.ImageSource
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
 import com.shomer.email.notify.Notifier
@@ -68,7 +69,7 @@ class ReadActivity : SoftKeyActivity() {
     private var viewMode: SafeWebView.RenderMode = SafeWebView.RenderMode.TEXT
     private var imageSources = ReaderImages.Sources()
     private val loadedImages = linkedMapOf<String, ReaderImages.Raster>()
-    private val blockedImages = hashSetOf<String>()
+    private val blockedImages = linkedMapOf<String, ReaderImages.Failure>()
     private var imageJob: Job? = null
     private var imageLoadRevision = 0L
     private var readerInForeground = false
@@ -106,8 +107,12 @@ class ReadActivity : SoftKeyActivity() {
         web.onActionClicked = { action ->
             if (readerInForeground && hasWindowFocus()) when (action) {
                 is ReaderMarkup.Action.Link -> onTapped(action.url)
-                is ReaderMarkup.Action.Image -> if (action.source in imageSources.urls && canLoadImage(action.source))
-                    requestImages(listOf(action.source))
+                is ReaderMarkup.Action.Image -> if (action.source in imageSources.urls) {
+                    if (canLoadImage(action.source)) requestImages(listOf(action.source))
+                    else blockedImages[action.source]?.let {
+                        Toast.makeText(this, imageFailureMessage(listOf(it)), Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
         val progress = findViewById<ProgressBar>(R.id.readProgress)
@@ -567,6 +572,14 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun canLoadImage(src: String) = src !in loadedImages && src !in blockedImages
 
+    private fun imageFailureMessage(reasons: Collection<ReaderImages.Failure>): Int = when {
+        ReaderImages.Failure.RETRYABLE in reasons -> R.string.read_image_retry
+        ReaderImages.Failure.BUDGET in reasons -> R.string.read_image_budget
+        reasons.isNotEmpty() && reasons.all { it == ReaderImages.Failure.TOO_LARGE } -> R.string.read_image_too_large
+        reasons.isNotEmpty() && reasons.all { it == ReaderImages.Failure.UNSUPPORTED } -> R.string.read_image_unsupported
+        else -> R.string.read_images_bounded
+    }
+
     private fun updateImagesLine() {
         if (!FlavorConfig.IMAGES || viewMode == SafeWebView.RenderMode.TEXT ||
             (imageSources.urls.isEmpty() && !imageSources.limited)) {
@@ -578,8 +591,9 @@ class ReadActivity : SoftKeyActivity() {
         imagesLine.text = when {
             imageJob != null -> getString(R.string.images_loading)
             remaining > 0 -> resources.getQuantityString(R.plurals.images_load_all_fmt, remaining, remaining)
-            imageSources.limited || imageSources.urls.any { it in blockedImages } ->
-                getString(R.string.read_images_bounded)
+            imageSources.limited -> getString(R.string.read_images_bounded)
+            imageSources.urls.any { it in blockedImages } ->
+                getString(imageFailureMessage(imageSources.urls.mapNotNull { blockedImages[it] }))
             else -> getString(R.string.images_all_loaded, imageSources.urls.size)
         }
     }
@@ -619,40 +633,71 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun loadImages(todo: List<String>) {
-        if (!readerInForeground || imageJob != null) return
-        val uid = uids.getOrNull(index) ?: return
-        val validity = current()?.uidValidity?.takeIf { it > 0L } ?: return
+        if (!FlavorConfig.IMAGES || !readerInForeground || imageJob != null) return
+        val origin = current() ?: return
+        val uid = origin.uid
+        val validity = origin.uidValidity.takeIf { it > 0L } ?: return
+        val owner = account
+        val sourceFolder = folder
         val token = messageScope.token
         val revision = ++imageLoadRevision
-        val budget = ReaderImages.Budget(loadedImages.values)
+        val activeSources = imageSources.urls.toSet()
+        val requests = todo.distinct().filter { it in activeSources && canLoadImage(it) }
+            .take(ReaderImages.MAX_IMAGES)
+        if (requests.isEmpty()) return
+        // Keep existing rasters (including another view mode) until a new
+        // current-message raster is successfully admitted. A failed tap never evicts.
+        val existing: Map<String, ReaderImages.Raster> = LinkedHashMap(loadedImages)
+        val explicitTap = requests.size == 1
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    val accepted = linkedMapOf<String, ReaderImages.Raster>()
-                    val refused = hashSetOf<String>()
-                    for (src in todo) {
+                    var working = existing
+                    val failures = linkedMapOf<String, ReaderImages.Failure>()
+                    for (src in requests) {
                         ensureActive()
-                        val raster = if (budget.full) null else {
+                        val admitted = ReaderImages.admit(working, src, activeSources.size, explicitTap) { limits ->
                             val fetched = try {
-                                if (src.startsWith("cid:", true)) ImapService(account, folder, validity)
-                                    .fetchEmbeddedByCid(uid, src.substringAfter(':'), budget.bytesLeft)
-                                else HttpFetcher.getImage(src, budget.bytesLeft) { ensureActive() }
+                                if (src.startsWith("cid:", true)) ImapService(owner, sourceFolder, validity)
+                                    .fetchEmbeddedByCid(uid, src.substringAfter(':'), ImageSource.MAX_BYTES) { ensureActive() }
+                                else HttpFetcher.getImage(src, ImageSource.MAX_BYTES) { ensureActive() }
                             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                            catch (_: Exception) { null }
+                            catch (_: Exception) { ImageSource.Result.Failure.RETRYABLE }
                             ensureActive()
-                            fetched?.let { ReaderImages.sanitize(it.first, budget.bytesLeft, budget.pixelsLeft) }
+                            when (fetched) {
+                                is ImageSource.Result.Data ->
+                                    ReaderImages.decode(fetched.bytes, limits.bytes, limits.pixels) { ensureActive() }
+                                is ImageSource.Result.Failure -> ReaderImages.Decode.Refused(when (fetched) {
+                                    ImageSource.Result.Failure.TOO_LARGE -> ReaderImages.Failure.TOO_LARGE
+                                    ImageSource.Result.Failure.UNSUPPORTED -> ReaderImages.Failure.UNSUPPORTED
+                                    ImageSource.Result.Failure.RETRYABLE -> ReaderImages.Failure.RETRYABLE
+                                })
+                            }
                         }
-                        if (raster != null && budget.accept(raster)) accepted[src] = raster else refused.add(src)
+                        working = admitted.images
+                        admitted.failure?.let { failures[src] = it }
                     }
-                    accepted to refused
+                    working to failures
                 }
-                if (!readerInForeground || revision != imageLoadRevision || !messageScope.isCurrent(token)) return@launch
-                val message = current()?.takeIf { it.uid == uid && it.uidValidity == validity } ?: return@launch
+                if (!readerInForeground || revision != imageLoadRevision || !messageScope.isCurrent(token) ||
+                    account != owner || folder != sourceFolder) return@launch
+                val message = runCatching {
+                    AccountRemoval.withCurrentAccount(this@ReadActivity, owner) {
+                        current()?.takeIf { it.accountId == owner.id && it.folder == sourceFolder &&
+                            it.uid == uid && it.uidValidity == validity }
+                    }
+                }.getOrNull() ?: return@launch
+                loadedImages.clear()
                 loadedImages.putAll(result.first)
-                blockedImages.addAll(result.second)
+                // Budget and temporary I/O failures stay tappable, with the same
+                // explicit remote consent on each subsequent attempt.
+                for ((src, reason) in result.second) {
+                    if (reason == ReaderImages.Failure.TOO_LARGE || reason == ReaderImages.Failure.UNSUPPORTED)
+                        blockedImages[src] = reason
+                }
                 render(message, reset = false)
                 if (result.second.isNotEmpty() || imageSources.limited)
-                    Toast.makeText(this@ReadActivity, R.string.read_images_bounded, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@ReadActivity, imageFailureMessage(result.second.values), Toast.LENGTH_SHORT).show()
             } finally {
                 imageJob = null
                 updateImagesLine()
