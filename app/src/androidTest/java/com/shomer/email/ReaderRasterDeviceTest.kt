@@ -5,6 +5,14 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.content.ContentUris
+import android.provider.MediaStore
+import androidx.test.platform.app.InstrumentationRegistry
+import com.shomer.email.attach.AttachmentCache
+import com.shomer.email.mail.ImageSource
+import com.shomer.email.ui.ReaderOriginalImage
+import java.io.ByteArrayInputStream
+import java.io.File
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.shomer.email.mail.HttpFetcher
 import com.shomer.email.ui.ReadPrivacyPolicy
@@ -83,5 +91,59 @@ class ReaderRasterDeviceTest {
             ReaderImages.decode(byteArrayOf(1, 2, 3), 1024, 150_000))
         assertEquals(ReaderImages.Decode.Refused(ReaderImages.Failure.TOO_LARGE),
             ReaderImages.decode(ByteArray(2 * 1024 * 1024 + 1), 1024, 150_000))
+    }
+
+    @Test fun explicitOriginalSaveKeepsFullSyntheticFileAndDoesNotPublishWhenOwnershipLost() {
+        if (!ReaderOriginalImage.maySave()) {
+            assertTrue(runCatching { HttpFetcher.originalTo("https://example.test/shape.png", File("unused")) }
+                .exceptionOrNull() is IllegalArgumentException)
+            return
+        }
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val data = fixture(1200, 800, alpha = false)
+        val number = (System.nanoTime() % 1_000_000_000).toInt().let { if (it < 0) -it else it }.coerceAtLeast(1)
+        val filename = ReaderOriginalImage.name(number, "image/jpeg")
+        val downloads = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        fun matches(): List<android.net.Uri> {
+            val found = mutableListOf<android.net.Uri>()
+            ctx.contentResolver.query(downloads, arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.Downloads.DISPLAY_NAME}=?", arrayOf(filename), null)?.use { cursor ->
+                while (cursor.moveToNext()) found.add(ContentUris.withAppendedId(downloads, cursor.getLong(0)))
+            }
+            return found
+        }
+        assertTrue(matches().isEmpty())
+        val lease = AttachmentCache.lease(ctx.cacheDir, "synthetic-raster-save")
+        var staged: File? = null
+        try {
+            val saved = AttachmentCache.withTemporary(lease) { temp ->
+                staged = temp
+                val copied = temp.outputStream().use { output ->
+                    ImageSource.copy(ByteArrayInputStream(data), output, AttachmentCache.MAX_BYTES)
+                }
+                assertEquals(data.size.toLong(), copied)
+                val info = checkNotNull(ReaderOriginalImage.inspect(temp, "image/jpeg"))
+                assertEquals(1200, info.width)
+                assertEquals(800, info.height)
+                assertEquals("image/jpeg", info.mime)
+                val refused = ReaderOriginalImage.publish(ctx, temp, "image/jpeg", number,
+                    commitWhileOwned = { false }, checkActive = {})
+                assertEquals(ReaderOriginalImage.Result.LocalFailure, refused)
+                assertTrue("No cancelled Downloads entry", matches().isEmpty())
+                ReaderOriginalImage.publish(ctx, temp, "image/jpeg", number,
+                    commitWhileOwned = { publish -> publish() }, checkActive = {})
+            }
+            assertTrue(saved is ReaderOriginalImage.Result.Saved)
+            assertFalse(checkNotNull(staged).exists())
+            val published = matches().single()
+            val actual = checkNotNull(ctx.contentResolver.openInputStream(published)?.use { it.readBytes() })
+            assertArrayEquals(data, actual)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(actual, 0, actual.size, bounds)
+            assertEquals(1200, bounds.outWidth)
+            assertEquals(800, bounds.outHeight)
+        } finally {
+            matches().forEach { ctx.contentResolver.delete(it, null, null) }
+        }
     }
 }

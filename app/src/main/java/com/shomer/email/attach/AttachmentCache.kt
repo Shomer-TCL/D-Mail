@@ -79,6 +79,26 @@ internal object AttachmentCache {
         }
     }
 
+    /** One account-scoped temporary transfer using the same admission and cleanup
+     * gate as attachments, but never persisted in the cache or exposed as a file. */
+    internal fun <T> withTemporary(lease: Lease, operation: (File) -> T): T? {
+        val work = synchronized(lock) {
+            if ((generations[lease.key] ?: 0L) != lease.generation || downloading >= 2) return null
+            val stage = File(lease.root, "staging/${lease.key}")
+            if (!stage.isDirectory && !stage.mkdirs()) return null
+            File.createTempFile(".original-", ".tmp", stage).also { downloading++ }
+        }
+        return try {
+            operation(work)
+        } finally {
+            synchronized(lock) {
+                work.delete()
+                work.parentFile?.delete()
+                downloading--
+            }
+        }
+    }
+
     internal fun prune(root: File, incoming: Long, limit: Long = MAX_TOTAL_BYTES, maxCount: Int = MAX_FILES): Boolean {
         val files = root.walkBottomUp().filter { it.isFile }.sortedBy { it.lastModified() }.toList()
         var total = files.sumOf { it.length() }

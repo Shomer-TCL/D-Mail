@@ -71,6 +71,7 @@ class ReadActivity : SoftKeyActivity() {
     private val loadedImages = linkedMapOf<String, ReaderImages.Raster>()
     private val blockedImages = linkedMapOf<String, ReaderImages.Failure>()
     private var imageJob: Job? = null
+    private var imageSaveInProgress = false
     private var imageLoadRevision = 0L
     private var readerInForeground = false
     private val messageScope = ReadMessageScope()
@@ -599,6 +600,7 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun requestImages(todo: List<String>) {
+        if (imageSaveInProgress) { attachmentBusy(); return }
         if (!FlavorConfig.IMAGES || !readerInForeground || todo.isEmpty() || index !in uids.indices ||
             viewMode == SafeWebView.RenderMode.TEXT || imageConsentDialog != null) return
         val origin = current() ?: return
@@ -628,12 +630,13 @@ class ReadActivity : SoftKeyActivity() {
     private fun cancelImages() {
         imageLoadRevision++
         imageConsentDialog?.dismiss()
+        if (imageSaveInProgress) attachmentAction.pause()
         // Hold the lane until bounded blocking I/O stops; it cannot render after cancellation.
         imageJob?.cancel()
     }
 
     private fun loadImages(todo: List<String>) {
-        if (!FlavorConfig.IMAGES || !readerInForeground || imageJob != null) return
+        if (!FlavorConfig.IMAGES || !readerInForeground || imageJob != null || imageSaveInProgress) return
         val origin = current() ?: return
         val uid = origin.uid
         val validity = origin.uidValidity.takeIf { it > 0L } ?: return
@@ -706,6 +709,143 @@ class ReadActivity : SoftKeyActivity() {
         imageJob = job
         updateImagesLine()
         job.start()
+    }
+
+    /** Only current, already allow-listed references appear in the Actions picker. */
+    private fun saveOriginalImageDialog() {
+        if (!ReaderOriginalImage.maySave() || viewMode == SafeWebView.RenderMode.TEXT) return
+        if (attachmentAction.busy || imageJob != null) { attachmentBusy(); return }
+        val origin = current()?.takeIf { it.bodyFetched && !it.bodyTooLarge } ?: return
+        val token = messageScope.token
+        val sources = imageSources.urls.filter(ReaderImages::allowedReference)
+        if (sources.isEmpty() || imageConsentDialog != null) return
+        val labels = sources.mapIndexed { i, src ->
+            getString(R.string.read_image_original_choice, i + 1,
+                getString(if (src.startsWith("cid:", true)) R.string.read_image_embedded else R.string.read_image_remote))
+        }
+        val picker = AlertDialog.Builder(this)
+            .setTitle(R.string.read_save_original_image)
+            .setItems(labels.toTypedArray()) { _, which ->
+                val src = sources.getOrNull(which) ?: return@setItems
+                if (!messageScope.isCurrent(token) || current()?.let { ReaderOriginalImage.sameMessage(origin, it) } != true ||
+                    src !in imageSources.urls || !readerInForeground) return@setItems
+                if (src.startsWith("cid:", true)) saveOriginalImage(origin, token, src, which + 1)
+                else confirmOriginalRemote(origin, token, src, which + 1)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        imageConsentDialog = picker
+        picker.setOnDismissListener { if (imageConsentDialog === picker) imageConsentDialog = null }
+        picker.show()
+        picker.wireSoftKeys()
+    }
+
+    private fun confirmOriginalRemote(origin: MailDb.CachedMessage, token: Long, src: String, number: Int) {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.read_save_original_image)
+            .setMessage(R.string.read_save_original_remote_consent)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.att_save) { _, _ ->
+                if (readerInForeground && messageScope.isCurrent(token) &&
+                    current()?.let { ReaderOriginalImage.sameMessage(origin, it) } == true &&
+                    src in imageSources.urls) saveOriginalImage(origin, token, src, number)
+            }.create()
+        imageConsentDialog = dialog
+        dialog.setOnDismissListener { if (imageConsentDialog === dialog) imageConsentDialog = null }
+        dialog.show()
+        dialog.wireSoftKeys()
+        focusCancel(dialog)
+    }
+
+    /** Verify exact account, generation, message and unchanged cached source body
+     * under the same short account gate used by attachment publication. */
+    private fun <T> withOriginalImageOwner(owner: MailAccount, origin: MailDb.CachedMessage,
+                                          src: String, commit: () -> T): T? =
+        AccountRemoval.withCurrentAccount(this, owner) {
+            if (!ReaderOriginalImage.maySave() || !ReaderImages.allowedReference(src) ||
+                origin.accountId != owner.id || origin.folder != folder ||
+                origin.uidValidity != mailboxUidValidity ||
+                db.mailboxUidValidity(owner.id, origin.folder) != origin.uidValidity) return@withCurrentAccount null
+            val latest = db.message(owner.id, origin.folder, origin.uid, origin.uidValidity)
+                ?: return@withCurrentAccount null
+            if (!ReaderOriginalImage.sameMessage(origin, latest)) null else commit()
+        }
+
+    private fun saveOriginalImage(origin: MailDb.CachedMessage, token: Long, src: String, number: Int) {
+        if (!ReaderOriginalImage.maySave() || !readerInForeground || !messageScope.isCurrent(token) ||
+            viewMode == SafeWebView.RenderMode.TEXT || src !in imageSources.urls) return
+        if (imageJob != null || attachmentAction.busy) { attachmentBusy(); return }
+        val owner = account
+        fun ownsSource() = runCatching { withOriginalImageOwner(owner, origin, src) { true } }.getOrNull() == true
+        if (!ownsSource()) { attachmentChanged(); return }
+        val action = attachmentAction.begin() ?: run { attachmentBusy(); return }
+        imageSaveInProgress = true
+        fun resumed() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
+        fun mayPresent() = attachmentAction.mayDeliver(action, resumed() && hasWindowFocus()) &&
+            messageScope.isCurrent(token) && current()?.let { ReaderOriginalImage.sameMessage(origin, it) } == true
+
+        lifecycleScope.launch {
+            try {
+                val focused = withTimeoutOrNull(750L) {
+                    while (resumed() && messageScope.isCurrent(token) && !attachmentAction.invalidated(action)) {
+                        if (attachmentAction.claimForeground(action, hasWindowFocus())) return@withTimeoutOrNull true
+                        delay(25L)
+                    }
+                    false
+                } == true
+                if (!focused || !mayPresent() || !ownsSource()) return@launch
+                Toast.makeText(this@ReadActivity, R.string.att_downloading, Toast.LENGTH_SHORT).show()
+                val result = withContext(Dispatchers.IO) {
+                    fun checkActive() {
+                        coroutineContext.ensureActive()
+                        if (action.invalidated) throw kotlinx.coroutines.CancellationException()
+                    }
+                    try {
+                        val lease = withOriginalImageOwner(owner, origin, src) {
+                            AttachmentCache.lease(cacheDir, owner.id)
+                        } ?: return@withContext ReaderOriginalImage.Result.LocalFailure
+                        AttachmentCache.withTemporary(lease) { temp ->
+                            checkActive()
+                            if (!ownsSource()) return@withTemporary ReaderOriginalImage.Result.LocalFailure
+                            val fetched = if (src.startsWith("cid:", true))
+                                ImapService(owner, origin.folder, origin.uidValidity)
+                                    .originalCidTo(origin.uid, src.substringAfter(':'), temp, ::checkActive)
+                            else HttpFetcher.originalTo(src, temp, ::checkActive)
+                            checkActive()
+                            when (fetched) {
+                                is ImageSource.Original.Refused -> ReaderOriginalImage.Result.Refused(fetched.reason)
+                                is ImageSource.Original.Ready ->
+                                    ReaderOriginalImage.publish(this@ReadActivity, temp, fetched.declaredMime, number,
+                                        commitWhileOwned = { publish ->
+                                            withOriginalImageOwner(owner, origin, src) {
+                                                if (action.invalidated) false else publish()
+                                            } == true
+                                        }, checkActive = ::checkActive)
+                            }
+                        } ?: ReaderOriginalImage.Result.LocalFailure
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { ReaderOriginalImage.Result.LocalFailure }
+                }
+                if (!mayPresent() || !ownsSource()) return@launch
+                when (result) {
+                    is ReaderOriginalImage.Result.Saved ->
+                        Toast.makeText(this@ReadActivity, getString(R.string.att_saved_fmt, result.location), Toast.LENGTH_LONG).show()
+                    is ReaderOriginalImage.Result.Refused -> {
+                        val message = when (result.reason) {
+                            ImageSource.Result.Failure.TOO_LARGE -> R.string.read_image_original_too_large
+                            ImageSource.Result.Failure.UNSUPPORTED -> R.string.read_image_unsupported
+                            ImageSource.Result.Failure.RETRYABLE -> R.string.read_image_retry
+                        }
+                        Toast.makeText(this@ReadActivity, message, Toast.LENGTH_LONG).show()
+                    }
+                    ReaderOriginalImage.Result.LocalFailure ->
+                        Toast.makeText(this@ReadActivity, R.string.att_save_failed, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                imageSaveInProgress = false
+                attachmentAction.finish(action)
+            }
+        }
     }
 
     private fun focusCancel(dialog: AlertDialog) {
@@ -803,6 +943,10 @@ class ReadActivity : SoftKeyActivity() {
             })
             if (FlavorConfig.IMAGES && message.bodyFetched && !message.bodyTooLarge) {
                 entries.add(getString(R.string.read_view_mode) to { pickViewMode() })
+                if (ReaderOriginalImage.maySave() && viewMode != SafeWebView.RenderMode.TEXT &&
+                    imageSources.urls.any(ReaderImages::allowedReference)) {
+                    entries.add(getString(R.string.read_save_original_image) to { saveOriginalImageDialog() })
+                }
             }
             if (FlavorConfig.ATTACHMENTS && attachments().isNotEmpty()) {
                 entries.add(getString(R.string.read_attachments_title) to { attachmentDialog() })

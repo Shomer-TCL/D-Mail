@@ -5,4 +5,10 @@
     <string name="read_image_unsupported">Image format or source is not supported.</string>
     <string name="read_image_retry">Some images could not be reached. Select them to try again.</string>
     <string name="read_image_budget">Image cache limit reached. Try an image individually.</string>
+    <string name="read_save_original_image">Save original image</string>
+    <string name="read_image_original_choice">Image %1$d (%2$s)</string>
+    <string name="read_image_embedded">embedded</string>
+    <string name="read_image_remote">remote</string>
+    <string name="read_save_original_remote_consent">Saving the original image fetches it again and may tell the image host that this message was opened. Save to Downloads?</string>
+    <string name="read_image_original_too_large">Original image exceeds the 32 MB save limit.</string>
 </resources>

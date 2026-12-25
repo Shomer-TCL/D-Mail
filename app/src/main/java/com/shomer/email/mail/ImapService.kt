@@ -686,6 +686,34 @@ class ImapService(
         }
     }
 
+    /** Explicit save of the exact transfer-decoded CID file, not its display raster. */
+    internal fun originalCidTo(uid: Long, cid: String, temp: java.io.File, checkActive: () -> Unit = {}): ImageSource.Original {
+        require(com.shomer.email.FlavorConfig.IMAGES && com.shomer.email.FlavorConfig.ATTACHMENTS)
+        val limit = com.shomer.email.attach.AttachmentCache.MAX_BYTES
+        return withFolder(uidTarget = true) { folder ->
+            checkActive()
+            val m = folder.getMessageByUID(uid)
+                ?: return@withFolder ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
+            val part = (try { BodyExtractor.findCidPartChecked(m, cid) }
+            catch (_: BodyExtractor.LimitExceeded) {
+                return@withFolder ImageSource.Original.Refused(ImageSource.Result.Failure.TOO_LARGE)
+            }) ?: return@withFolder ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
+            val mime = part.contentType.substringBefore(';').trim().lowercase()
+            if (!mime.startsWith("image/"))
+                return@withFolder ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
+            if (part.size.toLong() > 3 * limit)
+                return@withFolder ImageSource.Original.Refused(ImageSource.Result.Failure.TOO_LARGE)
+            val count = part.inputStream.use { input ->
+                temp.outputStream().use { output -> ImageSource.copy(input, output, limit, checkActive) }
+            }
+            when {
+                count == null -> ImageSource.Original.Refused(ImageSource.Result.Failure.TOO_LARGE)
+                count == 0L -> ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
+                else -> ImageSource.Original.Ready(mime)
+            }
+        }
+    }
+
     /** Best-effort Trash folder detection. */
     /** The server's Drafts folder: the \\Drafts special-use mark first, then by name. */
     fun findDraftsFolder(): String? = withStore { store ->

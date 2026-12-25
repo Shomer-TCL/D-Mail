@@ -78,30 +78,53 @@ internal object HttpFetcher {
     }
 
     fun getImage(raw: String, maxBytes: Int, checkActive: () -> Unit = {}): ImageSource.Result {
-        require(FlavorConfig.IMAGES)
         val limit = minOf(maxBytes, ImageSource.MAX_BYTES)
-        if (limit <= 0) return ImageSource.Result.Failure.TOO_LARGE
-        val url = target(raw) ?: return ImageSource.Result.Failure.UNSUPPORTED
+        return fetch<ImageSource.Result>(raw, limit.toLong(), checkActive, failed = { it }) { body, mime ->
+            val data = body.byteStream().use { ImageSource.read(it, limit, checkActive) }
+                ?: return@fetch ImageSource.Result.Failure.TOO_LARGE
+            if (data.isEmpty()) ImageSource.Result.Failure.UNSUPPORTED else ImageSource.Result.Data(data, mime)
+        }
+    }
+
+    /** Original bytes only on explicit save; identical HTTPS policy and client as viewing. */
+    internal fun originalTo(raw: String, temp: java.io.File, checkActive: () -> Unit = {}): ImageSource.Original {
+        require(FlavorConfig.IMAGES && FlavorConfig.ATTACHMENTS)
+        val limit = com.shomer.email.attach.AttachmentCache.MAX_BYTES
+        return fetch<ImageSource.Original>(raw, limit, checkActive, failed = { ImageSource.Original.Refused(it) }) { body, mime ->
+            val count = body.byteStream().use { input ->
+                temp.outputStream().use { output -> ImageSource.copy(input, output, limit, checkActive) }
+            }
+            when {
+                count == null -> ImageSource.Original.Refused(ImageSource.Result.Failure.TOO_LARGE)
+                count == 0L -> ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
+                else -> ImageSource.Original.Ready(mime)
+            }
+        }
+    }
+
+    private fun <T> fetch(raw: String, limit: Long, checkActive: () -> Unit,
+                          failed: (ImageSource.Result.Failure) -> T,
+                          consume: (okhttp3.ResponseBody, String) -> T): T {
+        require(FlavorConfig.IMAGES)
+        if (limit <= 0) return failed(ImageSource.Result.Failure.TOO_LARGE)
+        val url = target(raw) ?: return failed(ImageSource.Result.Failure.UNSUPPORTED)
         val request = Request.Builder().url(url)
             .header("Accept", "image/*").header("Accept-Encoding", "identity")
             .get().build()
         try {
             checkActive()
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return httpFailure(response.code)
-                val body = response.body ?: return ImageSource.Result.Failure.UNSUPPORTED
-                if (body.contentLength() > limit) return ImageSource.Result.Failure.TOO_LARGE
+                if (!response.isSuccessful) return failed(httpFailure(response.code))
+                val body = response.body ?: return failed(ImageSource.Result.Failure.UNSUPPORTED)
+                if (body.contentLength() > limit) return failed(ImageSource.Result.Failure.TOO_LARGE)
                 if (response.header("Content-Encoding")?.equals("identity", true) == false)
-                    return ImageSource.Result.Failure.UNSUPPORTED
+                    return failed(ImageSource.Result.Failure.UNSUPPORTED)
                 val mime = body.contentType()?.takeIf { it.type == "image" }?.let { "${it.type}/${it.subtype}" }
-                    ?: return ImageSource.Result.Failure.UNSUPPORTED
-                val data = body.byteStream().use { ImageSource.read(it, limit, checkActive) }
-                    ?: return ImageSource.Result.Failure.TOO_LARGE
-                return if (data.isEmpty()) ImageSource.Result.Failure.UNSUPPORTED
-                    else ImageSource.Result.Data(data, mime)
+                    ?: return failed(ImageSource.Result.Failure.UNSUPPORTED)
+                return consume(body, mime)
             }
         } catch (_: java.io.IOException) {
-            return ImageSource.Result.Failure.RETRYABLE
+            return failed(ImageSource.Result.Failure.RETRYABLE)
         }
     }
 
