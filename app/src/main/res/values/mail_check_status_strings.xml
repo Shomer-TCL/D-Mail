@@ -3,7 +3,7 @@
     <string name="mailcheck_title">Background check status</string>
     <string name="mailcheck_no_accounts">No mail accounts are set up.</string>
     <string name="mailcheck_never">Not checked yet. Android schedules checks when connected.</string>
-    <string name="mailcheck_ready">Connected. New mail will be checked from this point onward.</string>
+    <string name="mailcheck_ready">Initial check succeeded. New mail will be checked from this point onward.</string>
     <string name="mailcheck_no_new">Checked successfully. No new unread mail.</string>
     <string name="mailcheck_new">Checked successfully. New mail was found.</string>
     <string name="mailcheck_catching_up">Checked successfully. Still catching up on older arrivals.</string>
@@ -18,4 +18,13 @@
     <string name="mailcheck_last_success">Last successful check: %1$s</string>
     <string name="mailcheck_no_success">No successful background check recorded.</string>
     <string name="mailcheck_last_attempt">Last attempt: %1$s</string>
+    <string name="settings_notify_delivery">Notification delivery</string>
+    <string name="settings_notify_polling">Polling (battery friendly)</string>
+    <string name="settings_notify_push">Push (IMAP IDLE)</string>
+    <string name="settings_notify_delivery_note">Push uses a background connection with an ongoing notification and may use more battery. Polling is the fallback when push is unavailable.</string>
+    <string name="settings_notify_poll_interval">Polling interval</string>
+    <string name="settings_notify_poll_note">Also used as the push fallback. Android may delay a check when asleep.</string>
+    <string name="mailcheck_delivery_polling">Selected delivery: Polling\nPolling interval: %1$d min</string>
+    <string name="mailcheck_delivery_push">Selected delivery: Push (IMAP IDLE)\nFallback polling interval: %1$d min\nPush depends on server and network availability.</string>
+    <string name="mailcheck_delivery_disabled">Notifications are off.\n%1$s</string>
 </resources>

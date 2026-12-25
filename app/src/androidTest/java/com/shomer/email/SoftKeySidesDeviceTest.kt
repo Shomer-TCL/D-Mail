@@ -194,6 +194,64 @@ class SoftKeySidesDeviceTest {
         inst.waitForIdleSync()
     }
 
+    private fun chooseDeliveryOption(activity: SettingsActivity, spinnerId: Int, label: String) {
+        inst.runOnMainSync {
+            val spinner = activity.findViewById<android.widget.Spinner>(spinnerId)
+            assertTrue("Delivery control can take keypad focus", spinner.requestFocus())
+            assertTrue(spinner.hasFocus())
+        }
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        waitFor("picker has option $label") { sees(label) }
+        val entry = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
+            ?.firstOrNull { it.text?.toString() == label }
+        assertTrue("Pick actual displayed option $label",
+            entry?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+        inst.waitForIdleSync()
+        waitFor("selected $label") {
+            var selected = false
+            inst.runOnMainSync {
+                selected = activity.findViewById<android.widget.Spinner>(spinnerId).selectedItem.toString() == label
+            }
+            selected
+        }
+    }
+
+    @Test fun deliveryControlsOpenWithKeypadAndPersistWithoutEnablingNotifications() {
+        // The synthetic test never enables notifications or starts a push connection.
+        val oldMode = Settings.notifyMode(ctx)
+        val oldDelivery = Settings.notifyDeliveryMode(ctx)
+        val oldInterval = Settings.notifyPollMinutes(ctx)
+        Settings.setNotifyMode(ctx, "off")
+        Settings.setNotifyDeliveryMode(ctx, "polling")
+        Settings.setNotifyPollMinutes(ctx, 15)
+        val settings = open(SettingsActivity::class.java)
+        try {
+            chooseDeliveryOption(settings, R.id.notifyDeliverySpinner, "Push (IMAP IDLE)")
+            assertEquals("push", Settings.notifyDeliveryMode(ctx))
+            chooseDeliveryOption(settings, R.id.notifyPollSpinner, "Every 60 min")
+            assertEquals(60, Settings.notifyPollMinutes(ctx))
+            assertEquals("off", Settings.notifyMode(ctx))
+            shot("delivery-push-settings")
+            inst.runOnMainSync {
+                assertTrue(settings.findViewById<View>(R.id.notifyStatusButton).requestFocus())
+            }
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            waitFor("selected delivery status") { sees("Selected delivery: Push (IMAP IDLE)") &&
+                sees("Fallback polling interval: 60 min") && sees("Notifications are off.") }
+            shot("delivery-status")
+            back(settings)
+            chooseDeliveryOption(settings, R.id.notifyDeliverySpinner, "Polling (battery friendly)")
+            assertEquals("polling", Settings.notifyDeliveryMode(ctx))
+            assertEquals(60, Settings.notifyPollMinutes(ctx))
+            assertEquals("off", Settings.notifyMode(ctx))
+        } finally {
+            if (!settings.isFinishing) inst.runOnMainSync { settings.finish() }
+            Settings.setNotifyDeliveryMode(ctx, oldDelivery)
+            Settings.setNotifyPollMinutes(ctx, oldInterval)
+            Settings.setNotifyMode(ctx, oldMode)
+        }
+    }
+
     @Test fun mainActionIsOnTheRightSoftKey() {
         // Message list: Menu / Compose
         val list = open(MessageListActivity::class.java) { putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id) }

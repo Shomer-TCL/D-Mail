@@ -53,6 +53,8 @@ class SettingsActivity : SoftKeyActivity() {
     private val themes = listOf("system", "light", "dark")
     private val softkeyModes = listOf("off", "auto", "custom")
     private val notifyModes = listOf("off", "all", "selected")
+    private val notifyDeliveryModes = listOf("polling", "push")
+    private val notifyPollIntervals = listOf(15, 30, 60)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -179,10 +181,32 @@ class SettingsActivity : SoftKeyActivity() {
             val changed = mode != Settings.notifyMode(this)
             if (changed) {
                 Notifier.updatePolicy(this) { Settings.setNotifyMode(this, mode) }
+                Notifier.applyDeliverySettings(this, fromVisibleUi = true)
                 if (mode != "off") requestNotifyPermission()
             }
             updateNotificationControls()
-            Notifier.ensureScheduled(this)
+        }
+        bindSpinner(
+            R.id.notifyDeliverySpinner,
+            listOf(getString(R.string.settings_notify_polling), getString(R.string.settings_notify_push)),
+            notifyDeliveryModes.indexOf(Settings.notifyDeliveryMode(this)).coerceAtLeast(0)
+        ) {
+            val delivery = notifyDeliveryModes[it]
+            if (delivery != Settings.notifyDeliveryMode(this)) {
+                Settings.setNotifyDeliveryMode(this, delivery)
+                Notifier.applyDeliverySettings(this, fromVisibleUi = true)
+            }
+        }
+        bindSpinner(
+            R.id.notifyPollSpinner,
+            notifyPollIntervals.map { getString(R.string.settings_minutes, it) },
+            notifyPollIntervals.indexOf(Settings.notifyPollMinutes(this)).coerceAtLeast(0)
+        ) {
+            val minutes = notifyPollIntervals[it]
+            if (minutes != Settings.notifyPollMinutes(this)) {
+                Settings.setNotifyPollMinutes(this, minutes)
+                Notifier.applyDeliverySettings(this, fromVisibleUi = true)
+            }
         }
         findViewById<View>(R.id.notifyAccountsButton).setOnClickListener { pickNotifyAccounts() }
         findViewById<View>(R.id.notifyStatusButton).setOnClickListener { showMailCheckStatus() }
@@ -273,11 +297,17 @@ class SettingsActivity : SoftKeyActivity() {
         super.onResume()
         updateKeyInfoVisibility() // appears once custom keys have been learned
         updateNotificationControls()
+        Notifier.applyDeliverySettings(this, fromVisibleUi = true)
     }
 
     private fun showMailCheckStatus() {
         val accounts = accountListOrWarn() ?: return
         val available = Notifier.canPost(this)
+        val selectedDelivery = getString(
+            if (Settings.notifyDeliveryMode(this) == "push") R.string.mailcheck_delivery_push
+            else R.string.mailcheck_delivery_polling, Settings.notifyPollMinutes(this))
+        val deliverySummary = if (Settings.notifyMode(this) == "off")
+            getString(R.string.mailcheck_delivery_disabled, selectedDelivery) else selectedDelivery
         val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
         val rows = accounts.map { account ->
             val entry = MailCheckStatus.read(this, account.id)
@@ -295,8 +325,8 @@ class SettingsActivity : SoftKeyActivity() {
         }
         val dialog = AlertDialog.Builder(this).setTitle(R.string.mailcheck_title)
             .setPositiveButton(android.R.string.ok, null)
-        if (rows.isEmpty()) dialog.setMessage(R.string.mailcheck_no_accounts)
-        else dialog.setItems(rows.toTypedArray(), null)
+        if (rows.isEmpty()) dialog.setMessage(deliverySummary + "\n\n" + getString(R.string.mailcheck_no_accounts))
+        else dialog.setItems((listOf(deliverySummary) + rows).toTypedArray(), null)
         dialog.showWithSoftKeys()
     }
 
@@ -310,7 +340,10 @@ class SettingsActivity : SoftKeyActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == 77) updateNotificationControls()
+        if (requestCode == 77) {
+            updateNotificationControls()
+            Notifier.applyDeliverySettings(this, fromVisibleUi = true)
+        }
     }
 
     /** The report entry only exists after custom soft keys are set up. */
@@ -336,7 +369,7 @@ class SettingsActivity : SoftKeyActivity() {
             }
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 Notifier.updatePolicy(this) { Settings.setNotifyAccountIds(this, selected) }
-                Notifier.ensureScheduled(this)
+                Notifier.applyDeliverySettings(this, fromVisibleUi = true)
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()

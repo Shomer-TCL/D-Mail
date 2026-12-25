@@ -79,6 +79,26 @@ object Settings {
     fun notifyMode(ctx: Context): String = p(ctx).getString("notifyMode", "off") ?: "off"
     fun setNotifyMode(ctx: Context, v: String) = p(ctx).edit().putString("notifyMode", v).apply()
 
+    /** Delivery is separate from the existing all/selected/off alert policy. */
+    fun notifyDeliveryMode(ctx: Context): String =
+        runCatching { p(ctx).getString("notifyDeliveryMode", "polling") }.getOrNull()
+            ?.takeIf { it == "polling" || it == "push" } ?: "polling"
+
+    fun setNotifyDeliveryMode(ctx: Context, value: String) {
+        require(value == "polling" || value == "push")
+        p(ctx).edit().putString("notifyDeliveryMode", value).apply()
+    }
+
+    /** WorkManager polling interval, including fallback while Push is selected. */
+    fun notifyPollMinutes(ctx: Context): Int =
+        runCatching { p(ctx).getInt("notifyPollMinutes", 15) }.getOrDefault(15)
+            .takeIf { it == 15 || it == 30 || it == 60 } ?: 15
+
+    fun setNotifyPollMinutes(ctx: Context, value: Int) {
+        require(value == 15 || value == 30 || value == 60)
+        p(ctx).edit().putInt("notifyPollMinutes", value).apply()
+    }
+
     /** Account ids to notify for when mode == "selected". */
     fun notifyAccountIds(ctx: Context): Set<String> =
         p(ctx).getStringSet("notifyAccounts", emptySet()) ?: emptySet()

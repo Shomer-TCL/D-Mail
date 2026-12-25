@@ -133,6 +133,34 @@
         <Button android:id="@+id/notifyAccountsButton"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:visibility="gone" android:text="@string/notify_pick_title" />
+        <TextView
+            android:labelFor="@id/notifyDeliverySpinner"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingTop="12dp"
+            android:text="@string/settings_notify_delivery" android:textStyle="bold" />
+        <Spinner android:id="@+id/notifyDeliverySpinner"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:focusable="true" android:background="@drawable/focus_bg"
+            android:minHeight="48dp" />
+        <TextView
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/settings_notify_delivery_note"
+            android:textSize="11sp" android:alpha="0.7" />
+
+        <TextView
+            android:labelFor="@id/notifyPollSpinner"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingTop="12dp"
+            android:text="@string/settings_notify_poll_interval" android:textStyle="bold" />
+        <Spinner android:id="@+id/notifyPollSpinner"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:focusable="true" android:background="@drawable/focus_bg"
+            android:minHeight="48dp" />
+        <TextView
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/settings_notify_poll_note"
+            android:textSize="11sp" android:alpha="0.7" />
+
         <Button android:id="@+id/notifyStatusButton"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/mailcheck_title" />
