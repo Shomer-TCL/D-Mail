@@ -56,7 +56,8 @@ class ImapService(
         val originalCcAddresses: String? = null,
         val replied: Boolean = false,
         val forwarded: Boolean = false,
-        val listUnsubscribe: String? = null
+        val listUnsubscribe: String? = null,
+        val attachmentState: AttachmentState = AttachmentState.UNKNOWN
     )
 
     data class FullMessage(
@@ -423,6 +424,208 @@ class ImapService(
         }.distinctBy { it.uid }.sortedByDescending { it.uid }
         Page(envelopes, folder.messageCount, null, folder.uidValidity, stamp, searchTruncated = matches.truncated,
             searchIncomplete = envelopes.size != selected.size)
+    }
+
+    /**
+     * One bounded foreground visit to an account. A single connected store is reused across
+     * a few read-only folders. Every result remains owned by its exact generation and UID.
+     * A new search starts with empty cursors; Load more supplies the previous cursor map.
+     */
+    internal fun structuredSearch(
+        criteria: SearchCriteria, folders: List<String>?, includeTrashJunk: Boolean,
+        cursors: Map<String, StructuredSearchCursor>, shouldContinue: () -> Boolean,
+        onBatch: (StructuredSearchBatch) -> Unit
+    ): StructuredSearchSummary {
+        if (!shouldContinue()) return StructuredSearchSummary(true, true)
+        val term = StructuredServerSearch.term(criteria)
+        val store = try { session().getStore("imap") } catch (_: Exception) {
+            return StructuredSearchSummary(false, true, listingFailed = true)
+        }
+        try {
+            try { store.connect(account.imapHost, account.imapUsername, account.password) }
+            catch (_: Exception) { return StructuredSearchSummary(false, true, listingFailed = true) }
+            if (!shouldContinue()) return StructuredSearchSummary(true, true)
+            val listing = try {
+                if (folders == null) structuredFolderListing(store, includeTrashJunk, shouldContinue)
+                else {
+                    val valid = folders.distinct().filter { it.isNotBlank() && it.length <= MailboxLimits.FOLDER_NAME }
+                    StructuredFolderListing(valid.take(MailboxLimits.FOLDERS),
+                        valid.size > MailboxLimits.FOLDERS || folders.distinct().size != valid.size)
+                }
+            } catch (_: Exception) {
+                return StructuredSearchSummary(false, true, listingFailed = true)
+            }
+            val names = listing.names
+            var partial = listing.incomplete || folders == null && names.isEmpty()
+            val visited = cursors.toMutableMap()
+            val cap = if (names.size == 1) UidPaging.MAX_SEARCH_HITS else StructuredServerSearch.MULTI_FOLDER_HITS
+            val visitStart = System.nanoTime()
+            var processed = 0
+            for (name in StructuredServerSearch.foldersForVisit(names, visited)) {
+                if (processed > 0 && (System.nanoTime() - visitStart) / 1_000_000L >= StructuredServerSearch.VISIT_BUDGET_MS) break
+                if (!shouldContinue()) return StructuredSearchSummary(true, true)
+                val previous = visited[name] ?: StructuredSearchCursor()
+                val batch = try {
+                    val folder = store.getFolder(name) as IMAPFolder
+                    folder.open(Folder.READ_ONLY)
+                    try {
+                        check(folder.mode == Folder.READ_ONLY &&
+                            (folder.fullName == name || folder.fullName.equals("INBOX", true) && name.equals("INBOX", true)))
+                        val validity = folder.uidValidity
+                        if (validity !in 1..UidPaging.MAX_UID) throw MailboxChanged()
+                        val stamp = observationBarrier()
+                        if (previous.validity > 0L && previous.validity != validity) {
+                            // Observe the new generation without borrowing the old UID boundary.
+                            // Cache commit can drop the old generation; user restarts to search the new one.
+                            val page = Page(emptyList(), folder.messageCount, null, validity, stamp, searchIncomplete = true)
+                            StructuredSearchBatch(name, page,
+                                StructuredSearchCursor(validity, done = true, round = previous.round + 1), true)
+                        } else structuredFolderPage(folder, stamp, criteria, term, previous, cap, shouldContinue)
+                            .copy(folder = name)
+                    } finally { runCatching { folder.close(false) } }
+                } catch (_: Exception) {
+                    if (!shouldContinue()) return StructuredSearchSummary(true, true)
+                    // Do not endlessly retry a failing folder or reuse a cursor in a different
+                    // generation. A fresh search can retry; this visit remains explicitly partial.
+                    StructuredSearchBatch(name, null, previous.copy(done = true, round = previous.round + 1), true)
+                }
+                if (!shouldContinue()) return StructuredSearchSummary(true, true)
+                visited[name] = batch.cursor
+                partial = partial || batch.partial
+                onBatch(batch)
+                processed++
+            }
+            // If a previously visited folder vanished on a later listing, coverage changed.
+            if (folders == null && cursors.keys.any { it !in names }) partial = true
+            return StructuredSearchSummary(names.any { visited[it]?.done != true }, partial,
+                excludedFolders = listing.excluded,
+                includedFolders = names.toSet().takeIf { !listing.incomplete && (folders != null || names.isNotEmpty()) })
+        } finally { runCatching { store.close() } }
+    }
+
+    private data class StructuredFolderListing(
+        val names: List<String>, val incomplete: Boolean, val excluded: Set<String> = emptySet()
+    )
+
+    private fun structuredFolderListing(store: javax.mail.Store, includeTrashJunk: Boolean,
+                                        shouldContinue: () -> Boolean): StructuredFolderListing {
+        val names = sortedSetOf<String>()
+        val excluded = sortedSetOf<String>()
+        var incomplete = false
+        for (folder in store.defaultFolder.list("*")) {
+            if (!shouldContinue()) return StructuredFolderListing(names.toList(), true, excluded)
+            if ((folder.type and Folder.HOLDS_MESSAGES) == 0) continue
+            val name = folder.fullName
+            if (name.isBlank() || name.length > MailboxLimits.FOLDER_NAME) { incomplete = true; continue }
+            if (!includeTrashJunk) {
+                val attrs = try { (folder as IMAPFolder).attributes.toList() }
+                catch (_: Exception) { incomplete = true; continue }
+                if (StructuredServerSearch.excludedFolder(name, attrs)) {
+                    if (excluded.size < MailboxLimits.FOLDERS) excluded.add(name) else incomplete = true
+                    continue
+                }
+            }
+            if (!names.add(name)) continue
+            if (names.size > MailboxLimits.FOLDERS) { names.remove(names.last()); incomplete = true }
+        }
+        return StructuredFolderListing(names.toList(), incomplete, excluded)
+    }
+
+    private fun structuredFolderPage(
+        folder: IMAPFolder, stamp: Long, criteria: SearchCriteria, term: SearchTerm?,
+        previous: StructuredSearchCursor, cap: Int, shouldContinue: () -> Boolean
+    ): StructuredSearchBatch {
+        fun active() { if (!shouldContinue()) throw java.util.concurrent.CancellationException() }
+        active()
+        val validity = folder.uidValidity
+        val count = folder.messageCount
+        // Scan a few sparse/empty native windows within this explicit page request, but
+        // never ask JavaMail to materialize a huge unbounded SEARCH response. Candidate cap
+        // is shared across windows; no automatic mailbox indexing or background continuation.
+        var next = previous.beforeUid
+        var exhausted = false
+        val selected = LinkedHashSet<Long>()
+        val started = System.nanoTime()
+        for (windowIndex in 0 until StructuredServerSearch.MAX_NATIVE_WINDOWS) {
+            active()
+            val range = StructuredServerSearch.window(folder.messageCount, next) { position ->
+                active()
+                folder.getUID(folder.getMessage(position))
+            }
+            if (range == null) { exhausted = true; next = null; break }
+            active()
+            val matches = folder.doCommand { ServerSearch.runScoped(it, term, range, cap - selected.size) } as ServerSearch.Result
+            check(matches.newest.all { selected.add(it) }) { "Search windows overlapped" }
+            next = StructuredServerSearch.nextBoundary(range, matches)
+            if (next == null) { exhausted = true; break }
+            if (selected.size >= cap ||
+                (System.nanoTime() - started) / 1_000_000L >= StructuredServerSearch.WINDOW_BUDGET_MS) break
+        }
+        val cursor = StructuredSearchCursor(validity, next, exhausted, previous.round + 1)
+        active()
+        val hits = if (selected.isEmpty()) emptyArray() else folder.getMessagesByUID(selected.toLongArray()).filterNotNull().toTypedArray()
+        // Filtered searches fetch BODYSTRUCTURE once via the bounded raw UID command below;
+        // unfiltered searches retain the existing metadata-only list indicator.
+        val classifyAttachments = criteria.attachment != SearchChoice.ANY
+        if (hits.isNotEmpty()) folder.fetch(hits, envelopeProfile(includeAttachmentIndicator = !classifyAttachments))
+        active()
+        val structureStates = mutableMapOf<Long, StructuredServerSearch.StructureObservation>()
+        var structureFailure = false
+        if (classifyAttachments) {
+            for (chunk in selected.toList().chunked(StructuredServerSearch.STRUCTURE_BATCH)) {
+                active()
+                // Once the server rejects/loses a structure request, remaining candidates stay
+                // unknown rather than opening content or repeatedly issuing a failing request.
+                if (structureFailure) break
+                try {
+                    @Suppress("UNCHECKED_CAST")
+                    val states = folder.doCommand { StructuredServerSearch.fetchStructures(it, chunk) }
+                        as Map<Long, StructuredServerSearch.StructureObservation>
+                    structureStates.putAll(states)
+                } catch (_: Exception) { structureFailure = true }
+            }
+        }
+        active()
+        val all = ArrayList<Envelope>()
+        val result = ArrayList<Envelope>()
+        var partial = structureFailure
+        val mapped = mutableSetOf<Long>()
+        for (message in hits) {
+            active()
+            val envelope = try { toEnvelope(folder, message, stamp, includeAttachmentIndicator = !classifyAttachments) }
+                catch (_: Exception) { partial = true; continue }
+            if (envelope.uid !in selected || !mapped.add(envelope.uid)) { partial = true; continue }
+            val structure = structureStates[envelope.uid]
+            val state = structure?.state ?: AttachmentState.UNKNOWN
+            val classified = envelope.copy(attachmentState = state,
+                hasAttachment = when (state) {
+                    AttachmentState.PRESENT -> true
+                    AttachmentState.ABSENT -> false
+                    AttachmentState.UNKNOWN -> structure?.legacyIndicator ?: envelope.hasAttachment
+                })
+            all.add(classified)
+            val matchesSender = if (criteria.from.isBlank()) StructuredServerSearch.Match.YES else try {
+                val from = message.from?.filterIsInstance<InternetAddress>().orEmpty()
+                val exactAddress = criteria.exactFromAddress() != null
+                if (from.any { criteria.matchesFrom(it.personal.orEmpty(), it.address.orEmpty()) })
+                    StructuredServerSearch.Match.YES
+                else if (from.isEmpty() || from.any { it.address.isNullOrBlank() && (exactAddress || it.personal.isNullOrBlank()) })
+                    StructuredServerSearch.Match.UNKNOWN
+                else StructuredServerSearch.Match.NO
+            } catch (_: Exception) { StructuredServerSearch.Match.UNKNOWN }
+            val dateFlags = StructuredServerSearch.dateAndFlags(criteria, classified.dateMillis, classified.seen, classified.flagged)
+            val attachment = StructuredServerSearch.attachmentMatch(criteria.attachment, state)
+            val checks = listOf(matchesSender, dateFlags, attachment)
+            if (StructuredServerSearch.Match.NO in checks) continue
+            if (StructuredServerSearch.Match.UNKNOWN in checks) { partial = true; continue }
+            result.add(classified)
+        }
+        if (mapped != selected) partial = true
+        check(folder.uidValidity == validity && folder.mode == Folder.READ_ONLY)
+        val page = Page(result.sortedByDescending { it.uid }, count, null, validity, stamp,
+            searchTruncated = !cursor.done, searchIncomplete = partial)
+        return StructuredSearchBatch(folder.fullName, page, cursor, partial,
+            page.copy(envelopes = all.sortedByDescending { it.uid }))
     }
 
     private fun toEnvelope(folder: IMAPFolder, m: Message, observation: Long,

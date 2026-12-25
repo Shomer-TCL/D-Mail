@@ -1,0 +1,176 @@
+package com.shomer.email
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.shomer.email.db.MailDb
+import com.shomer.email.mail.AttachmentState
+import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.MailAccount
+import com.shomer.email.security.AccountStore
+import com.shomer.email.ui.MessageListActivity
+import com.shomer.email.ui.StructuredSearchActivity
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Real native search views on the offline 240x320 emulator, using only synthetic cache data. */
+@RunWith(AndroidJUnit4::class)
+class StructuredSearchDeviceTest {
+    private val inst = InstrumentationRegistry.getInstrumentation()
+    private val ctx = inst.targetContext
+
+    private fun <T> ui(block: () -> T): T {
+        var value: T? = null
+        var failure: Throwable? = null
+        inst.runOnMainSync { try { value = block() } catch (t: Throwable) { failure = t } }
+        failure?.let { throw it }
+        @Suppress("UNCHECKED_CAST")
+        return value as T
+    }
+    private fun waitFor(label: String, predicate: () -> Boolean) {
+        repeat(80) { if (predicate()) return; Thread.sleep(150) }
+        fail("Timed out: $label")
+    }
+    private fun key(code: Int) { inst.sendKeyDownUpSync(code); inst.waitForIdleSync(); Thread.sleep(100) }
+    private fun views(root: View): Sequence<View> = sequence {
+        yield(root)
+        if (root is ViewGroup) for (i in 0 until root.childCount) yieldAll(views(root.getChildAt(i)))
+    }
+    private fun choose(activity: StructuredSearchActivity, index: Int) {
+        waitFor("native choice dialog") { ui { activity.activeChoiceDialog?.isShowing == true } }
+        val dialog = ui { activity.activeChoiceDialog!! }
+        ui { dialog.listView.requestFocus() }
+        key(KeyEvent.KEYCODE_DPAD_DOWN) // leave touch mode before setting the native selection
+        ui { dialog.listView.requestFocus(); dialog.listView.setSelection(index) }
+        inst.waitForIdleSync()
+        // Native ListView selection, then physical keypad Center. No offscreen
+        // accessibility lookup or simulated click on a hidden choice.
+        assertEquals(index, ui { dialog.listView.selectedItemPosition })
+        key(KeyEvent.KEYCODE_DPAD_CENTER)
+    }
+
+    @Test fun quickAndAdvancedSearchUsesExactScopeAndNeverChangesCachedMail() {
+        val id = "structured-fixture-${System.nanoTime()}"
+        val a = MailAccount("$id-a", "Synthetic A", "alpha@example.test", "unused",
+            "127.0.0.1", 1, true, "127.0.0.1", 1, true)
+        val b = MailAccount("$id-b", "Synthetic B", "beta@example.test", "unused",
+            "127.0.0.1", 1, true, "127.0.0.1", 1, true)
+        AccountStore.save(ctx, a)
+        AccountStore.save(ctx, b)
+        val db = MailDb.get(ctx)
+        fun add(account: MailAccount, folder: String, validity: Long, uid: Long, sender: String,
+                subject: String, seen: Boolean, attachment: AttachmentState, body: String? = null) {
+            val stamp = uid + 100
+            db.upsertEnvelope(account.id, folder, ImapService.Envelope(uid, sender.substringBefore("@"), sender,
+                subject, 1_700_000_000_000 + uid, seen, false, false, uidValidity = validity,
+                mailboxObservation = stamp, attachmentState = attachment))
+            if (body != null) db.saveBody(account.id, folder, uid, body, null, 0, "[]", validity)
+        }
+        add(a, "INBOX", 7, 1, "alice@example.test", "Search Alpha", false, AttachmentState.PRESENT, "Local needle")
+        add(a, "INBOX", 7, 2, "bob@example.test", "Other mail", false, AttachmentState.UNKNOWN)
+        add(a, "INBOX", 7, 3, "alice@example.test", "Already read", true, AttachmentState.ABSENT)
+        add(a, "Trash", 8, 1, "alice@example.test", "Search excluded trash", false, AttachmentState.PRESENT)
+        add(b, "Archive", 9, 1, "alice@example.test", "Search Beta", false, AttachmentState.PRESENT)
+        val inbox = inst.startActivitySync(Intent(ctx, MessageListActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, a.id)
+            .putExtra(MessageListActivity.EXTRA_FOLDER, "INBOX")) as MessageListActivity
+        var search: StructuredSearchActivity? = null
+        val monitor = inst.addMonitor(StructuredSearchActivity::class.java.name, null, false)
+        try {
+            waitFor("underlying inbox") { ui { inbox.hasWindowFocus() &&
+                (inbox.findViewById<RecyclerView>(R.id.messageList).adapter?.itemCount ?: 0) >= 3 } }
+            val inboxTitle = ui { inbox.findViewById<TextView>(R.id.listTitle).text.toString() }
+            ui { inbox.findViewById<Button>(R.id.moreButton).performClick() }
+            val label = ctx.getString(R.string.menu_search)
+            fun searchMenuNode() = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
+                ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == label }
+            waitFor("visible Search entry in inbox More menu") { searchMenuNode() != null }
+            val node = searchMenuNode()!!
+            assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
+                node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+            search = inst.waitForMonitorWithTimeout(monitor, 10_000) as? StructuredSearchActivity
+            val activity = search ?: error("Search activity not launched from Inbox")
+            val list = ui { activity.findViewById<RecyclerView>(R.id.structuredResults) }
+            fun count() = ui { list.adapter?.itemCount ?: 0 }
+            fun rowText(position: Int, id: Int): String {
+                ui { list.scrollToPosition(position) }
+                waitFor("native result row $position") { ui { list.findViewHolderForAdapterPosition(position) != null } }
+                return ui { list.findViewHolderForAdapterPosition(position)!!.itemView.findViewById<TextView>(id).text.toString() }
+            }
+            choose(activity, 1) // Unread, current Inbox.
+            waitFor("two unread cached Inbox results") { count() == 2 }
+            assertEquals(setOf("Search Alpha [attachment]", "Other mail"),
+                (0..1).map { rowText(it, R.id.structuredRowSubject) }.toSet())
+
+            ui { activity.findViewById<Button>(R.id.structuredEdit).performClick() }
+            waitFor("advanced form visible") { ui { activity.activeFormDialog?.isShowing == true } }
+            val form = ui { activity.activeFormDialog!! }
+            fun field(hint: Int, value: String) {
+                ui {
+                    val field = views(form.window!!.decorView).filterIsInstance<EditText>()
+                        .first { it.hint?.toString() == ctx.getString(hint) }
+                    field.setText(value)
+                }
+            }
+            field(R.string.structured_from, "alice@example.test")
+            field(R.string.structured_subject, "Search")
+            ui {
+                val scope = views(form.window!!.decorView).filterIsInstance<Button>()
+                    .first { it.text.toString() == ctx.getString(R.string.structured_current_fmt, "INBOX") }
+                scope.requestFocus()
+                scope.performClick()
+            }
+            choose(activity, 3) // All accounts.
+            choose(activity, 0) // Exclude Trash/Junk explicitly.
+            ui { form.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick() }
+            waitFor("two exact scoped matches in distinct accounts") {
+                count() == 2 && ui { activity.findViewById<TextView>(R.id.structuredTitle).text.toString() ==
+                    ctx.getString(R.string.structured_all_accounts) }
+            }
+            val subjects = (0..1).map { rowText(it, R.id.structuredRowSubject) }.toSet()
+            assertEquals(setOf("Search Alpha [attachment]", "Search Beta [attachment]"), subjects)
+            val origins = (0..1).map { rowText(it, R.id.structuredRowOrigin) }
+            assertTrue(origins.any { it.contains("alpha@example.test / INBOX") })
+            assertTrue(origins.any { it.contains("beta@example.test / Archive") })
+            assertTrue(origins.none { it.contains("Trash") })
+            val image = inst.uiAutomation.takeScreenshot()
+            if (image != null) try {
+                val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
+                File(dir, "structured-search.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            } finally { image.recycle() }
+
+            // Clear/reset restores current Inbox; attachment-only ignores unknown metadata.
+            ui { activity.findViewById<Button>(R.id.structuredClear).performClick() }
+            choose(activity, 4)
+            waitFor("only the known attachment matches") { count() == 1 }
+            assertEquals("Search Alpha [attachment]", rowText(0, R.id.structuredRowSubject))
+            assertFalse(db.message(a.id, "INBOX", 1, 7)!!.seen)
+            assertFalse(db.message(a.id, "INBOX", 2, 7)!!.bodyFetched)
+            assertEquals("Local needle", db.message(a.id, "INBOX", 1, 7)!!.bodyPlain)
+            assertFalse(db.message(b.id, "Archive", 1, 9)!!.seen)
+            assertFalse(db.message(a.id, "Trash", 1, 8)!!.seen)
+            key(KeyEvent.KEYCODE_BACK)
+            waitFor("Back returns to unchanged originating Inbox") { ui { inbox.hasWindowFocus() &&
+                inbox.findViewById<TextView>(R.id.listTitle).text.toString() == inboxTitle } }
+        } finally {
+            inst.removeMonitor(monitor)
+            ui { search?.finish(); inbox.finish() }
+            AccountStore.remove(ctx, a.id)
+            AccountStore.remove(ctx, b.id)
+            db.clearMailboxCache(a.id)
+            db.clearMailboxCache(b.id)
+        }
+    }
+}

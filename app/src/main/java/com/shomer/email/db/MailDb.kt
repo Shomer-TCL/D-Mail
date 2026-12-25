@@ -13,6 +13,16 @@ import com.shomer.email.mail.PendingTextBudget
 import com.shomer.email.mail.MailboxLimits
 import com.shomer.email.mail.BodyExtractor
 import com.shomer.email.mail.UidPaging
+import com.shomer.email.mail.AttachmentState
+import com.shomer.email.mail.SearchCriteria
+import com.shomer.email.mail.SearchOrigin
+import com.shomer.email.mail.cacheSql
+import com.shomer.email.mail.containsTerm
+import com.shomer.email.mail.matches
+import org.jsoup.Jsoup
+
+internal data class SearchCacheCursor(val uidValidity: Long, val dateMillis: Long, val uid: Long)
+internal data class SearchCachePage(val rows: List<MailDb.CachedMessage>, val next: SearchCacheCursor?, val incomplete: Boolean)
 
 /**
  * Offline message cache. Plain SQLite (no annotation processing) so the CI
@@ -25,7 +35,7 @@ import com.shomer.email.mail.UidPaging
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 7) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 8) {
 
     data class CachedMessage(
         val accountId: String,
@@ -55,7 +65,8 @@ class MailDb internal constructor(context: Context) :
         val bodyTooLarge: Boolean = false,
         val replied: Boolean = false,
         val forwarded: Boolean = false,
-        val listUnsubscribe: String? = null
+        val listUnsubscribe: String? = null,
+        val attachmentState: AttachmentState = AttachmentState.UNKNOWN
     ) {
         val hasReplyHeaders: Boolean get() =
             replyToAddresses != null && originalToAddresses != null && originalCcAddresses != null
@@ -121,6 +132,7 @@ class MailDb internal constructor(context: Context) :
         migratePendingV5(db)
         migrateResponsesV6(db)
         migrateUnsubscribeV7(db)
+        migrateStructuredSearchV8(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -165,6 +177,13 @@ class MailDb internal constructor(context: Context) :
         if (oldVersion < 5) migratePendingV5(db)
         if (oldVersion < 6) migrateResponsesV6(db)
         if (oldVersion < 7) migrateUnsubscribeV7(db)
+        if (oldVersion < 8) migrateStructuredSearchV8(db)
+    }
+
+    private fun migrateStructuredSearchV8(db: SQLiteDatabase) {
+        // The previous hasAttachment flag is a heuristic, not a proven MIME classification.
+        ensureColumn(db, "messages", "attachmentState", "INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_search ON messages(accountId,folder,uidValidity,dateMillis DESC,uid DESC)")
     }
 
     private fun migrateUnsubscribeV7(db: SQLiteDatabase) {
@@ -409,6 +428,9 @@ class MailDb internal constructor(context: Context) :
             put("replied", if (e.replied) 1 else 0)
             put("forwarded", if (e.forwarded) 1 else 0)
             put("hasAttachment", if (e.hasAttachment) 1 else 0)
+            // Ordinary envelope refreshes do not prove attachment absence. Preserve an earlier
+            // definitive classification for this UID/generation; new rows remain UNKNOWN.
+            if (e.attachmentState != AttachmentState.UNKNOWN) put("attachmentState", e.attachmentState.stored)
             put("uidValidity", e.uidValidity)
             MailboxLimits.optionalAddress(e.replyToAddresses)?.let { put("replyToAddresses", it) }
             MailboxLimits.optionalAddress(e.originalToAddresses)?.let { put("originalToAddresses", it) }
@@ -471,7 +493,9 @@ class MailDb internal constructor(context: Context) :
         "substr(fromName,1,${MailboxLimits.NAME}) AS fromName",
         "CASE WHEN length(fromEmail)>${MailboxLimits.ADDRESS} THEN '' ELSE fromEmail END AS fromEmail",
         "substr(subject,1,${MailboxLimits.SUBJECT}) AS subject",
-        "dateMillis", "seen", "flagged", "hasAttachment",
+        "dateMillis", "seen", "flagged",
+        "CASE attachmentState WHEN 1 THEN 1 WHEN 2 THEN 0 ELSE hasAttachment END AS hasAttachment",
+        "attachmentState",
         responseColumn("replied", 0), responseColumn("forwarded", 1),
         checkedThreadColumn("messageId"), checkedThreadColumn("inReplyTo"), checkedThreadColumn("refs"), "uidValidity")
 
@@ -527,6 +551,161 @@ class MailDb internal constructor(context: Context) :
     /** Offline search of the cached folder: sender, subject and any cached body. */
     fun search(accountId: String, folder: String, query: String): List<CachedMessage> =
         searchRows(accountId, folder, query).mapNotNull { message(accountId, folder, it.uid, it.uidValidity) }
+
+
+    /** Current-generation cache folders only; no message bodies or mail-server access. */
+    internal fun cachedSearchFolders(accountId: String): List<String> =
+        readableDatabase.rawQuery(
+            "SELECT folder FROM mailboxes WHERE accountId=? AND uidValidity>0 AND length(folder) BETWEEN 1 AND ? " +
+                "ORDER BY folder LIMIT ${MailboxLimits.FOLDERS}",
+            arrayOf(accountId, MailboxLimits.FOLDER_NAME.toString())
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+
+    // Include the current mailbox generation in the SQL itself, not just in a preceding query.
+    // A reset between the generation read and result read therefore cannot expose stale rows.
+    private val searchGeneration = "accountId=? AND folder=? AND uidValidity=? AND uid BETWEEN 1 AND ${UidPaging.MAX_UID}" +
+        " AND EXISTS(SELECT 1 FROM mailboxes m WHERE m.accountId=messages.accountId" +
+        " AND m.folder=messages.folder AND m.uidValidity=messages.uidValidity)"
+
+    /** Read exact verified server UIDs using the narrow list projection, never cached bodies. */
+    internal fun searchResultRows(accountId: String, folder: String, validity: Long,
+                                  uids: Collection<Long>): List<CachedMessage> {
+        if (validity <= 0) return emptyList()
+        val ids = uids.asSequence().filter { it in 1..UidPaging.MAX_UID }.distinct()
+            .take(UidPaging.MAX_SEARCH_HITS).toList()
+        if (ids.isEmpty()) return emptyList()
+        val args = listOf(accountId, folder, validity.toString()) + ids.map(Long::toString)
+        val where = "$searchGeneration AND uid IN (" + ids.joinToString(",") { "?" } + ")"
+        return readableDatabase.query("messages", listColumns, where, args.toTypedArray(), null, null,
+            "dateMillis DESC, uid DESC").use { c ->
+            buildList { while (c.moveToNext()) add(read(c, includeBody = false)) }
+        }
+    }
+
+    internal fun searchResultRow(origin: SearchOrigin): CachedMessage? =
+        searchResultRows(origin.accountId, origin.folder, origin.uidValidity, listOf(origin.uid)).singleOrNull()
+
+    /**
+     * Initial offline results and bounded continuation. Indexed flags, dates and identity plus
+     * escaped text predicates narrow the candidates; a bounded Unicode/HTML post-check handles
+     * terms that SQLite's ASCII-only LIKE cannot answer. No body leaves SQLite unless a text/body
+     * criterion needs an already-cached bounded body. The cursor tracks consumed candidates,
+     * including false positives, not the last matching row.
+     */
+    internal fun searchCached(accountId: String, folder: String, criteria: SearchCriteria,
+                              limit: Int = UidPaging.MAX_SEARCH_HITS,
+                              before: SearchCacheCursor? = null): SearchCachePage {
+        val generation = mailboxUidValidity(accountId, folder)
+        if (generation <= 0 || before != null && before.uidValidity != generation)
+            return SearchCachePage(emptyList(), null, true)
+        val filter = criteria.cacheSql()
+        val args = mutableListOf(accountId, folder, generation.toString()).apply { addAll(filter.args) }
+        val where = StringBuilder("$searchGeneration AND (${filter.where})")
+        if (before != null) {
+            where.append(" AND (dateMillis<? OR (dateMillis=? AND uid<?))")
+            args.add(before.dateMillis.toString())
+            args.add(before.dateMillis.toString())
+            args.add(before.uid.toString())
+        }
+        val cap = limit.coerceIn(1, UidPaging.MAX_SEARCH_HITS)
+        return readableDatabase.query("messages", searchColumns(criteria), where.toString(),
+            args.toTypedArray(), null, null, "dateMillis DESC, uid DESC",
+            (MAX_SEARCH_SCAN + 1).toString()).use { c ->
+            val rows = ArrayList<CachedMessage>(cap)
+            var last: SearchCacheCursor? = null
+            var scanned = 0
+            var uncertain = criteria.mayNeedRemoteEvidence
+            while (scanned < MAX_SEARCH_SCAN && rows.size < cap && c.moveToNext()) {
+                scanned++
+                val row = read(c, includeBody = false)
+                last = SearchCacheCursor(generation, row.dateMillis, row.uid)
+                when (cachedCriteriaMatch(row, c, criteria)) {
+                    true -> rows.add(row)
+                    null -> uncertain = true
+                    false -> Unit
+                }
+            }
+            val next = if (last != null && !c.isAfterLast && c.moveToNext()) last else null
+            SearchCachePage(rows, next, uncertain)
+        }
+    }
+
+    /**
+     * Re-evaluate a specific result against current metadata after a reader/flag operation.
+     * False is a definitive local contradiction; null means the old generation/row or some
+     * required evidence is unavailable locally (e.g. server body search matched an uncached body).
+     */
+    internal fun matchesCachedSearch(origin: SearchOrigin, criteria: SearchCriteria): Boolean? {
+        if (origin.uidValidity <= 0 || origin.uid !in 1..UidPaging.MAX_UID) return null
+        return readableDatabase.query("messages", searchColumns(criteria), "$searchGeneration AND uid=?",
+            arrayOf(origin.accountId, origin.folder, origin.uidValidity.toString(), origin.uid.toString()),
+            null, null, null, "1").use { c ->
+            if (c.moveToFirst()) cachedCriteriaMatch(read(c, includeBody = false), c, criteria) else null
+        }
+    }
+
+    private fun searchColumns(criteria: SearchCriteria): Array<String> {
+        val cols = mutableListOf<String>()
+        if (criteria.general.isNotBlank() || criteria.toCc.isNotBlank()) {
+            cols.add(checkedAddressColumn("originalToAddresses"))
+            cols.add(checkedAddressColumn("originalCcAddresses"))
+        }
+        if (criteria.hasBodySearch) {
+            val cap = BodyExtractor.MAX_BODY_BYTES
+            val available = "(bodyFetched<>0 AND length(CAST(COALESCE(bodyPlain,'') AS BLOB)) +" +
+                " length(CAST(COALESCE(bodyHtml,'') AS BLOB)) <= $cap)"
+            cols.add("CASE WHEN $available THEN bodyPlain ELSE NULL END AS bodyPlain")
+            cols.add("CASE WHEN $available THEN bodyHtml ELSE NULL END AS bodyHtml")
+        }
+        return listColumns + cols.toTypedArray()
+    }
+
+    private fun cachedCriteriaMatch(row: CachedMessage, c: Cursor, criteria: SearchCriteria): Boolean? {
+        if (!criteria.read.matches(row.seen) || !criteria.starred.matches(row.flagged)) return false
+        var uncertain = false
+        if (!criteria.matchesDate(row.dateMillis)) {
+            if (row.dateMillis == 0L) uncertain = true else return false
+        }
+        when (criteria.matchesAttachment(row.attachmentState)) {
+            false -> return false
+            null -> uncertain = true
+            true -> Unit
+        }
+
+        // A cached sender is the displayed From address, not necessarily every address
+        // in a multi-address From header. The server's exact check remains authoritative.
+        if (!criteria.matchesFrom(row.fromName, row.fromEmail)) uncertain = true
+        if (criteria.subject.isNotBlank() && !row.subject.containsTerm(criteria.subject.trim())) {
+            if (row.subject.length >= MailboxLimits.SUBJECT - 1) uncertain = true else return false
+        }
+
+        fun recipient(term: String): Boolean {
+            fun address(column: String): String? = c.getString(c.getColumnIndexOrThrow(column))
+                ?.takeUnless { it == MailboxLimits.HEADER_TOO_LARGE }
+            return address("originalToAddresses").containsTerm(term) || address("originalCcAddresses").containsTerm(term)
+        }
+
+        val htmlText by lazy {
+            if (!criteria.hasBodySearch) null
+            else c.getString(c.getColumnIndexOrThrow("bodyHtml"))?.let {
+                // Jsoup parses the cached string only, never a URL or a resource.
+                runCatching { Jsoup.parse(it).text() }.getOrNull()
+            }
+        }
+        fun body(term: String): Boolean =
+            c.getString(c.getColumnIndexOrThrow("bodyPlain")).containsTerm(term) || htmlText.containsTerm(term)
+
+        // Negative local text checks are not evidence against a verified server hit:
+        // recipient/body headers may be absent/truncated; body caches are optional and capped.
+        if (criteria.toCc.isNotBlank() && !recipient(criteria.toCc.trim())) uncertain = true
+        if (criteria.body.isNotBlank() && !body(criteria.body.trim())) uncertain = true
+        if (criteria.general.isNotBlank()) {
+            val term = criteria.general.trim()
+            if (!row.fromName.containsTerm(term) && !row.fromEmail.containsTerm(term) &&
+                !row.subject.containsTerm(term) && !recipient(term) && !body(term)) uncertain = true
+        }
+        return if (uncertain) null else true
+    }
 
     /** Exact narrow preview query for the newest pending notice; no cached body is read. */
     internal fun notificationPreview(accountId: String, validity: Long, uid: Long): Pair<String, String>? =
@@ -659,7 +838,8 @@ class MailDb internal constructor(context: Context) :
         replyToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("replyToAddresses")) else null,
         originalToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalToAddresses")) else null,
         originalCcAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalCcAddresses")) else null,
-        listUnsubscribe = if (includeBody) c.getString(c.getColumnIndexOrThrow("listUnsubscribe")) else null
+        listUnsubscribe = if (includeBody) c.getString(c.getColumnIndexOrThrow("listUnsubscribe")) else null,
+        attachmentState = AttachmentState.fromStorage(c.getInt(c.getColumnIndexOrThrow("attachmentState")))
     )
 
     // ---- Drafts and outbox ----
@@ -1128,6 +1308,7 @@ class MailDb internal constructor(context: Context) :
         internal const val MAX_CACHE_ROWS = 2400
         internal const val MAX_CACHE_BODIES = 96
         private const val MAX_ATTACHMENT_METADATA_BYTES = 64 * 1024
+        private const val MAX_SEARCH_SCAN = 400
 
         @Volatile private var instance: MailDb? = null
         fun get(context: Context): MailDb =

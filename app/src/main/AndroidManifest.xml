@@ -33,6 +33,8 @@
         <activity android:name=".ui.SetupActivity" android:exported="false"
             android:windowSoftInputMode="adjustResize" />
         <activity android:name=".ui.MessageListActivity" android:exported="false" />
+        <activity android:name=".ui.StructuredSearchActivity" android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
         <activity android:name=".ui.ReadActivity" android:exported="false" />
         <activity android:name=".ui.ComposeActivity" android:exported="false"
             android:windowSoftInputMode="adjustResize" />

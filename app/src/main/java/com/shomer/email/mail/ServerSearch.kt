@@ -13,11 +13,22 @@ import javax.mail.search.SearchTerm
 internal object ServerSearch {
     data class Result(val newest: LongArray, val truncated: Boolean)
 
-    fun run(protocol: IMAPProtocol, term: SearchTerm, cap: Int): Result {
-        val ascii = SearchSequence.isAscii(term)
+    fun run(protocol: IMAPProtocol, term: SearchTerm, cap: Int): Result =
+        runScoped(protocol, term, null, cap)
+
+    /** Bound the native command to one selected-mailbox UID interval. No client-side fallback. */
+    fun runScoped(protocol: IMAPProtocol, term: SearchTerm?, range: LongRange?, cap: Int): Result {
+        require(range == null || (!range.isEmpty() && range.first in 1..UidPaging.MAX_UID && range.last in range.first..UidPaging.MAX_UID))
+        require(term != null || range != null)
+        val ascii = term == null || SearchSequence.isAscii(term)
         val command = if (ascii || protocol.supportsUtf8()) "UID SEARCH" else "UID SEARCH CHARSET UTF-8"
         val charset = if (ascii) null else "UTF-8"
-        val args = SearchSequence(protocol).generateSequence(term, charset)
+        val args = com.sun.mail.iap.Argument()
+        if (range != null) {
+            args.writeAtom("UID")
+            args.writeAtom("${range.first}:${range.last}")
+        }
+        if (term != null) args.append(SearchSequence(protocol).generateSequence(term, charset))
         val responses: Array<Response?> = protocol.command(command, args)
         val completion = responses.lastOrNull() ?: throw ProtocolException("Missing IMAP search completion")
         // Dispatch EXISTS, EXPUNGE, BYE, etc. even when search fails. Never
@@ -27,7 +38,7 @@ internal object ServerSearch {
                 protocol.handleResult(completion)
                 throw ProtocolException("IMAP search did not complete")
             }
-            return collect(responses, cap)
+            return collect(responses, cap, range)
         } finally {
             protocol.notifyResponseHandlers(responses)
         }
@@ -46,7 +57,7 @@ internal object ServerSearch {
         finally { protocol.notifyResponseHandlers(responses) }
     }
 
-    internal fun collect(responses: Array<Response?>, cap: Int): Result {
+    internal fun collect(responses: Array<Response?>, cap: Int, range: LongRange? = null): Result {
         require(cap in 1..UidPaging.MAX_SEARCH_HITS)
         val completion = responses.lastOrNull()
         if (completion?.isTagged != true || !completion.isOK) throw ProtocolException("IMAP search did not complete")
@@ -62,7 +73,8 @@ internal object ServerSearch {
                 answer.skipSpaces()
                 if (answer.peekByte() == 0.toByte()) break
                 val uid = answer.readLong()
-                if (uid !in 1..UidPaging.MAX_UID) throw ProtocolException("Invalid IMAP search UID")
+                if (uid !in 1..UidPaging.MAX_UID || range != null && uid !in range)
+                    throw ProtocolException("Invalid IMAP search UID")
                 if (newest.add(uid) && newest.size > cap) {
                     newest.pollFirst()
                     truncated = true

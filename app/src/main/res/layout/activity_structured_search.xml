@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+    <TextView android:id="@+id/structuredTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:textSize="14sp" android:textStyle="bold"
+        android:singleLine="true" android:ellipsize="end" android:text="@string/structured_search" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+        <Button android:id="@+id/structuredEdit" style="@style/DMail.BarButton" android:layout_width="0dp"
+            android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/structured_edit" />
+        <Button android:id="@+id/structuredClear" style="@style/DMail.BarButton" android:layout_width="0dp"
+            android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/structured_clear" />
+    </LinearLayout>
+    <TextView android:id="@+id/structuredStatus" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="2dp" android:paddingBottom="2dp"
+        android:textSize="12sp" android:text="@string/structured_choose" />
+    <androidx.recyclerview.widget.RecyclerView android:id="@+id/structuredResults" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1" android:scrollbars="vertical" />
+    <Button android:id="@+id/structuredMore" style="@style/DMail.Button" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:text="@string/structured_load_more" android:visibility="gone" />
+</LinearLayout>

@@ -379,7 +379,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun searchDialog() {
         cancelOwnedRequests()
-        showInboxSearchDialog(this, searchQuery.orEmpty(), MAX_SEARCH_QUERY, ::runSearch)
+        startActivity(StructuredSearchActivity.intent(this, account.id, folder, searchQuery.orEmpty()))
     }
 
     private fun runSearch(q: String) {
