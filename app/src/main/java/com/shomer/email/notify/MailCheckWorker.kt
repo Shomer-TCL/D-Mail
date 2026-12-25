@@ -33,14 +33,15 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
         val hasMore = try {
             checkAccount(ctx, account)
         } catch (e: Exception) {
-            AccountRemoval.withCurrentAccount(ctx, account) {
-                if (enabled(ctx, account)) {
-                    Notifier.redactAfterCheckFailure(ctx, account)
-                    MailCheckStatus.failed(ctx, id, System.currentTimeMillis(),
-                        MailCheckStatus.exception(e))
-                }
-            }
-            false
+            val outcome = MailCheckStatus.exception(e)
+            val eligible = AccountRemoval.withCurrentAccount(ctx, account) {
+                if (!enabled(ctx, account)) return@withCurrentAccount false
+                Notifier.redactAfterCheckFailure(ctx, account)
+                MailCheckStatus.failed(ctx, id, System.currentTimeMillis(), outcome)
+                true
+            } == true
+            return if (MailNoticeRetry.shouldRetry(outcome, runAttemptCount, eligible && !isStopped))
+                Result.retry() else Result.success()
         }
         if (hasMore && enabled(ctx, account)) Notifier.enqueueAccountCheck(ctx, id, continuation = true)
         return Result.success()
@@ -69,4 +70,10 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
     }
 
     companion object { internal const val ACCOUNT_ID = "accountId" }
+}
+
+/** Retry transient network failures only, then let the ordinary periodic check take over. */
+internal object MailNoticeRetry {
+    fun shouldRetry(outcome: MailCheckStatus.Outcome, attempt: Int, eligible: Boolean): Boolean =
+        eligible && outcome == MailCheckStatus.Outcome.NETWORK && attempt in 0..1
 }

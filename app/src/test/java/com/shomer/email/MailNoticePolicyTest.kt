@@ -2,6 +2,8 @@ package com.shomer.email
 
 import com.shomer.email.mail.ConnectionFailure
 import com.shomer.email.notify.NotificationCatchUp
+import com.shomer.email.notify.MailCheckStatus
+import com.shomer.email.notify.MailNoticeRetry
 import java.net.SocketTimeoutException
 import javax.mail.AuthenticationFailedException
 import javax.mail.FolderNotFoundException
@@ -49,5 +51,26 @@ class MailNoticePolicyTest {
         assertEquals(ConnectionFailure.SIGN_IN, ConnectionFailure.from(AuthenticationFailedException()))
         assertEquals(ConnectionFailure.INBOX, ConnectionFailure.from(FolderNotFoundException()))
         assertEquals(ConnectionFailure.SERVER, ConnectionFailure.from(IllegalStateException()))
+    }
+
+    @Test fun onlyTwoRetriesForEligibleTransientNetworkFailures() {
+        val outcome = MailCheckStatus.exception(MessagingException("wrapped", SocketTimeoutException()))
+        assertEquals(MailCheckStatus.Outcome.NETWORK, outcome)
+        assertTrue(MailNoticeRetry.shouldRetry(outcome, 0, eligible = true))
+        assertTrue(MailNoticeRetry.shouldRetry(outcome, 1, eligible = true))
+        assertFalse(MailNoticeRetry.shouldRetry(outcome, 2, eligible = true))
+        assertFalse(MailNoticeRetry.shouldRetry(outcome, 100, eligible = true))
+        assertFalse(MailNoticeRetry.shouldRetry(outcome, -1, eligible = true))
+        assertFalse(MailNoticeRetry.shouldRetry(outcome, 0, eligible = false))
+    }
+
+    @Test fun noRetryForAnyOtherOutcomeIncludingMixedTlsOrSignInFailures() {
+        for (outcome in MailCheckStatus.Outcome.values().filterNot { it == MailCheckStatus.Outcome.NETWORK }) {
+            assertFalse(MailNoticeRetry.shouldRetry(outcome, 0, eligible = true))
+        }
+        val tls = SSLException("TLS").apply { initCause(SocketTimeoutException()) }
+        val auth = AuthenticationFailedException("sign in").apply { setNextException(SocketTimeoutException()) }
+        assertFalse(MailNoticeRetry.shouldRetry(MailCheckStatus.exception(tls), 0, eligible = true))
+        assertFalse(MailNoticeRetry.shouldRetry(MailCheckStatus.exception(auth), 0, eligible = true))
     }
 }

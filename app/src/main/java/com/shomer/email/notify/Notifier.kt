@@ -18,6 +18,7 @@ import com.shomer.email.security.AccountStore
 import java.util.concurrent.Executors
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -86,6 +87,7 @@ object Notifier {
         val work = OneTimeWorkRequestBuilder<MailNoticeBatchWorker>()
             .setInputData(workDataOf(MailNoticeBatchWorker.ACCOUNT_ID to id))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(accountWork(id),
             if (continuation) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP, work)
