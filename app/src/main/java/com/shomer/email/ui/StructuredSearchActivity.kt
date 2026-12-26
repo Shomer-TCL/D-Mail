@@ -2,6 +2,7 @@ package com.shomer.email.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
@@ -9,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -37,6 +39,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A search is a separate visit. Its rows own their exact source rather than
@@ -63,6 +66,19 @@ class StructuredSearchActivity : SoftKeyActivity() {
     private lateinit var status: TextView
     private lateinit var loadMore: Button
     private lateinit var edit: Button
+    private lateinit var clearButton: Button
+    private lateinit var selectButton: Button
+    private var selecting = false
+    private val selected = LinkedHashSet<SearchOrigin>()
+    private enum class SelectionKind { INDIVIDUAL, LOADED, SERVER_ALL, SERVER_ADJUSTED }
+    private var lastControlsMode: Boolean? = null
+    private var selectionKind = SelectionKind.INDIVIDUAL
+    private var selectionRevision = 0L
+    private var bulkBusy = false
+    private var bulkJob: Job? = null
+    private var bulkStop: AtomicBoolean? = null
+    internal var activeBulkDialog: AlertDialog? = null
+        private set
     private lateinit var baseScope: StructuredScope
     private var scope: StructuredScope? = null
     private var current: Session? = null
@@ -109,6 +125,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
         var localPartial = false
         var capped = false
         var firstFocusPending = true
+        val startedAt = SystemClock.elapsedRealtime()
+        var bulkSeedValid = true
     }
 
     override val okClicksOnRelease = true
@@ -136,17 +154,19 @@ class StructuredSearchActivity : SoftKeyActivity() {
         title = findViewById(R.id.structuredTitle)
         status = findViewById(R.id.structuredStatus)
         edit = findViewById(R.id.structuredEdit)
+        clearButton = findViewById(R.id.structuredClear)
+        selectButton = findViewById(R.id.structuredSelect)
         loadMore = findViewById(R.id.structuredMore)
         list = findViewById(R.id.structuredResults)
         list.layoutManager = LinearLayoutManager(this)
         list.viewTreeObserver.addOnGlobalFocusChangeListener { _, _ -> cancelOkActivation() }
         adapter = ResultsAdapter()
         list.adapter = adapter
-        edit.setOnClickListener { editSearch() }
-        findViewById<Button>(R.id.structuredClear).setOnClickListener { clear() }
+        edit.setOnClickListener { if (selecting) bulkMenu() else editSearch() }
+        clearButton.setOnClickListener { if (selecting) clearSelection() else clear() }
+        selectButton.setOnClickListener { toggleSelectMode() }
         loadMore.setOnClickListener { nextPage() }
-        setSoftKeys(getString(R.string.select_actions), { focusedRow()?.let(::actions) ?: editSearch() },
-            getString(R.string.structured_edit), { editSearch() })
+        updateSelectionControls()
         val restoredScope = savedInstanceState?.let(::restoreScope)
         val restoredCriteria = savedInstanceState?.let(::restoreCriteria)
         if (restoredScope != null && restoredCriteria != null) {
@@ -237,7 +257,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     private fun editSearch() {
-        if (mutating) return
+        if (mutating || bulkBusy || selecting) return
         val s = current
         if (s == null) showQuick() else advanced(s.criteria)
     }
@@ -287,7 +307,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     /** Searchable, native folder picker; if offline, use only already-known folder names. */
-    private fun pickFolder(account: MailAccount, chosen: (String) -> Unit) {
+    private fun pickFolder(account: MailAccount, titleOverride: String? = null, chosen: (String) -> Unit) {
         pickerJob?.cancel()
         val revision = ++pickerRevision
         val progress = AlertDialog.Builder(this).setMessage(R.string.folders_loading)
@@ -320,7 +340,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
             val h = (180 * resources.displayMetrics.density).toInt()
             column.addView(choices, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h))
             val dialog = AlertDialog.Builder(this@StructuredSearchActivity)
-                .setTitle(if (pair.second) R.string.structured_cached_folders else R.string.folders_title)
+                .setTitle(titleOverride?.let { if (pair.second) "$it — ${getString(R.string.structured_cached_folders)}" else it }
+                    ?: getString(if (pair.second) R.string.structured_cached_folders else R.string.folders_title))
                 .setView(column).setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
             filter.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -347,8 +368,9 @@ class StructuredSearchActivity : SoftKeyActivity() {
         }
 
     private fun begin(criteria: SearchCriteria, chosen: StructuredScope, restoring: Boolean = false) {
-        if (mutating) return
+        if (mutating || bulkBusy) return
         cancelSearch()
+        resetSelection(false)
         if (!restoring) requestedFocus = null
         val selectedAccounts = accounts().filter { chosen.type == SearchScope.ALL_ACCOUNTS || it.id == chosen.accountId }
         if (selectedAccounts.isEmpty()) { toast(R.string.account_store_unavailable); return }
@@ -372,8 +394,9 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     private fun clear() {
-        if (mutating) return
+        if (mutating || bulkBusy) return
         cancelSearch()
+        resetSelection(false)
         pickerJob?.cancel()
         ++pickerRevision
         requestedFocus = null
@@ -387,7 +410,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
 
     private fun nextPage() {
         val s = current ?: return
-        if (running || mutating) return
+        if (running || mutating || bulkBusy) return
         if (s.rows.size > visibleLimit) {
             visibleLimit = (visibleLimit + PAGE).coerceAtMost(MAX_RESULTS)
             render(s)
@@ -395,7 +418,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     private fun startRound(s: Session) {
-        if (current !== s || running || s.capped) return
+        if (current !== s || running || s.capped || bulkBusy) return
         running = true
         render(s)
         searchJob = lifecycleScope.launch {
@@ -514,8 +537,16 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     private fun dropOldGeneration(s: Session, box: Mailbox, validity: Long) {
-        s.rows.entries.removeAll { (origin, _) ->
+        val removed = s.rows.entries.removeAll { (origin, _) ->
             origin.accountId == box.accountId && origin.folder == box.folder && origin.uidValidity != validity
+        }
+        if (removed) s.bulkSeedValid = false
+        val staleSelection = selected.any { it.accountId == box.accountId && it.folder == box.folder && it.uidValidity != validity }
+        if (staleSelection) {
+            // A full server selection is an exact snapshot, not a mutable subset.
+            // A generation change invalidates it; require explicit reselection.
+            resetSelection(selecting)
+            toast(R.string.search_bulk_generation_changed)
         }
         val oldCursor = s.local[box]?.cursor
         if (oldCursor != null && oldCursor.uidValidity != validity) s.local[box] = CacheProgress(done = true)
@@ -537,10 +568,12 @@ class StructuredSearchActivity : SoftKeyActivity() {
         val hadListFocus = list.hasFocus()
         val oldPosition = (list.findFocus()?.let(list::findContainingViewHolder)?.bindingAdapterPosition ?: 0)
             .coerceAtLeast(0)
+        if (selecting && selectionKind in setOf(SelectionKind.INDIVIDUAL, SelectionKind.LOADED) &&
+            selected.retainAll(s.rows.keys)) ++selectionRevision
         val sorted = s.rows.values.sortedWith(compareByDescending<ResultRow> { it.message.dateMillis }
             .thenBy { it.origin.accountId }.thenBy { it.origin.folder }.thenByDescending { it.origin.uid })
         val shown = sorted.take(visibleLimit)
-        val changed = adapter.submit(shown)
+        val changed = adapter.submit(shown, selecting, selected)
         val remotePending = s.remote.values.any { it.pending }
         val remotePartial = s.remote.values.any { it.partial } || s.partialFolders.isNotEmpty()
         val localPending = s.local.values.any { !it.done }
@@ -554,7 +587,9 @@ class StructuredSearchActivity : SoftKeyActivity() {
             s.localPartial && s.remote.isEmpty() -> getString(R.string.structured_partial_fmt, shown.size, cachedOnly)
             else -> getString(R.string.structured_done_fmt, shown.size)
         }
-        loadMore.visibility = if (!running && (sorted.size > shown.size || !s.capped && (remotePending || remotePartial && localPending))) View.VISIBLE else View.GONE
+        if (selecting) status.text = status.text.toString() + "\n" + getString(R.string.search_bulk_selected_fmt, selected.size)
+        loadMore.visibility = if (!running && !bulkBusy && (sorted.size > shown.size || !s.capped && (remotePending || remotePartial && localPending))) View.VISIBLE else View.GONE
+        updateSelectionControls()
         val target = oldFocus?.let { adapter.positionOf(it) }?.takeIf { it >= 0 }
             ?: oldPosition.coerceAtMost(shown.lastIndex).takeIf { it >= 0 }
         if (changed && target != null && (hadListFocus || oldFocus != null || s.firstFocusPending)) {
@@ -572,6 +607,340 @@ class StructuredSearchActivity : SoftKeyActivity() {
         if (shown.isEmpty() && hadListFocus) edit.requestFocus()
     }
 
+    private fun updateSelectionControls() {
+        if (!::selectButton.isInitialized) return
+        selectButton.isEnabled = current != null && !bulkBusy && !mutating
+        edit.isEnabled = !bulkBusy && !mutating
+        clearButton.isEnabled = !bulkBusy && !mutating
+        if (lastControlsMode == selecting) return
+        lastControlsMode = selecting
+        edit.setText(if (selecting) R.string.select_actions else R.string.structured_edit)
+        clearButton.setText(if (selecting) R.string.search_bulk_clear else R.string.structured_clear)
+        selectButton.setText(if (selecting) R.string.search_bulk_done else R.string.search_bulk_select)
+        if (selecting) setSoftKeys(getString(R.string.select_actions), { bulkMenu() },
+            getString(R.string.search_bulk_done), { toggleSelectMode() })
+        else setSoftKeys(getString(R.string.select_actions), { focusedRow()?.let(::actions) ?: editSearch() },
+            getString(R.string.structured_edit), { editSearch() })
+    }
+
+    private fun resetSelection(mode: Boolean) {
+        selecting = mode
+        selected.clear()
+        selectionKind = SelectionKind.INDIVIDUAL
+        ++selectionRevision
+        cancelOkActivation()
+        updateSelectionControls()
+    }
+    private fun toggleSelectMode() {
+        val s = current ?: return
+        if (mutating || bulkBusy) return
+        resetSelection(!selecting)
+        render(s)
+    }
+    private fun clearSelection() {
+        if (bulkBusy || mutating) return
+        resetSelection(true)
+        current?.let(::render)
+    }
+    private fun toggleRow(row: ResultRow) {
+        val s = current ?: return
+        if (!selecting || bulkBusy || mutating || row.origin !in s.rows) return
+        if (!selected.remove(row.origin)) selected.add(row.origin)
+        selectionKind = if (selectionKind in setOf(SelectionKind.SERVER_ALL, SelectionKind.SERVER_ADJUSTED))
+            SelectionKind.SERVER_ADJUSTED else SelectionKind.INDIVIDUAL
+        ++selectionRevision
+        render(s)
+    }
+
+    private fun kindLabel(kind: SelectionKind) = getString(when (kind) {
+        SelectionKind.INDIVIDUAL -> R.string.search_bulk_individual
+        SelectionKind.LOADED -> R.string.search_bulk_loaded_scope
+        SelectionKind.SERVER_ALL -> R.string.search_bulk_server_scope
+        SelectionKind.SERVER_ADJUSTED -> R.string.search_bulk_server_adjusted
+    })
+
+    private fun bulkMenu() {
+        val s = current ?: return
+        if (!selecting || bulkBusy || mutating) return
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        actions.add(getString(R.string.search_bulk_all_loaded_fmt, s.rows.size) to {
+            if (current === s && selecting) {
+                selected.clear()
+                selected.addAll(s.rows.keys)
+                selectionKind = SelectionKind.LOADED
+                ++selectionRevision
+                render(s)
+            }
+        })
+        actions.add(getString(R.string.search_bulk_all_server) to { selectAllServer(s) })
+        actions.add(getString(R.string.search_bulk_clear) to { clearSelection() })
+        if (selected.isNotEmpty()) {
+            StructuredBulkMutation.Action.values().forEach { action ->
+                actions.add(actionLabel(action) to { prepareBulk(action) })
+            }
+        }
+        activeChoiceDialog = AlertDialog.Builder(this).setTitle(getString(R.string.search_bulk_selected_fmt, selected.size))
+            .setItems(actions.map { it.first }.toTypedArray()) { _, index ->
+                if (current === s && selecting && !bulkBusy && !mutating) actions[index].second()
+            }.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+    }
+
+    private fun actionLabel(action: StructuredBulkMutation.Action) = getString(when (action) {
+        StructuredBulkMutation.Action.MARK_READ -> R.string.action_mark_read
+        StructuredBulkMutation.Action.MARK_UNREAD -> R.string.action_mark_unread
+        StructuredBulkMutation.Action.STAR -> R.string.action_star
+        StructuredBulkMutation.Action.UNSTAR -> R.string.action_unstar
+        StructuredBulkMutation.Action.MOVE -> R.string.action_move
+        StructuredBulkMutation.Action.TRASH -> R.string.action_trash
+    })
+
+    private fun progressDialog(message: String, stop: AtomicBoolean): AlertDialog {
+        val dialog = AlertDialog.Builder(this).setMessage(message)
+            .setNegativeButton(R.string.search_bulk_stop, null)
+            .setCancelable(false).showWithSoftKeys()
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+            stop.set(true)
+            dialog.setMessage(getString(R.string.search_bulk_stopping))
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+        }
+        activeBulkDialog = dialog
+        return dialog
+    }
+
+    private fun bulkNotice(message: String) {
+        if (isFinishing || destroying || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        activeBulkDialog = AlertDialog.Builder(this).setMessage(message)
+            .setPositiveButton(android.R.string.ok, null).showWithSoftKeys()
+    }
+
+    private fun selectAllServer(s: Session) {
+        if (current !== s || !selecting || bulkBusy || mutating) return
+        if (running) { toast(R.string.search_bulk_wait_search); return }
+        val revision = selectionRevision
+        val folderScope = if (s.scope.type in setOf(SearchScope.CURRENT_FOLDER, SearchScope.SPECIFIC_FOLDER))
+            listOf(s.scope.folder) else null
+        val include = s.scope.includeTrashJunk || folderScope != null
+        // Only reuse exact verified origin/cursor coverage from this same fresh,
+        // unchanged search. Cached rows, capped or partial pages are never seeds.
+        val reusable = s.bulkSeedValid && !s.capped && s.partialFolders.isEmpty() &&
+            s.remote.values.none { it.partial } && SystemClock.elapsedRealtime() - s.startedAt <= 30_000L
+        val targets = s.accounts.map { account ->
+            val progress = s.remote[account.id]
+            val included = progress?.included
+            val seed = if (reusable && progress != null && progress.rounds > 0 && included != null)
+                StructuredBulkSeed(s.criteria, account, folderScope, include, progress.cursors,
+                    s.rows.values.filter { it.verified && it.origin.accountId == account.id }.map { it.origin }.toSet(),
+                    included, progress.excluded)
+            else null
+            StructuredBulkTarget(account, folderScope, include, seed)
+        }
+        val stop = AtomicBoolean(false)
+        bulkStop = stop
+        bulkBusy = true
+        render(s)
+        val dialog = progressDialog(getString(R.string.search_bulk_enumerating_fmt, 0), stop)
+        bulkJob = lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    remoteLane.withLock {
+                        val ctx = currentCoroutineContext()
+                        if (s.accounts.any { getAccount(it.id) != it }) StructuredBulkResult(StructuredBulkOutcome.PARTIAL)
+                        else StructuredBulkSearch.run(s.criteria, targets,
+                            { ctx.isActive && !stop.get() }, onProgress = { count ->
+                                runOnUiThread {
+                                    if (activeBulkDialog === dialog && !stop.get() && current === s)
+                                        dialog.setMessage(getString(R.string.search_bulk_enumerating_fmt, count))
+                                }
+                            }, fetch = StructuredBulkFetch { target, criteria, cursors, keepGoing, onBatch ->
+                                if (getAccount(target.account.id) != target.account)
+                                    StructuredSearchSummary(false, true, listingFailed = true)
+                                else ImapService(target.account).structuredSearch(criteria, target.folders, target.includeTrashJunk,
+                                    cursors, keepGoing, onBatch)
+                            })
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { StructuredBulkResult(StructuredBulkOutcome.PARTIAL) }
+            finally { bulkBusy = false; bulkStop = null; dialog.dismiss() }
+            if (current !== s || !selecting || revision != selectionRevision || destroying) { current?.let(::render); return@launch }
+            if (result.outcome == StructuredBulkOutcome.COMPLETE && !stop.get()) {
+                selected.clear()
+                selected.addAll(result.origins)
+                selectionKind = SelectionKind.SERVER_ALL
+                ++selectionRevision
+                render(s)
+                bulkNotice(getString(R.string.search_bulk_all_complete_fmt, selected.size, scopeLabel(s.scope)))
+            } else {
+                render(s)
+                bulkNotice(getString(when {
+                    stop.get() || result.outcome == StructuredBulkOutcome.CANCELLED -> R.string.search_bulk_all_cancelled
+                    result.outcome == StructuredBulkOutcome.LIMIT -> R.string.search_bulk_all_limit
+                    else -> R.string.search_bulk_all_partial
+                }))
+            }
+        }
+    }
+
+    private data class SelectionSnapshot(val session: Session, val origins: Set<SearchOrigin>,
+        val kind: SelectionKind, val revision: Long, val accounts: Map<String, MailAccount>)
+
+    private fun selectionSnapshot(): SelectionSnapshot? {
+        val s = current ?: return null
+        if (!selecting || selected.isEmpty() || bulkBusy || mutating) return null
+        val owners = s.accounts.filter { a -> selected.any { it.accountId == a.id } }.associateBy { it.id }
+        if (selected.any { it.accountId !in owners } || owners.values.any { getAccount(it.id) != it }) {
+            toast(R.string.mailbox_changed_refresh)
+            return null
+        }
+        return SelectionSnapshot(s, selected.toSet(), selectionKind, selectionRevision, owners)
+    }
+    private fun valid(snapshot: SelectionSnapshot) = current === snapshot.session && selecting &&
+        snapshot.revision == selectionRevision && selected == snapshot.origins &&
+        snapshot.accounts.values.all { getAccount(it.id) == it } && !isFinishing && !destroying
+
+    private fun prepareBulk(action: StructuredBulkMutation.Action) {
+        val snapshot = selectionSnapshot() ?: return
+        // Do not overlap a still-running search or a background Mark all read visit.
+        if (running) { toast(R.string.search_bulk_wait_search); return }
+        if (snapshot.origins.any { MailboxMarkRead.running(it.accountId, it.folder) }) { toast(R.string.search_bulk_busy); return }
+        when (action) {
+            StructuredBulkMutation.Action.MOVE -> chooseBulkDestination(snapshot, snapshot.accounts.values.toList(), 0, linkedMapOf())
+            StructuredBulkMutation.Action.TRASH -> resolveBulkTrash(snapshot)
+            else -> confirmBulk(snapshot, action, emptyMap())
+        }
+    }
+
+    private fun chooseBulkDestination(snapshot: SelectionSnapshot, accounts: List<MailAccount>, index: Int,
+                                      destinations: LinkedHashMap<String, String>) {
+        if (!valid(snapshot)) { toast(R.string.mailbox_changed_refresh); return }
+        if (index >= accounts.size) {
+            confirmBulk(snapshot, StructuredBulkMutation.Action.MOVE, destinations.toMap())
+            return
+        }
+        val account = accounts[index]
+        // Explicit chooser for every affected account, including when folder names coincide.
+        pickFolder(account, titleOverride = getString(R.string.search_bulk_destination_fmt, account.email)) { target ->
+            if (!valid(snapshot)) { toast(R.string.mailbox_changed_refresh); return@pickFolder }
+            destinations[account.id] = target
+            chooseBulkDestination(snapshot, accounts, index + 1, destinations)
+        }
+    }
+
+    private fun resolveBulkTrash(snapshot: SelectionSnapshot) {
+        val stop = AtomicBoolean(false)
+        bulkStop = stop
+        bulkBusy = true
+        render(snapshot.session)
+        val dialog = progressDialog(getString(R.string.search_bulk_finding_trash), stop)
+        bulkJob = lifecycleScope.launch {
+            val destinations = try {
+                withContext(Dispatchers.IO) { remoteLane.withLock {
+                    val ctx = currentCoroutineContext()
+                    val found = linkedMapOf<String, String>()
+                    for (account in snapshot.accounts.values) {
+                        if (!ctx.isActive || stop.get() || getAccount(account.id) != account) break
+                        val folder = runCatching { ImapService(account).findTrashFolder() }.getOrNull() ?: break
+                        found[account.id] = folder
+                    }
+                    found
+                } }
+            } finally { bulkBusy = false; bulkStop = null; dialog.dismiss() }
+            if (current !== snapshot.session || destroying) return@launch
+            render(snapshot.session)
+            if (stop.get()) return@launch
+            if (!valid(snapshot) || destinations.size != snapshot.accounts.size) {
+                bulkNotice(getString(R.string.search_bulk_trash_unavailable))
+                return@launch
+            }
+            confirmBulk(snapshot, StructuredBulkMutation.Action.TRASH, destinations)
+        }
+    }
+
+    private fun confirmBulk(snapshot: SelectionSnapshot, action: StructuredBulkMutation.Action, destinations: Map<String, String>) {
+        if (!valid(snapshot)) { toast(R.string.mailbox_changed_refresh); return }
+        if (action in setOf(StructuredBulkMutation.Action.MOVE, StructuredBulkMutation.Action.TRASH) &&
+            destinations.keys != snapshot.accounts.keys) { bulkNotice(getString(R.string.search_bulk_invalid_plan)); return }
+        val plan = runCatching { StructuredBulkMutation.plan(snapshot.origins, snapshot.accounts, action, destinations) }.getOrNull()
+        if (plan == null) { bulkNotice(getString(R.string.search_bulk_invalid_plan)); return }
+        val counts = snapshot.origins.groupingBy { it.accountId }.eachCount()
+        val ownerLines = snapshot.accounts.values.joinToString("\n") {
+            getString(R.string.search_bulk_account_count_fmt, it.email, counts.getValue(it.id))
+        }
+        val rows = destinations.entries.joinToString("\n") { (id, folder) ->
+            getString(R.string.search_bulk_destination_line_fmt, snapshot.accounts.getValue(id).email, folder)
+        }
+        val noops = snapshot.origins.count { origin -> destinations[origin.accountId]?.let { target ->
+            target == origin.folder || target.equals("INBOX", true) && origin.folder.equals("INBOX", true)
+        } == true }
+        val message = getString(R.string.search_bulk_confirm_fmt, snapshot.origins.size, kindLabel(snapshot.kind),
+            scopeLabel(snapshot.session.scope), snapshot.accounts.size) + "\n" + ownerLines +
+            (if (rows.isEmpty()) "" else "\n\n" + rows) +
+            (if (noops == 0) "" else "\n" + getString(R.string.search_bulk_noop_fmt, noops))
+        val dialog = AlertDialog.Builder(this).setTitle(actionLabel(action)).setMessage(message)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                if (!valid(snapshot) || running || bulkBusy || mutating) { toast(R.string.mailbox_changed_refresh) }
+                else executeBulk(snapshot, plan)
+            }.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+        activeBulkDialog = dialog
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.requestFocus()
+    }
+
+    private fun executeBulk(snapshot: SelectionSnapshot, plan: StructuredBulkMutation.Plan) {
+        val s = snapshot.session
+        val stop = AtomicBoolean(false)
+        bulkStop = stop
+        bulkBusy = true
+        s.bulkSeedValid = false
+        render(s)
+        val dialog = progressDialog(getString(R.string.search_bulk_applying_fmt, 0, snapshot.origins.size), stop)
+        val loaded = s.rows.values.filter { it.origin in snapshot.origins }
+        bulkJob = lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) { remoteLane.withLock {
+                    val ctx = currentCoroutineContext()
+                    val result = StructuredBulkMutation.run(this@StructuredSearchActivity, plan,
+                        shouldContinue = { !stop.get() && ctx.isActive }, onProgress = { progress ->
+                            runOnUiThread {
+                                if (current === s && activeBulkDialog === dialog && !stop.get())
+                                    dialog.setMessage(getString(R.string.search_bulk_applying_fmt, progress.confirmed.size, snapshot.origins.size))
+                            }
+                        })
+                    // Re-read only loaded rows whose precise mutations were confirmed.
+                    val refreshed = loaded.filter { it.origin in result.confirmed }.associate { old ->
+                        val fresh = exact(old)
+                        val match = if (fresh == null) false else db.matchesCachedSearch(old.origin, s.criteria)
+                        old.origin to if (fresh != null && match != false) old.copy(message = fresh) else null
+                    }
+                    result to refreshed
+                } }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { null }
+            finally { bulkBusy = false; bulkStop = null; dialog.dismiss() }
+            if (current !== s || destroying) return@launch
+            // No automatic repeat after an uncertain server acknowledgement; a fresh
+            // explicit selection is required. Keep previously confirmed effects visible.
+            result?.second?.forEach { (key, row) -> if (row == null) s.rows.remove(key) else s.rows[key] = row }
+            resetSelection(true)
+            // A move or changed flag may change the server result membership/new UID.
+            // Quarantine old paging cursors; Edit/re-run is the explicit fresh query.
+            s.remote.entries.forEach { it.setValue(it.value.copy(pending = false, partial = true)) }
+            render(s)
+            val outcome = result?.first
+            if (outcome == null) bulkNotice(getString(R.string.search_bulk_uncertain))
+            else {
+                val notConfirmed = snapshot.origins.size - outcome.confirmed.size - outcome.skipped.size
+                val summary = getString(R.string.search_bulk_finished_fmt, outcome.confirmed.size, outcome.skipped.size, notConfirmed)
+                bulkNotice(summary + "\n" + getString(when {
+                    outcome.complete || notConfirmed == 0 && outcome.stop == null -> R.string.search_bulk_refresh_after
+                    outcome.uncertain.isNotEmpty() -> R.string.search_bulk_uncertain
+                    outcome.stop == StructuredBulkMutation.Stop.BUSY -> R.string.search_bulk_busy_after
+                    outcome.stop == StructuredBulkMutation.Stop.CANCELLED -> R.string.search_bulk_cancelled_after
+                    else -> R.string.search_bulk_partial_after
+                }))
+            }
+        }
+    }
+
     private fun focusedRow(): ResultRow? {
         if (!::list.isInitialized || !::adapter.isInitialized) return null
         val holder = list.findFocus()?.let(list::findContainingViewHolder) as? ResultsAdapter.Holder ?: return null
@@ -586,6 +955,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
 
     /** Explicit reader actions can fetch content; search itself never does. */
     private fun open(row: ResultRow) {
+        if (selecting || bulkBusy) return
+        current?.bulkSeedValid = false
         if (exact(row) == null) { toast(R.string.mailbox_changed_refresh); reconcile(row.origin); return }
         requestedFocus = row.origin
         readerOrigin = row.origin
@@ -599,6 +970,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
 
     private fun reconcile(origin: SearchOrigin) {
         val s = current ?: return
+        s.bulkSeedValid = false
         reconcileJob?.cancel()
         val snapshot = listOfNotNull(s.rows[origin])
         reconcileJob = lifecycleScope.launch {
@@ -620,6 +992,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     private fun actions(row: ResultRow) {
+        if (selecting || bulkBusy) return
         val fresh = exact(row) ?: run { toast(R.string.mailbox_changed_refresh); reconcile(row.origin); return }
         val actual = row.copy(message = fresh)
         val title = row.message.subject.ifBlank { row.message.fromName }
@@ -665,14 +1038,17 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     private fun mutate(row: ResultRow, operation: (ImapService) -> Boolean, commit: () -> Unit) {
-        if (mutating || exact(row) == null) { toast(R.string.mailbox_changed_refresh); return }
+        if (MailboxMarkRead.running(row.origin.accountId, row.origin.folder)) { toast(R.string.search_bulk_busy); return }
+        if (mutating || bulkBusy || selecting || exact(row) == null) { toast(R.string.mailbox_changed_refresh); return }
         mutating = true
         val s = current
+        s?.bulkSeedValid = false
         actionJob = lifecycleScope.launch {
             val result = try {
                 withContext(Dispatchers.IO) {
                     remoteLane.withLock {
                         runCatching {
+                            if (MailboxMarkRead.running(row.origin.accountId, row.origin.folder)) throw IllegalStateException("Mailbox busy")
                             if (exact(row) == null) throw ImapService.MailboxChanged()
                             val ok = operation(service(row))
                             MailboxMutationCompletion.finish(ok) {
@@ -697,7 +1073,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
         mutate(row, { it.moveTo(this, row.origin.uid, destination) }) { deleteLocal(row) }
 
     private fun trash(row: ResultRow) {
-        if (mutating) return
+        if (mutating || bulkBusy || selecting) return
         val revision = ++actionRevision
         val s = current
         actionJob?.cancel()
@@ -715,6 +1091,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
     }
 
     private fun compose(row: ResultRow, which: Int) {
+        if (bulkBusy || selecting) return
         val s = current
         val revision = ++actionRevision
         actionJob?.cancel()
@@ -752,8 +1129,18 @@ class StructuredSearchActivity : SoftKeyActivity() {
         if (::db.isInitialized) (readerOrigin ?: requestedFocus)?.let(::reconcile)
     }
 
+    override fun onBackPressed() {
+        if (bulkBusy) { bulkStop?.set(true); return }
+        if (selecting) { resetSelection(false); current?.let(::render); return }
+        super.onBackPressed()
+    }
+
     override fun onDestroy() {
         destroying = true
+        bulkStop?.set(true)
+        bulkJob?.cancel()
+        activeBulkDialog?.dismiss()
+        activeBulkDialog = null
         cancelSearch()
         ++pickerRevision
         pickerJob?.cancel()
@@ -767,15 +1154,20 @@ class StructuredSearchActivity : SoftKeyActivity() {
 
     private inner class ResultsAdapter : RecyclerView.Adapter<ResultsAdapter.Holder>() {
         private var rows = emptyList<ResultRow>()
+        private var selectionMode = false
+        private var checkedRows = emptySet<SearchOrigin>()
         private val ids = mutableMapOf<SearchOrigin, Long>()
         private var nextId = 0L
         init { setHasStableIds(true) }
         fun rowAt(position: Int) = rows.getOrNull(position)
         fun positionOf(origin: SearchOrigin) = rows.indexOfFirst { it.origin == origin }
-        fun submit(next: List<ResultRow>): Boolean {
-            if (rows == next) return false
+        fun submit(next: List<ResultRow>, mode: Boolean = false, checked: Set<SearchOrigin> = emptySet()): Boolean {
+            val visibleChecked = if (mode) next.mapNotNull { it.origin.takeIf(checked::contains) }.toSet() else emptySet()
+            if (rows == next && selectionMode == mode && checkedRows == visibleChecked) return false
             cancelOkActivation()
             rows = next
+            selectionMode = mode
+            checkedRows = visibleChecked
             ids.keys.retainAll(next.map { it.origin }.toSet())
             notifyDataSetChanged()
             return true
@@ -784,6 +1176,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
         override fun getItemCount() = rows.size
         inner class Holder(v: View) : RecyclerView.ViewHolder(v) {
             var bound: SearchOrigin? = null
+            val check: CheckBox = v.findViewById(R.id.structuredRowCheck)
             val who: TextView = v.findViewById(R.id.structuredRowFrom)
             val subject: TextView = v.findViewById(R.id.structuredRowSubject)
             val origin: TextView = v.findViewById(R.id.structuredRowOrigin)
@@ -793,6 +1186,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val row = rows[position]
             holder.bound = row.origin
+            holder.check.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            holder.check.isChecked = row.origin in checkedRows
             val msg = row.message
             holder.who.text = (if (msg.seen) "" else "● ") + msg.fromName.ifBlank { msg.fromEmail } + if (msg.flagged) " ★" else ""
             holder.subject.text = msg.subject + if (msg.attachmentState == AttachmentState.PRESENT)
@@ -801,10 +1196,12 @@ class StructuredSearchActivity : SoftKeyActivity() {
                 if (row.verified) "" else getString(R.string.structured_cached_suffix)) + " · " +
                 MessageDateLabel.inbox(msg.dateMillis, System.currentTimeMillis(),
                     use24Hour = { android.text.format.DateFormat.is24HourFormat(this@StructuredSearchActivity) })
-            holder.itemView.contentDescription = listOf(holder.who.text, holder.subject.text, holder.origin.text).joinToString(". ")
+            holder.itemView.contentDescription = listOfNotNull(
+                if (selectionMode) getString(if (holder.check.isChecked) R.string.search_bulk_checked else R.string.search_bulk_unchecked) else null,
+                holder.who.text, holder.subject.text, holder.origin.text).joinToString(". ")
             fun boundRow() = rowAt(holder.bindingAdapterPosition)?.takeIf { it.origin == holder.bound }
-            holder.itemView.setOnClickListener { boundRow()?.let(::open) }
-            holder.itemView.setOnLongClickListener { boundRow()?.let(::actions); true }
+            holder.itemView.setOnClickListener { boundRow()?.let { if (selecting) toggleRow(it) else open(it) } }
+            holder.itemView.setOnLongClickListener { boundRow()?.let { if (selecting) bulkMenu() else actions(it) }; true }
         }
         override fun onViewRecycled(holder: Holder) { holder.bound = null; super.onViewRecycled(holder) }
     }

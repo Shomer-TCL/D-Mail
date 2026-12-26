@@ -64,13 +64,52 @@ class ComposeAttachmentPickerTest {
         assertNull(shadowOf(a).nextStartedActivity)
     }
 
-    private fun chooseSystem(a: ComposeActivity, attach: Button) {
+    @Test fun galleryAndAppChoicesAreDistinctAndCancellationLeavesDraft() = withCompose { a ->
+        val attach = a.findViewById<Button>(R.id.attachButton)
+        if (!FlavorConfig.ATTACHMENTS) {
+            assertEquals(View.GONE, attach.visibility)
+            return@withCompose
+        }
+        val body = a.findViewById<EditText>(R.id.composeBody)
+        body.setText("Keep this draft")
+        var gallery = 0
+        var app: Intent? = null
+        a.launchGalleryAttachmentPicker = { mime -> assertEquals("image/*", mime); gallery++ }
+        a.launchAppAttachmentPicker = { app = it }
+        choose(a, attach, 1)
+        assertEquals(1, gallery)
+        assertNull(app)
+        choose(a, attach, 2)
+        val chooser = checkNotNull(app)
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        @Suppress("DEPRECATION")
+        val underlying = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_GET_CONTENT, underlying.action)
+        assertEquals("*/*", underlying.type)
+        assertTrue(underlying.hasCategory(Intent.CATEGORY_OPENABLE))
+        assertTrue(underlying.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
+        attach.performClick()
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick()
+        assertEquals("Keep this draft", body.text.toString())
+        a.launchGalleryAttachmentPicker = { throw ActivityNotFoundException() }
+        ShadowToast.reset()
+        choose(a, attach, 1)
+        assertEquals(a.getString(R.string.compose_gallery_picker_failed), ShadowToast.getTextOfLatestToast())
+        assertFalse(a.isFinishing)
+        assertEquals("Keep this draft", body.text.toString())
+    }
+
+    private fun chooseSystem(a: ComposeActivity, attach: Button) = choose(a, attach, 0)
+
+    private fun choose(a: ComposeActivity, attach: Button, choice: Int) {
         attach.performClick()
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         val list = dialog.listView
-        assertEquals(a.getString(R.string.attach_source_system), list.adapter.getItem(0).toString())
-        assertEquals(a.getString(R.string.attach_source_apps), list.adapter.getItem(1).toString())
-        assertTrue(list.performItemClick(list.adapter.getView(0, null, list), 0, list.adapter.getItemId(0)))
+        assertEquals(3, list.adapter.count)
+        assertEquals(a.getString(R.string.attach_source_file_manager), list.adapter.getItem(0).toString())
+        assertEquals(a.getString(R.string.attach_source_gallery), list.adapter.getItem(1).toString())
+        assertEquals(a.getString(R.string.attach_source_choose_app), list.adapter.getItem(2).toString())
+        assertTrue(list.performItemClick(list.adapter.getView(choice, null, list), choice, list.adapter.getItemId(choice)))
     }
 
     private fun withCompose(run: (ComposeActivity) -> Unit) {

@@ -35,7 +35,7 @@ internal data class SearchCachePage(val rows: List<MailDb.CachedMessage>, val ne
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 8) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 9) {
 
     data class CachedMessage(
         val accountId: String,
@@ -96,7 +96,9 @@ class MailDb internal constructor(context: Context) :
         val serverUidValidity: Long = 0,
         val smtpRoute: String = "",
         val tooLarge: Boolean = false,
-        val responseOrigin: String = ""
+        val responseOrigin: String = "",
+        /** Local editor boundary only; body contains the complete unchanged MIME text. */
+        val replyQuoteOffset: Int = -1
     )
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -133,6 +135,7 @@ class MailDb internal constructor(context: Context) :
         migrateResponsesV6(db)
         migrateUnsubscribeV7(db)
         migrateStructuredSearchV8(db)
+        migrateReplyQuoteV9(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -178,6 +181,11 @@ class MailDb internal constructor(context: Context) :
         if (oldVersion < 6) migrateResponsesV6(db)
         if (oldVersion < 7) migrateUnsubscribeV7(db)
         if (oldVersion < 8) migrateStructuredSearchV8(db)
+        if (oldVersion < 9) migrateReplyQuoteV9(db)
+    }
+
+    private fun migrateReplyQuoteV9(db: SQLiteDatabase) {
+        for (table in listOf("drafts", "outbox")) ensureColumn(db, table, "replyQuoteOffset", "INTEGER NOT NULL DEFAULT -1")
     }
 
     private fun migrateStructuredSearchV8(db: SQLiteDatabase) {
@@ -781,10 +789,11 @@ class MailDb internal constructor(context: Context) :
         )
     }
 
-    fun unreadCount(accountId: String, folder: String = "INBOX"): Int {
+    fun unreadCount(accountId: String, folder: String = "INBOX", cutoff: Long? = null): Int {
+        val extra = if (cutoff == null) "" else " AND dateMillis>=? AND dateMillis>0"
         readableDatabase.rawQuery(
-            "SELECT COUNT(*) FROM messages WHERE accountId=? AND folder=? AND seen=0",
-            arrayOf(accountId, folder)
+            "SELECT COUNT(*) FROM messages WHERE accountId=? AND folder=? AND seen=0" + extra,
+            if (cutoff == null) arrayOf(accountId, folder) else arrayOf(accountId, folder, cutoff.toString())
         ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
     }
 
@@ -878,6 +887,7 @@ class MailDb internal constructor(context: Context) :
         put("updatedMillis", p.updatedMillis)
         put("smtpRoute", p.smtpRoute)
         put("responseOrigin", p.responseOrigin)
+        put("replyQuoteOffset", p.replyQuoteOffset)
     }
 
     private val pendingText = listOf("toAddr", "cc", "subject", "body", "inReplyTo", "refs", "files")
@@ -886,7 +896,7 @@ class MailDb internal constructor(context: Context) :
         "${pendingSize(pendingText.filterNot { it == "body" || it == "files" })} > ${PendingTextBudget.MAX_HEADER_BYTES} OR " +
         "${pendingSize(listOf("files"))} > ${PendingTextBudget.MAX_FILE_METADATA_BYTES})"
     private val pendingColumns = arrayOf("id","accountId","serverUid","serverFolder","serverUidValidity",
-        "attempts","lastError","updatedMillis","smtpRoute","CASE WHEN length(responseOrigin)<=8192 THEN responseOrigin ELSE '' END AS responseOrigin","$oversizedPending AS tooLarge") +
+        "attempts","lastError","updatedMillis","smtpRoute","CASE WHEN length(responseOrigin)<=8192 THEN responseOrigin ELSE '' END AS responseOrigin","$oversizedPending AS tooLarge", "replyQuoteOffset") +
         pendingText.map { "CASE WHEN $oversizedPending THEN ${if (it == "files") "'[]'" else "''"} ELSE $it END AS $it" }
 
     private fun readPending(c: Cursor) = Pending(
@@ -907,7 +917,8 @@ class MailDb internal constructor(context: Context) :
         serverUidValidity = c.getLong(c.getColumnIndexOrThrow("serverUidValidity")),
         smtpRoute = c.getString(c.getColumnIndexOrThrow("smtpRoute")),
         responseOrigin = c.getString(c.getColumnIndexOrThrow("responseOrigin")),
-        tooLarge = c.getInt(c.getColumnIndexOrThrow("tooLarge")) != 0
+        tooLarge = c.getInt(c.getColumnIndexOrThrow("tooLarge")) != 0,
+        replyQuoteOffset = c.getInt(c.getColumnIndexOrThrow("replyQuoteOffset"))
     )
 
     /** Insert (id == 0) or update; returns the row id. table = "drafts" | "outbox". */

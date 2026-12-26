@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailboxMutationCompletion
+import com.shomer.email.mail.MailboxMarkRead
 import com.shomer.email.mail.OlderMailboxPage
 import com.shomer.email.mail.OutboxState
 import com.shomer.email.mail.PendingMail
@@ -131,15 +132,9 @@ class MessageListActivity : SoftKeyActivity() {
     private fun currentTarget() = FolderTarget(folder, db.mailboxUidValidity(account.id, folder))
     private fun service(target: FolderTarget) = ImapService(account, target.folder, target.validity)
 
-    private class PartialMarkRead : Exception()
     private class MailboxChangeNeedsRefresh : Exception()
 
     private fun actionError(error: Throwable? = null) {
-        if (error is PartialMarkRead) {
-            renderCache(focusFirst = false)
-            Toast.makeText(this, R.string.mailbox_mark_read_partial, Toast.LENGTH_LONG).show()
-            return
-        }
         if (error is com.shomer.email.mail.LegacyMove.Interrupted) {
             LegacyMoveNotice.show(this, error.state)
             return
@@ -265,6 +260,17 @@ class MessageListActivity : SoftKeyActivity() {
             }
         }
         if (selected != null) selectionSoftKeys()
+        lifecycleScope.launch {
+            var completed = MailboxMarkRead.states.value.values.filterNot { it.running }.map { it.token }.toSet()
+            MailboxMarkRead.states.collect { states ->
+                val next = states.values.filterNot { it.running }.map { it.token }.toSet()
+                val current = states[MailboxMarkRead.Key(account.id, folder)]
+                val changed = current != null && !current.running && current.token !in completed
+                completed = next
+                if (changed && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing)
+                    renderCache(focusFirst = false)
+            }
+        }
     }
 
     override fun onResume() {
@@ -1454,7 +1460,13 @@ class MessageListActivity : SoftKeyActivity() {
         entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })
         entries.add(getString(R.string.sent_copy_menu) to { showSentCopyStatus() })
         entries.add(getString(R.string.draft_sync_menu) to { PendingMail.showDraftSyncStatus(this, account.id) })
-        entries.add(getString(R.string.menu_mark_all_read) to { markAllRead() })
+        val markProgress = MailboxMarkRead.status(account.id, folder)
+        if (markProgress?.running == true) {
+            entries.add(getString(R.string.mark_read_background_running, markProgress.verified) to { showMarkReadProgress() })
+        } else {
+            entries.add(getString(R.string.menu_mark_all_read) to { markAllRead() })
+            if (markProgress != null) entries.add(getString(R.string.mark_read_background_result) to { showMarkReadProgress() })
+        }
         entries.add(
             getString(if (Settings.threaded(this)) R.string.menu_threads_off else R.string.menu_threads_on) to {
                 Settings.setThreaded(this, !Settings.threaded(this))
@@ -1652,7 +1664,7 @@ class MessageListActivity : SoftKeyActivity() {
         onSuccess: (String) -> Unit, action: (ImapService) -> Boolean
     ) {
         if (source.validity <= 0L || source != currentTarget()) { actionError(ImapService.MailboxChanged()); return }
-        if (mutating) {
+        if (mutating || MailboxMarkRead.running(account.id, source.folder)) {
             Toast.makeText(this, R.string.mailbox_change_busy, Toast.LENGTH_SHORT).show()
             return
         }
@@ -1688,34 +1700,44 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
+    private fun showMarkReadProgress() {
+        val progress = MailboxMarkRead.status(account.id, folder) ?: return
+        val message = when {
+            progress.running && progress.stopRequested -> getString(R.string.mark_read_background_stopping)
+            progress.running -> getString(R.string.mark_read_background_running, progress.verified)
+            progress.complete -> getString(R.string.mark_read_background_done, folder, progress.verified)
+            else -> getString(R.string.mark_read_background_partial, folder, progress.verified)
+        }
+        val builder = AlertDialog.Builder(this).setTitle(R.string.menu_mark_all_read)
+            .setMessage(message).setPositiveButton(android.R.string.ok, null)
+        if (progress.running && !progress.stopRequested)
+            builder.setNeutralButton(R.string.mark_read_background_stop) { _, _ ->
+                // Do not stop a replacement operation admitted since the dialog opened.
+                MailboxMarkRead.stop(progress.key.accountId, progress.key.folder, progress.token)
+            }
+        builder.showWithSoftKeys()
+    }
+
     private fun markAllRead() {
         cancelOwnedRequests()
         val source = currentTarget()
         val visit = folderVisit
+        val activeAccount = account
+        if (MailboxMarkRead.running(activeAccount.id, source.folder)) { showMarkReadProgress(); return }
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.menu_mark_all_read)
-            .setMessage(getString(R.string.mailbox_confirm_mark_all, source.folder, account.email))
+            .setMessage(getString(R.string.mailbox_confirm_mark_all, source.folder, activeAccount.email))
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.menu_mark_all_read) { _, _ ->
-                if (visit != folderVisit || source != currentTarget()) {
+                if (visit != folderVisit || source != currentTarget() || activeAccount != account || source.validity <= 0) {
                     actionError(ImapService.MailboxChanged())
                     return@setPositiveButton
                 }
-                val activeAccount = account
-                applyAction(source, done = R.string.mark_all_read_done, onSuccess = { _ -> }) { svc ->
-                    val batch = svc.markAllSeen { withMutationOwner(source, activeAccount) {} }
-                    val reconciled = MailboxMutationCompletion.reconcile {
-                        withMutationOwner(source, activeAccount) {
-                            db.applyConfirmedSeen(activeAccount.id, source.folder, batch.confirmed, source.validity)
-                            if (source.folder.equals("INBOX", true) && batch.confirmed.isNotEmpty()) {
-                                Notifier.reconcileKnownMailboxChanges(this, activeAccount.id, source.validity, batch.confirmed)
-                            }
-                        }
-                    }
-                    if (!batch.complete) throw PartialMarkRead()
-                    if (!reconciled) throw MailboxChangeNeedsRefresh()
-                    true
+                if (mutating || !MailboxMarkRead.start(applicationContext, activeAccount, source.folder, source.validity)) {
+                    Toast.makeText(this, R.string.mailbox_change_busy, Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
                 }
+                Toast.makeText(this, R.string.mark_read_background_started, Toast.LENGTH_LONG).show()
             }.showWithSoftKeys()
         dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
             isFocusableInTouchMode = true

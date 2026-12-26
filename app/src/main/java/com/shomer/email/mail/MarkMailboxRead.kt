@@ -11,12 +11,14 @@ internal object MarkMailboxRead {
         unread: (LongRange) -> Set<Long>,
         mark: (Set<Long>) -> Unit,
         verify: (Set<Long>) -> Set<Long>,
-        shouldContinue: () -> Boolean
+        shouldContinue: () -> Boolean,
+        onVerified: ((Set<Long>) -> Unit)? = null
     ): ImapService.SeenBatch {
         val confirmed = LinkedHashSet<Long>()
         var through = ceiling
         try {
-            repeat(MAX_WINDOWS) {
+            var windows = 0
+            while (onVerified != null || windows++ < MAX_WINDOWS) {
                 if (through == 0L) return ImapService.SeenBatch(confirmed, complete = true)
                 if (!shouldContinue()) return ImapService.SeenBatch(confirmed, complete = false)
                 val range = window(through) ?: return ImapService.SeenBatch(confirmed, complete = true)
@@ -30,7 +32,9 @@ internal object MarkMailboxRead {
                     val changed = runCatching { mark(candidates) }
                     val seen = verify(candidates)
                     check(seen.all { it in candidates })
-                    confirmed.addAll(seen)
+                    // Stream each bounded verified batch to the process-owned local commit.
+                    // Legacy callers keep the previous capped, materialized receipt.
+                    if (onVerified == null) confirmed.addAll(seen) else if (seen.isNotEmpty()) onVerified(seen)
                     if (changed.isFailure || seen != candidates)
                         return ImapService.SeenBatch(confirmed, complete = false)
                 }

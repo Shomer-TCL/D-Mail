@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reply_quote_previous">Previous message (read-only)</string>
+    <string name="reply_quote_ambiguous">Original quote (read-only)</string>
+    <string name="reply_quote_more">Load more</string>
+    <string name="reply_quote_edit">Edit quoted text</string>
+    <string name="reply_quote_done">Done editing quoted text</string>
+    <string name="reply_quote_editor_hint">Full quoted text</string>
+    <string name="reply_quote_preview_shortened">… Preview shortened. Edit quoted text to see all.</string>
+    <string name="reply_quote_older_fmt">Older message %1$d</string>
+    <string name="attach_source_file_manager">File manager</string>
+    <string name="attach_source_gallery">Gallery</string>
+    <string name="attach_source_choose_app">Choose an app</string>
+    <string name="compose_gallery_picker_failed">No image picker is available.</string>
+</resources>

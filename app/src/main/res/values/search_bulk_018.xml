@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="search_bulk_select">Select</string>
+    <string name="search_bulk_done">Done</string>
+    <string name="search_bulk_clear">Clear sel.</string>
+    <string name="search_bulk_checked">Selected</string>
+    <string name="search_bulk_unchecked">Not selected</string>
+    <string name="search_bulk_selected_fmt">%1$d selected</string>
+    <string name="search_bulk_all_loaded_fmt">Select all loaded (%1$d)</string>
+    <string name="search_bulk_all_server">Select all matching server mail</string>
+    <string name="search_bulk_individual">Selected messages</string>
+    <string name="search_bulk_loaded_scope">All loaded results</string>
+    <string name="search_bulk_server_scope">All matching server results</string>
+    <string name="search_bulk_server_adjusted">Adjusted server selection</string>
+    <string name="search_bulk_stop">Stop</string>
+    <string name="search_bulk_stopping">Stopping after current batch…</string>
+    <string name="search_bulk_wait_search">Wait for the current search to finish.</string>
+    <string name="search_bulk_enumerating_fmt">Checking every matching server message… %1$d found so far.</string>
+    <string name="search_bulk_all_complete_fmt">Verified %1$d matching server messages. Scope: %2$s. No messages changed.</string>
+    <string name="search_bulk_all_cancelled">Cancelled. Previous selection kept. No messages changed.</string>
+    <string name="search_bulk_all_limit">This search exceeds the safe enumeration limit. Refine the filters or select loaded results explicitly. Previous selection kept.</string>
+    <string name="search_bulk_all_partial">Could not verify every server match (offline, incomplete, or mailbox changed). Previous selection kept. Select loaded results explicitly if appropriate.</string>
+    <string name="search_bulk_generation_changed">Mailbox generation changed. Selection cleared; select again.</string>
+    <string name="search_bulk_busy">Mark all read is running in an affected folder. Try again when it finishes.</string>
+    <string name="search_bulk_destination_fmt">Move destination: %1$s</string>
+    <string name="search_bulk_destination_line_fmt">%1$s → %2$s</string>
+    <string name="search_bulk_finding_trash">Checking Trash folders for every affected account…</string>
+    <string name="search_bulk_trash_unavailable">Trash could not be verified for every account. No changes made.</string>
+    <string name="search_bulk_invalid_plan">Could not verify the selected messages and destinations. No changes made.</string>
+    <string name="search_bulk_confirm_fmt">Apply to %1$d messages?\n%2$s\nScope: %3$s\nAccounts: %4$d</string>
+    <string name="search_bulk_noop_fmt">%1$d already in destination; skip without changes.</string>
+    <string name="search_bulk_applying_fmt">Updating mail… %1$d of %2$d confirmed.</string>
+    <string name="search_bulk_finished_fmt">%1$d confirmed; %2$d skipped; %3$d not confirmed.</string>
+    <string name="search_bulk_refresh_after">Selection cleared. Run the search again to refresh results.</string>
+    <string name="search_bulk_partial_after">Operation stopped before all messages were confirmed. Selection cleared. Refresh before retrying.</string>
+    <string name="search_bulk_cancelled_after">Stopped at a batch boundary. Selection cleared. Refresh before retrying.</string>
+    <string name="search_bulk_busy_after">An affected folder is busy with Mark all read. Selection cleared. Refresh before retrying.</string>
+    <string name="search_bulk_uncertain">Some server changes may already have occurred. Selection cleared. Refresh the source and destination before retrying; no automatic resend.</string>
+    <string name="search_bulk_account_count_fmt">%1$s: %2$d</string>
+</resources>

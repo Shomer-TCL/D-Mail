@@ -48,6 +48,29 @@
             android:gravity="top"
             android:minLines="8" />
 
+        <LinearLayout android:id="@+id/replyQuotePanel"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:visibility="gone">
+            <TextView android:id="@+id/replyQuoteTitle"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:textAppearance="?attr/textAppearanceTitleSmall"
+                android:text="@string/reply_quote_previous" />
+            <TextView android:id="@+id/replyQuotePreview"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:padding="6dp" android:textSize="14sp"
+                android:focusable="false" android:textIsSelectable="false" />
+            <Button android:id="@+id/replyQuoteMore" style="@style/DMail.Button"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/reply_quote_more" android:visibility="gone" />
+            <Button android:id="@+id/replyQuoteEdit" style="@style/DMail.Button"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/reply_quote_edit" />
+            <EditText android:id="@+id/replyQuoteEditor"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:inputType="textMultiLine|textCapSentences" android:gravity="top"
+                android:hint="@string/reply_quote_editor_hint" android:visibility="gone" />
+        </LinearLayout>
+
         <TextView android:id="@+id/attachedLabel"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:textSize="12sp"

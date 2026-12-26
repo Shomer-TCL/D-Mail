@@ -68,6 +68,37 @@ class MarkMailboxReadTest {
         assertEquals((69L..100L).toSet(), done.confirmed)
     }
 
+    @Test fun processOwnedStreamingPassContinuesBeyondFormerWindowCapWithoutRetainingAllIds() {
+        val confirmed = mutableListOf<Long>()
+        val done = MarkMailboxRead.run(9000, window = { it..it },
+            unread = { if (it.first in listOf(9000L, 5000L, 1L)) setOf(it.first) else emptySet() },
+            mark = {}, verify = { it }, shouldContinue = { true },
+            onVerified = { confirmed.addAll(it) })
+        assertTrue(done.complete)
+        assertEquals(listOf(9000L, 5000L, 1L), confirmed)
+        assertTrue(done.confirmed.isEmpty())
+    }
+
+    @Test fun streamingPartialReceiptReconcilesKnownSubsetAndStops() {
+        val confirmed = mutableListOf<Long>()
+        val done = MarkMailboxRead.run(4000, window = { (it - 1)..it },
+            unread = { it.toSet() }, mark = {},
+            verify = { setOf(it.max()) }, shouldContinue = { true },
+            onVerified = { confirmed.addAll(it) })
+        assertFalse(done.complete)
+        assertEquals(listOf(4000L), confirmed)
+    }
+
+    @Test fun streamedCommitFailureStopsBeforeAnotherWindow() {
+        var writes = 0
+        val done = MarkMailboxRead.run(3, window = { it..it }, unread = { it.toSet() },
+            mark = { writes++ }, verify = { it }, shouldContinue = { true },
+            onVerified = { throw IllegalStateException("stale generation") })
+        assertFalse(done.complete)
+        assertEquals(1, writes)
+        assertNotNull(done.failure)
+    }
+
     @Test fun oversizedAddressCannotBecomeReplyFallbackOrTruncatedRecipients() {
         val tooLarge = MailboxLimits.addressHeader(arrayOf("friend@example.test,".repeat(200)))
         assertEquals(MailboxLimits.HEADER_TOO_LARGE, tooLarge)

@@ -199,11 +199,19 @@ class ImapService(
     /** Account picker STATUS and optional bounded list metadata from the same connection. */
     internal data class InboxOverview(val unread: Int, val page: Page?, val head: InboxMetadataHead? = null)
 
-    internal fun inboxOverview(cachedValidity: Long, cachedNewest: Long, seedSize: Int): InboxOverview = withStore { store ->
+    internal fun inboxOverview(cachedValidity: Long, cachedNewest: Long, seedSize: Int,
+                               unreadCutoff: Long? = null,
+                               countZone: java.util.TimeZone = java.util.TimeZone.getDefault()): InboxOverview = withStore { store ->
         require(folderName == "INBOX")
         val folder = store.getFolder(folderName) as IMAPFolder
         val statusStamp = observationBarrier()
-        val unread = folder.unreadMessageCount
+        val unread = if (unreadCutoff == null) folder.unreadMessageCount else runCatching {
+            folder.open(Folder.READ_ONLY)
+            try {
+                check(folder.mode == Folder.READ_ONLY)
+                UnreadCountPeriod.count(folder, unreadCutoff, countZone)
+            } finally { runCatching { folder.close(false) } }
+        }.getOrDefault(-1)
         // STATUS remains useful even if the optional list metadata cannot be obtained.
         // Distinguish an explicitly verified current head from an absent/failed page.
         val current = runCatching {
@@ -854,7 +862,8 @@ class ImapService(
 
     data class SeenBatch(val confirmed: Set<Long>, val complete: Boolean, val failure: Exception? = null)
 
-    fun markAllSeen(shouldContinue: () -> Boolean = { true }): SeenBatch =
+    internal fun markAllSeen(shouldContinue: () -> Boolean = { true },
+                             onVerified: ((Set<Long>) -> Unit)? = null): SeenBatch =
         withFolder(readWrite = true, uidTarget = true) { folder ->
             val next = folder.uidNext
             val ceiling = if (next in 1..(UidPaging.MAX_UID + 1)) next - 1
@@ -876,7 +885,7 @@ class ImapService(
             }, unread = { scoped("${it.first}:${it.last}", "UNSEEN") },
                 mark = { storeFlag(folder, it, "\\Seen", true) },
                 verify = { scoped(it.sorted().joinToString(","), "SEEN") },
-                shouldContinue = shouldContinue)
+                shouldContinue = shouldContinue, onVerified = onVerified)
         }
 
     /** Download one attachment part to [dest]. Plus/Pro only. */

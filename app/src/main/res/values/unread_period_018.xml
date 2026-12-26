@@ -1,0 +1,14 @@
+<resources>
+    <string name="unread_count_period">Unread count period</string>
+    <string name="unread_count_all_time">All time</string>
+    <string name="unread_count_days">Last %1$d days</string>
+    <string name="unread_count_period_note">Only changes the displayed Inbox count. Older unread mail stays unread and searchable.</string>
+    <string name="unread_count_cached">%1$s (cached)</string>
+    <string name="mark_read_background_started">Marking read in background. You can leave this screen.</string>
+    <string name="mark_read_background_done">%1$s: finished marking read (%2$d verified).</string>
+    <string name="mark_read_background_partial">%1$s: incomplete (%2$d verified). Refresh and try again for remaining mail.</string>
+    <string name="mark_read_background_running">Marking read… (%1$d verified)</string>
+    <string name="mark_read_background_stop">Stop after current batch</string>
+    <string name="mark_read_background_stopping">Stopping after current batch…</string>
+    <string name="mark_read_background_result">Last mark-read operation</string>
+</resources>

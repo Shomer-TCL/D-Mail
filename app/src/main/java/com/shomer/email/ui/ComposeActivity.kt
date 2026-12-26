@@ -85,6 +85,10 @@ class ComposeActivity : SoftKeyActivity() {
     private lateinit var ccField: EditText
     private lateinit var subjectField: EditText
     private lateinit var bodyField: EditText
+    private lateinit var quoteField: EditText
+    private var hasReplyQuote = false
+    private var editingQuote = false
+    private var quotePage = 0
     /** The draft being edited, if any. */
     private var draft: MailDb.Pending? = null
     private var originalDraftMatches = true
@@ -140,7 +144,8 @@ class ComposeActivity : SoftKeyActivity() {
     private var afterMenu: (() -> Unit)? = null
     private val editorBusy get() = savingDraft || queueing
     override val rightSoftKeyOnRelease = true
-    private val fields get() = listOf(toField, ccField, subjectField, bodyField)
+    private val fields get() = listOf(toField, ccField, subjectField, bodyField) +
+        if (hasReplyQuote) listOf(quoteField) else emptyList()
 
     /** System document picker — no storage permissions, dpad-friendly. */
     private val picker = registerForActivityResult(
@@ -149,14 +154,23 @@ class ComposeActivity : SoftKeyActivity() {
 
     internal var launchSystemAttachmentPicker: () -> Unit = { picker.launch(arrayOf("*/*")) }
 
-    /** GET_CONTENT chooser — lets the user pick a file manager app instead. */
+    /** Image-only GET_CONTENT; all returned content still passes the existing bounded import. */
+    private val galleryPicker = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        importUris(uris.orEmpty(), imageOnly = true)
+    }
+    internal var launchGalleryAttachmentPicker: (String) -> Unit = { galleryPicker.launch(it) }
+
+    /** GET_CONTENT chooser — lets the user pick any installed app instead. */
     private val appPicker = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
         val data = result.data ?: return@registerForActivityResult
         val clip = data.clipData
         if (clip == null) importUris(listOfNotNull(data.data)) else importClip(clip)
     }
+
+    internal var launchAppAttachmentPicker: (Intent) -> Unit = { appPicker.launch(it) }
 
     private fun putComposeRecoveryState(state: Bundle, token: String, checkpoint: String?, required: Boolean) {
         state.putString(EXTRA_RECOVERY_ID, token)
@@ -294,6 +308,7 @@ class ComposeActivity : SoftKeyActivity() {
         val attach = findViewById<Button>(R.id.attachButton)
         attachedLabel = findViewById(R.id.attachedLabel)
         toField = to; ccField = cc; subjectField = subject; bodyField = body
+        quoteField = findViewById(R.id.replyQuoteEditor)
         if (FlavorConfig.ATTACHMENTS) {
             body.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) holdToRecord.cancel() }
         }
@@ -308,8 +323,11 @@ class ComposeActivity : SoftKeyActivity() {
         subject.setText(d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT) ?: "")
         val given = intent.getStringExtra(EXTRA_BODY) ?: ""
         val sig = Settings.signature(this, account.id)
+        val split = if (d != null) ReplyQuote.restore(d.body, d.replyQuoteOffset)
+            else ReplyQuote.seed(given, sig, !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false),
+                intent.getBooleanExtra(EXTRA_FOCUS_REPLY_BODY, false))
+        body.setText(split.editable)
         if (d != null) {
-            body.setText(d.body)
             inReplyTo = d.inReplyTo
             references = d.refs
             if (FlavorConfig.ATTACHMENTS) for (f in d.files) {
@@ -317,12 +335,30 @@ class ComposeActivity : SoftKeyActivity() {
                 attached.add(Attached(f.name, f.mime, file, file.length()))
             }
         } else if (sig.isNotBlank() && !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false)) {
-            // Signature sits above any quoted text; the cursor stays at the top.
-            val rest = if (given.isEmpty()) "" else "\n\n" + given.trimStart('\n')
-            body.setText("\n\n-- \n$sig$rest")
             body.setSelection(0)
-        } else {
-            body.setText(given)
+        }
+        hasReplyQuote = split.quote != null
+        quoteField.isSaveEnabled = false
+        if (hasReplyQuote) {
+            quoteField.setText(split.quote)
+            quotePage = savedInstanceState?.getInt("replyQuotePage", 0)?.coerceIn(0, 64) ?: 0
+            editingQuote = savedInstanceState?.getBoolean("replyQuoteEditing") == true
+            findViewById<View>(R.id.replyQuotePanel).visibility = View.VISIBLE
+            // A short reply editor keeps the read-only previous message reachable on 240x320.
+            body.minLines = 3
+            findViewById<Button>(R.id.replyQuoteMore).setOnClickListener {
+                if (!editorBusy && !editingQuote) { quotePage = (quotePage + ReplyQuote.PAGE).coerceAtMost(64); updateReplyQuote() }
+            }
+            findViewById<Button>(R.id.replyQuoteEdit).setOnClickListener {
+                if (closed || editorBusy) return@setOnClickListener
+                editingQuote = !editingQuote
+                updateReplyQuote()
+                if (editingQuote) {
+                    quoteField.requestFocus()
+                    quoteField.setSelection(0)
+                } else findViewById<Button>(R.id.replyQuoteEdit).requestFocus()
+            }
+            updateReplyQuote()
         }
 
         if (FlavorConfig.ATTACHMENTS) {
@@ -338,7 +374,8 @@ class ComposeActivity : SoftKeyActivity() {
         fields.forEach { field ->
             field.isSaveEnabled = false
             field.filters = field.filters + textBudgetFilter(
-                if (field === bodyField) PendingTextBudget.MAX_BODY_BYTES else PendingTextBudget.MAX_HEADER_BYTES)
+                if (field === bodyField || field === quoteField) PendingTextBudget.MAX_BODY_BYTES else PendingTextBudget.MAX_HEADER_BYTES,
+                if (hasReplyQuote && field === bodyField) quoteField else if (field === quoteField) bodyField else null)
             field.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = scheduleRecovery()
@@ -409,6 +446,39 @@ class ComposeActivity : SoftKeyActivity() {
         // Rejoining in-process can see an enqueued checkpoint before it reaches
         // disk. Retry that local write from the new editor, not the old Activity.
         if (existingSave == null && resumeCheckpoint != null) writeRecovery(strict = true, force = true)
+    }
+
+    private fun updateReplyQuote() {
+        if (!hasReplyQuote) return
+        val title = findViewById<TextView>(R.id.replyQuoteTitle)
+        val preview = findViewById<TextView>(R.id.replyQuotePreview)
+        val more = findViewById<Button>(R.id.replyQuoteMore)
+        val edit = findViewById<Button>(R.id.replyQuoteEdit)
+        quoteField.visibility = if (editingQuote) View.VISIBLE else View.GONE
+        preview.visibility = if (editingQuote) View.GONE else View.VISIBLE
+        edit.setText(if (editingQuote) R.string.reply_quote_done else R.string.reply_quote_edit)
+        if (editingQuote) {
+            title.setText(R.string.reply_quote_editor_hint)
+            more.visibility = View.GONE
+            return
+        }
+        val plan = ReplyQuote.preview(quoteField.text.toString())
+        title.setText(if (plan.ambiguous) R.string.reply_quote_ambiguous else R.string.reply_quote_previous)
+        fun snippet(text: String): String {
+            val (clipped, truncated) = ReplyQuote.clipPreview(text)
+            return if (truncated) clipped + "\n" + getString(R.string.reply_quote_preview_shortened) else clipped
+        }
+        preview.text = buildString {
+            append(snippet(plan.immediate))
+            plan.older.take(quotePage).forEachIndexed { index, part ->
+                append("\n\n").append(getString(R.string.reply_quote_older_fmt, index + 1)).append("\n")
+                part.header?.let { append(snippet(it)).append("\n") }
+                append(snippet(part.body))
+            }
+        }
+        val moreFocused = more.hasFocus()
+        more.visibility = if (quotePage < plan.older.size) View.VISIBLE else View.GONE
+        if (more.visibility == View.GONE && moreFocused) edit.requestFocus()
     }
 
     private fun confirmSend() {
@@ -521,13 +591,15 @@ class ComposeActivity : SoftKeyActivity() {
         if (waiting != null) putComposeRecoveryState(outState, waiting.token, waiting.checkpoint, waiting.required)
         if (::recoveryId.isInitialized && ::bodyField.isInitialized) {
             val needsRecovery = editorBusy || rejoinedRecovery || resumeCheckpoint != null ||
-                sharedCursor > 0 || formState() != startState
+                sharedCursor > 0 || hasReplyQuote || formState() != startState
             if (needsRecovery && !editorBusy) {
                 resumeCheckpoint = ComposerJournal.newKey()
                 writeRecovery(strict = true, force = true)
             }
             putComposeRecoveryState(outState, recoveryId, resumeCheckpoint, needsRecovery)
             outState.putInt("focus", currentFocus?.id ?: View.NO_ID)
+            outState.putBoolean("replyQuoteEditing", editingQuote)
+            outState.putInt("replyQuotePage", quotePage)
             fields.forEach { outState.putIntArray("selection:${it.id}", intArrayOf(it.selectionStart, it.selectionEnd)) }
             permissionContact?.let {
                 outState.putInt("contactPermissionField", it.fieldId)
@@ -645,13 +717,15 @@ class ComposeActivity : SoftKeyActivity() {
         Toast.makeText(this, R.string.compose_text_limit, Toast.LENGTH_LONG).show()
     }
 
-    private fun textBudgetFilter(max: Int) = InputFilter { source, start, end, dest, from, to ->
-        val expected = dest.length - (to - from) + end - start
+    private fun textBudgetFilter(max: Int, other: EditText? = null) = InputFilter { source, start, end, dest, from, to ->
+        val otherText = other?.text?.toString().orEmpty()
+        val expected = dest.length - (to - from) + end - start + otherText.length
         val fits = if (expected > max) false else if (expected <= max / 3) true else {
             val proposed = buildString(expected) {
                 append(dest, 0, from)
                 append(source, start, end)
                 append(dest, to, dest.length)
+                append(otherText)
             }
             proposed.toByteArray(Charsets.UTF_8).size <= max
         }
@@ -756,8 +830,12 @@ class ComposeActivity : SoftKeyActivity() {
 
     // ---- Drafts and Outbox ----
 
+    private fun combinedBody() = bodyField.text.toString() + if (hasReplyQuote) quoteField.text.toString() else ""
+
     private fun formState(): String =
-        editorFingerprint(fields.map { it.text.toString() } + attached.map { it.file.path })
+        editorFingerprint(listOf(toField.text.toString(), ccField.text.toString(), subjectField.text.toString(),
+            combinedBody()) + (if (hasReplyQuote) listOf(bodyField.length().toString()) else emptyList()) +
+            attached.map { it.file.path })
 
     private fun editorFingerprint(values: List<String>): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -773,7 +851,8 @@ class ComposeActivity : SoftKeyActivity() {
     private fun snapshot(): MailDb.Pending = MailDb.Pending(
         id = sourceDraftId, accountId = account.id,
         to = toField.text.toString().trim(), cc = ccField.text.toString().trim(),
-        subject = subjectField.text.toString(), body = bodyField.text.toString(),
+        subject = subjectField.text.toString(), body = combinedBody(),
+        replyQuoteOffset = if (hasReplyQuote) bodyField.length() else ReplyQuote.NO_QUOTE,
         inReplyTo = inReplyTo, refs = references,
         files = attached.map { MailDb.PendingFile(it.file.path, it.name, it.mime) },
         serverUid = draft?.serverUid ?: -1, serverFolder = draft?.serverFolder ?: "",
@@ -796,7 +875,8 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun observeDraftSave(operation: ComposerDraftSave.Operation) {
-        val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
+        val controls = listOf<View>(toField, ccField, subjectField, bodyField, quoteField, attachedLabel,
+            findViewById(R.id.replyQuoteMore), findViewById(R.id.replyQuoteEdit),
             findViewById(R.id.sendButton), findViewById(R.id.attachButton),
             findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
         val enabled = controls.map { it.isEnabled }
@@ -842,7 +922,8 @@ class ComposeActivity : SoftKeyActivity() {
         val expected = draft.takeIf { originalDraftMatches }
         resumeCheckpoint = ComposerJournal.newKey()
         val recovery = ComposerJournal.Edit(token, startState, message, sourceRevision, sharedCursor, resumeCheckpoint)
-        val controls = listOf<View>(toField, ccField, subjectField, bodyField, attachedLabel,
+        val controls = listOf<View>(toField, ccField, subjectField, bodyField, quoteField, attachedLabel,
+            findViewById(R.id.replyQuoteMore), findViewById(R.id.replyQuoteEdit),
             findViewById(R.id.sendButton), findViewById(R.id.attachButton),
             findViewById(R.id.contactsToButton), findViewById(R.id.contactsCcButton))
         holdToRecord.cancel()
@@ -926,7 +1007,7 @@ class ComposeActivity : SoftKeyActivity() {
             return
         }
         val empty = toField.text.isBlank() && ccField.text.isBlank() && subjectField.text.isBlank() &&
-            bodyField.text.isBlank() && attached.isEmpty()
+            combinedBody().isBlank() && attached.isEmpty()
         if (!staleSend && (sourceDraftId == 0L || originalDraftMatches) &&
             (formState() == startState || (empty && draft == null))) {
             closeComposer()
@@ -960,7 +1041,7 @@ class ComposeActivity : SoftKeyActivity() {
             toTitle to { afterMenu = { pickContact(to, toTitle) } },
             ccTitle to { afterMenu = { pickContact(cc, ccTitle) } }
         )
-        if (listOf(toField, ccField, subjectField, bodyField).any { it.text.isNotBlank() }) {
+        if (fields.any { it.text.isNotBlank() }) {
             entries.add(getString(R.string.draft_save) to { saveDraft() })
         }
         afterMenu = null
@@ -1098,7 +1179,7 @@ class ComposeActivity : SoftKeyActivity() {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
-    private fun importUris(uris: List<Uri>, alreadySkipped: Int = 0, shared: Boolean = false) {
+    private fun importUris(uris: List<Uri>, alreadySkipped: Int = 0, shared: Boolean = false, imageOnly: Boolean = false) {
         if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true ||
             ownershipJob?.isActive == true) return
         val candidates = uris.distinct().filter { it.scheme == "content" }
@@ -1138,6 +1219,7 @@ class ComposeActivity : SoftKeyActivity() {
                         val name = AttachmentMetadata.name(contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
                             null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null })
                         val mime = AttachmentMetadata.type(contentResolver.getType(uri))
+                        require(!imageOnly || mime.startsWith("image/", ignoreCase = true)) { "Not an image" }
                         val dest = journal.copyAttachment(recoveryId, budget,
                             { checkNotNull(contentResolver.openInputStream(uri)) }) { scope.ensureActive() }
                         staged = dest
@@ -1165,7 +1247,7 @@ class ComposeActivity : SoftKeyActivity() {
         }
     }
 
-    /** Pick where to pick from: the system picker, or any installed file app. */
+    /** Exact three attachment sources, all through the same draft importer. */
     private fun attachSourceDialog() {
         if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true ||
             ownershipJob?.isActive == true) return
@@ -1178,10 +1260,13 @@ class ComposeActivity : SoftKeyActivity() {
             .setTitle(R.string.attach_source_title)
             .setItems(
                 arrayOf(
-                    getString(R.string.attach_source_system),
-                    getString(R.string.attach_source_apps)
+                    getString(R.string.attach_source_file_manager),
+                    getString(R.string.attach_source_gallery),
+                    getString(R.string.attach_source_choose_app)
                 )
             ) { _, which ->
+                if (closed || editorBusy || importJob?.isActive == true || ownershipJob?.isActive == true)
+                    return@setItems
                 when (which) {
                     0 -> try {
                         launchSystemAttachmentPicker()
@@ -1190,15 +1275,22 @@ class ComposeActivity : SoftKeyActivity() {
                     } catch (_: SecurityException) {
                         Toast.makeText(this, R.string.compose_system_picker_failed, Toast.LENGTH_SHORT).show()
                     }
-                    1 -> {
+                    1 -> try {
+                        launchGalleryAttachmentPicker("image/*")
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(this, R.string.compose_gallery_picker_failed, Toast.LENGTH_SHORT).show()
+                    } catch (_: SecurityException) {
+                        Toast.makeText(this, R.string.compose_gallery_picker_failed, Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> {
                         val get = Intent(Intent.ACTION_GET_CONTENT).apply {
                             type = "*/*"
                             addCategory(Intent.CATEGORY_OPENABLE)
                             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                         }
                         runCatching {
-                            appPicker.launch(
-                                Intent.createChooser(get, getString(R.string.attach_source_apps))
+                            launchAppAttachmentPicker(
+                                Intent.createChooser(get, getString(R.string.attach_source_choose_app))
                             )
                         }.onFailure {
                             Toast.makeText(this, R.string.compose_attach_failed, Toast.LENGTH_SHORT).show()

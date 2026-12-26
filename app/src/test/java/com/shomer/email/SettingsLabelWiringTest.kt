@@ -25,7 +25,7 @@ class SettingsLabelWiringTest {
         val column = scroll.getChildAt(0) as LinearLayout
         val expected = setOf(
             R.id.themeSpinner, R.id.textSizeSpinner, R.id.readBgSpinner, R.id.readFontSpinner,
-            R.id.sortSpinner, R.id.viewModeSpinner, R.id.pageSizeSpinner, R.id.autoRefreshSpinner,
+            R.id.sortSpinner, R.id.viewModeSpinner, R.id.unreadCountPeriodSpinner, R.id.pageSizeSpinner, R.id.autoRefreshSpinner,
             R.id.linksSpinner, R.id.tapContactsSpinner, R.id.notifySpinner,
             R.id.notifyDeliverySpinner, R.id.notifyPollSpinner, R.id.notifyContentSpinner,
             R.id.softkeySpinner, R.id.prefetchSpinner
@@ -47,7 +47,7 @@ class SettingsLabelWiringTest {
                 R.id.notifyPollSpinner -> assertEquals(context.getString(R.string.settings_notify_poll_interval), label.text.toString())
             }
         }
-        assertEquals(16, observed.size)
+        assertEquals(17, observed.size)
         assertEquals(expected, observed)
     }
 }

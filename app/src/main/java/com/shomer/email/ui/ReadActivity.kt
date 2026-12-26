@@ -124,6 +124,7 @@ class ReadActivity : SoftKeyActivity() {
                 }
             }
         }
+        web.onKeyboardActions = ::showKeyboardActions
         val progress = findViewById<ProgressBar>(R.id.readProgress)
         web.onScrollPercent = { pct -> progress.progress = pct }
 
@@ -913,6 +914,42 @@ class ReadActivity : SoftKeyActivity() {
 
     // ---- Taps ----
 
+    /** Deliberate keypad access to the generated page's exact typed actions.
+     * Up/Down are reading controls; OK here opens a native list instead of spatially
+     * chasing links in the WebView. The existing action handlers retain all policy. */
+    private fun showKeyboardActions(choices: List<SafeWebView.PageAction>) {
+        if (choices.isEmpty() || !readerInForeground || !hasWindowFocus()) return
+        val token = messageScope.token
+        var links = 0
+        var images = 0
+        val labels = choices.map { choice ->
+            when (val action = choice.action) {
+                is ReaderMarkup.Action.Link -> getString(R.string.read_key_link_fmt, ++links,
+                    (choice.label ?: action.url).take(120))
+                is ReaderMarkup.Action.Image -> getString(R.string.read_key_image_fmt, ++images)
+                is ReaderMarkup.Action.MoreQuotes -> getString(R.string.read_load_more_quotes)
+            }
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.read_key_actions)
+            .setItems(labels) { _, which ->
+                // A list item's callback can precede the modal window losing focus.
+                // Wait briefly for the same live reader, then revalidate the render's
+                // opaque ID; a replacement message/render or pause invalidates it.
+                lifecycleScope.launch {
+                    fun valid() = readerInForeground && !isFinishing && !isDestroyed &&
+                        messageScope.isCurrent(token) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                    val returned = withTimeoutOrNull(750L) {
+                        while (valid() && !hasWindowFocus()) delay(25L)
+                        valid() && hasWindowFocus()
+                    } == true
+                    if (returned) web.activatePageAction(choices[which])
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showWithSoftKeys()
+    }
+
     private fun onTapped(url: String) {
         when {
             url.startsWith("mailto:", true) -> {
@@ -1003,6 +1040,17 @@ class ReadActivity : SoftKeyActivity() {
             if (message.bodyFetched && !message.bodyTooLarge && (quoteCount > 0 || originalQuotes)) {
                 entries.add(getString(if (originalQuotes) R.string.read_show_compact_quotes
                     else R.string.read_show_original_quotes) to { toggleOriginalQuotes() })
+            }
+            if (message.bodyFetched && !message.bodyTooLarge && web.currentPageActions().isNotEmpty()) {
+                entries.add(getString(R.string.read_key_actions) to {
+                    lifecycleScope.launch {
+                        val returned = withTimeoutOrNull(750L) {
+                            while (readerInForeground && messageScope.isCurrent(token) && !hasWindowFocus()) delay(25L)
+                            readerInForeground && messageScope.isCurrent(token) && hasWindowFocus()
+                        } == true
+                        if (returned) showKeyboardActions(web.currentPageActions())
+                    }
+                })
             }
             if (FlavorConfig.IMAGES && message.bodyFetched && !message.bodyTooLarge) {
                 entries.add(getString(R.string.read_view_mode) to { pickViewMode() })

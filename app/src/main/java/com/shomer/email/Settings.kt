@@ -11,6 +11,14 @@ object Settings {
     fun pageSize(ctx: Context): Int = p(ctx).getInt("pageSize", 50)
     fun setPageSize(ctx: Context, v: Int) = p(ctx).edit().putInt("pageSize", v).apply()
 
+    /** Display count only; 0 is all time. */
+    fun unreadCountDays(ctx: Context): Int = p(ctx).getInt("unreadCountDays", 0)
+        .takeIf { it in com.shomer.email.mail.UnreadCountPeriod.choices } ?: 0
+    fun setUnreadCountDays(ctx: Context, days: Int) {
+        require(days in com.shomer.email.mail.UnreadCountPeriod.choices)
+        p(ctx).edit().putInt("unreadCountDays", days).apply()
+    }
+
     /** In-app auto refresh interval in minutes; 0 = off. */
     fun autoRefreshMinutes(ctx: Context): Int = p(ctx).getInt("autoRefreshMin", 0)
     fun setAutoRefreshMinutes(ctx: Context, v: Int) = p(ctx).edit().putInt("autoRefreshMin", v).apply()

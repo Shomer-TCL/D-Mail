@@ -6,6 +6,7 @@ import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailboxMutationCompletion
+import com.shomer.email.mail.MailboxMarkRead
 import com.shomer.email.mail.UidPaging
 import com.shomer.email.notify.Notifier
 import kotlinx.coroutines.CancellationException
@@ -48,6 +49,7 @@ internal object ReaderSeenWrites {
                 db.mailboxUidValidity(account.id, folder) == generation
             if (AccountRemoval.withCurrentAccount(ctx, account, ::ownsGeneration) != true)
                 throw ImapService.MailboxChanged()
+            if (!seen && MailboxMarkRead.running(account.id, folder)) throw FlagRejected()
             accepted = ImapService(account, folder, generation).setSeen(uid, seen)
             when (MailboxMutationCompletion.finish(accepted) {
                 AccountRemoval.withCurrentAccount(ctx, account) {

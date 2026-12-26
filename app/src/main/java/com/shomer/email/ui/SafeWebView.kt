@@ -6,6 +6,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.util.AttributeSet
+import android.view.KeyEvent
+import android.view.View
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -35,8 +37,14 @@ class SafeWebView @JvmOverloads constructor(
 
     enum class RenderMode { TEXT, TEXT_IMG, HTML }
 
+    internal data class PageAction(val id: String, val action: ReaderMarkup.Action, val label: String?)
     internal var onActionClicked: ((ReaderMarkup.Action) -> Unit)? = null
+    internal var onKeyboardActions: ((List<PageAction>) -> Unit)? = null
     private var actions: Map<String, ReaderMarkup.Action> = emptyMap()
+    private var actionLabels: Map<String, String> = emptyMap()
+    private data class CenterPress(val code: Int, val device: Int, val downTime: Long,
+                                   val page: Map<String, ReaderMarkup.Action>)
+    private var centerPress: CenterPress? = null
     private var readerPage: String? = null
     private var pendingScroll: Pair<Int, Int>? = null
 
@@ -50,6 +58,79 @@ class SafeWebView @JvmOverloads constructor(
         val denom = computeVerticalScrollRange() - computeVerticalScrollExtent()
         val pct = if (denom <= 0) 100 else (computeVerticalScrollOffset() * 100 / denom).coerceIn(0, 100)
         onScrollPercent?.invoke(pct)
+    }
+
+    /** Vertical keypad movement reads the page, rather than Chromium's spatial
+     * link focus navigation (which can jump between very tall side-by-side links).
+     * At the top, Up still permits normal movement to the reader controls. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!hasFocus() || !hasWindowFocus()) return super.dispatchKeyEvent(event)
+        val code = event.keyCode
+        if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            centerPress = null
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val up = code == KeyEvent.KEYCODE_DPAD_UP
+                if (up && !canScrollVertically(-1)) {
+                    if (event.repeatCount == 0) {
+                        // FocusFinder searches the native reader layout, not HTML links.
+                        val target = focusSearch(View.FOCUS_UP)
+                        if (target != null && target !== this) target.requestFocus()
+                    }
+                } else {
+                    val step = (height / 3).coerceAtLeast(1)
+                    val limit = (computeVerticalScrollRange() - computeVerticalScrollExtent()).coerceAtLeast(0)
+                    val target = (scrollY.toLong() + if (up) -step else step)
+                        .coerceIn(0L, limit.toLong()).toInt()
+                    scrollTo(scrollX, target)
+                }
+            }
+            // Never pass either vertical edge or a repeated key through Chromium's
+            // directional anchor traversal.
+            return true
+        }
+        if (code in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+            if (actions.isEmpty() && centerPress == null) return super.dispatchKeyEvent(event)
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                centerPress = CenterPress(code, event.deviceId, event.downTime, actions)
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                val press = centerPress
+                centerPress = null
+                if (press != null && press.code == code && press.device == event.deviceId &&
+                    press.downTime == event.downTime && !event.isCanceled && press.page === actions) {
+                    val available = currentPageActions()
+                    // The bottom pagination row is an explicit local action; retain
+                    // its one-press behavior after the user scrolls to the end.
+                    val more = available.firstOrNull { it.action is ReaderMarkup.Action.MoreQuotes }
+                    if (more != null && !canScrollVertically(1)) activatePageAction(more)
+                    else if (available.isNotEmpty()) onKeyboardActions?.invoke(available)
+                }
+            }
+            return true
+        }
+        // A different key invalidates an unfinished physical OK press.
+        if (event.action == KeyEvent.ACTION_DOWN) centerPress = null
+        return super.dispatchKeyEvent(event)
+    }
+
+    internal fun currentPageActions(): List<PageAction> =
+        actions.map { (id, action) -> PageAction(id, action, actionLabels[id]) }
+
+    internal fun activatePageAction(choice: PageAction): Boolean {
+        // Every render gets new opaque IDs. A picker for an older message or render
+        // cannot activate an action from the replacement page.
+        if (actions[choice.id] !== choice.action) return false
+        onActionClicked?.invoke(choice.action)
+        return true
+    }
+
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
+        if (!focused) centerPress = null
+        super.onFocusChanged(focused, direction, previouslyFocusedRect)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        if (!hasWindowFocus) centerPress = null
+        super.onWindowFocusChanged(hasWindowFocus)
     }
 
     init {
@@ -120,6 +201,8 @@ class SafeWebView @JvmOverloads constructor(
     private fun lockNetwork() {
         approvedResources = emptyMap()
         actions = emptyMap()
+        actionLabels = emptyMap()
+        centerPress = null
         settings.blockNetworkLoads = true
         settings.blockNetworkImage = true
         settings.loadsImagesAutomatically = false
@@ -174,6 +257,7 @@ class SafeWebView @JvmOverloads constructor(
         setBackgroundColor(textBgColor())
         approvedResources = prepared.resources
         actions = prepared.actions
+        actionLabels = prepared.actionLabels
         if (prepared.resources.isNotEmpty()) {
             // Interceptor returns only approved synthetic resources; all other
             // traffic stays blocked by both the interceptor and restrictive CSP.
@@ -202,6 +286,10 @@ class SafeWebView @JvmOverloads constructor(
             "pre{white-space:pre-wrap;word-wrap:break-word;font-family:$font;margin:0;}" +
             "a{color:$link;text-decoration:underline;}img{max-width:100%;height:auto;}" +
             "table{max-width:100%;width:100%;table-layout:fixed;}blockquote{margin-inline:12px;}" +
+            // Narrow displays must not force long link labels into three tiny
+            // side-by-side cells. Preserve source order and every cell's content.
+            "@media(max-width:360px){table,thead,tbody,tfoot,tr,td,th{display:block;width:auto;max-width:100%;}" +
+            "tr{margin:4px 0;}td,th{padding:2px 0;}a{overflow-wrap:anywhere;}}" +
             ".dmail-quote{border-inline-start:2px solid currentColor;padding-inline-start:6px;margin:10px 0;}" +
             ".dmail-quote-header{font-size:0.82em;font-weight:bold;white-space:pre-wrap;margin-bottom:4px;}" +
             ".dmail-quote-more{margin:12px 0;}.dmail-quote-more a{display:block;padding:6px;}" +

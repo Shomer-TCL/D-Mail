@@ -25,9 +25,12 @@ import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.InboxOpenHandoff
 import com.shomer.email.mail.InboxOpenReceipt
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.MailboxMarkRead
+import com.shomer.email.mail.UnreadCountPeriod
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -85,6 +88,18 @@ class AccountsActivity : SoftKeyActivity() {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
 
+        // A process-owned mark-read may finish while the account list is visible.
+        // Reload once for a new terminal operation, not for every progress batch.
+        lifecycleScope.launch {
+            var completed = MailboxMarkRead.states.value.values.filterNot { it.running }.map { it.token }.toSet()
+            MailboxMarkRead.states.collect { states ->
+                val next = states.values.filterNot { it.running }.map { it.token }.toSet()
+                val changed = (next - completed).isNotEmpty()
+                completed = next
+                if (changed && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing) reload()
+            }
+        }
+
         // Soft keys (when enabled).
         setSoftKeys(
             getString(R.string.settings), { startActivity(Intent(this, SettingsActivity::class.java)) },
@@ -131,7 +146,9 @@ class AccountsActivity : SoftKeyActivity() {
         }
         val db = MailDb.get(this)
         rows.clear()
-        for (a in accounts) rows.add(Row(a, db.unreadCount(a.id, "INBOX"), live = false))
+        val countZone = java.util.TimeZone.getDefault()
+        val cutoff = UnreadCountPeriod.cutoff(Settings.unreadCountDays(this), zone = countZone)
+        for (a in accounts) rows.add(Row(a, db.unreadCount(a.id, "INBOX", cutoff), live = false))
         adapter.notifyDataSetChanged()
         if (takeFocus) {
             val position = rows.indexOfFirst { it.account.id == restore }.takeIf { it >= 0 } ?: 0
@@ -152,7 +169,7 @@ class AccountsActivity : SoftKeyActivity() {
                         val validity = db.mailboxUidValidity(row.account.id, "INBOX")
                         val newest = if (validity > 0) db.newestUid(row.account.id, "INBOX", validity) else 0L
                         val pageSize = Settings.pageSize(this@AccountsActivity)
-                        val result = ImapService(row.account, "INBOX").inboxOverview(validity, newest, pageSize)
+                        val result = ImapService(row.account, "INBOX").inboxOverview(validity, newest, pageSize, cutoff, countZone)
                         AccountRemoval.withCurrentAccount(this@AccountsActivity, row.account) {
                             // Cache before advertising the live count. Count alone is never
                             // a receipt; failed, missing or superseded metadata does not qualify.
@@ -170,7 +187,7 @@ class AccountsActivity : SoftKeyActivity() {
                                         SystemClock.elapsedRealtime())
                                 }
                             }.getOrNull() else null
-                            result.unread.takeIf { it >= 0 }?.let { it to receipt }
+                            result.unread to receipt
                         }
                     }.getOrNull()
                 }
@@ -178,8 +195,8 @@ class AccountsActivity : SoftKeyActivity() {
                     lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                     val position = rows.indexOfFirst { it === row }
                     if (position != RecyclerView.NO_POSITION) {
-                        row.unread = live.first
-                        row.live = true
+                        row.live = live.first >= 0
+                        row.unread = if (row.live) live.first else db.unreadCount(row.account.id, "INBOX", cutoff)
                         row.receipt = live.second
                         adapter.notifyItemChanged(position)
                     }
@@ -324,9 +341,8 @@ class AccountsActivity : SoftKeyActivity() {
             val row = rows[position]
             holder.name.text = row.account.displayName.ifBlank { row.account.email }
             holder.email.text = row.account.email
-            holder.unread.text = resources.getQuantityString(
-                R.plurals.unread_count, row.unread, row.unread
-            )
+            val label = resources.getQuantityString(R.plurals.unread_count, row.unread, row.unread)
+            holder.unread.text = if (row.live) label else getString(R.string.unread_count_cached, label)
             holder.unread.alpha = if (row.live) 1f else 0.6f
             holder.itemView.setOnFocusChangeListener { _, focused ->
                 if (focused) accountAt(holder)?.account?.let { lastAccountFocus = it.id }

@@ -32,7 +32,7 @@ class MailboxStorageTest {
             assertEquals("mailbox@example.test", row.originalToAddresses)
             assertEquals("", row.originalCcAddresses)
             assertEquals(unsubscribeHeader, row.listUnsubscribe)
-            assertEquals(8, db.readableDatabase.version)
+            assertEquals(9, db.readableDatabase.version)
         }
     }
 
@@ -64,6 +64,8 @@ class MailboxStorageTest {
         }
         MailDb(ctx).use { db ->
             assertEquals("Preserve drafts", db.pending("drafts", 1)?.body)
+            assertEquals(-1, db.pending("drafts", 1)?.replyQuoteOffset)
+            assertEquals(-1, db.pending("outbox", 1)?.replyQuoteOffset)
             assertEquals("", db.pending("drafts", 1)?.responseOrigin)
             assertEquals("", db.pending("outbox", 1)?.responseOrigin)
             assertEquals("Preserve outbox", db.pending("outbox", 1)?.body)
@@ -71,7 +73,7 @@ class MailboxStorageTest {
             assertEquals(0L, checkNotNull(db.pending("drafts", 1)).serverUidValidity)
             assertEquals("Offline old body", db.message("a", "INBOX", 9)?.bodyPlain)
             assertNull(db.message("a", "INBOX", 9)?.listUnsubscribe)
-            assertEquals(8, db.readableDatabase.version)
+            assertEquals(9, db.readableDatabase.version)
             db.upsertEnvelope("a", "INBOX", envelope())
             assertNull(db.message("a", "INBOX", 9, 52)?.bodyPlain)
             assertTrue(db.message("a", "INBOX", 9, 52)?.hasReplyHeaders == true)

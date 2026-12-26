@@ -3,6 +3,8 @@ package com.shomer.email
 import android.app.Activity
 import android.content.Intent
 import android.widget.EditText
+import android.widget.TextView
+import android.view.View
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.PendingMail
@@ -61,7 +63,11 @@ class ReplyFocusTest {
                 assertEquals(0, body.selectionStart)
                 assertEquals(0, body.selectionEnd)
                 assertTrue(body.text.toString().contains("My signature"))
-                assertTrue(body.text.toString().contains("> Original message"))
+                assertFalse(body.text.toString().contains("> Original message"))
+                val quote = activity.findViewById<EditText>(R.id.replyQuoteEditor)
+                assertEquals(View.GONE, quote.visibility)
+                assertEquals("\n\n> Original message", quote.text.toString())
+                assertEquals("Original message", activity.findViewById<TextView>(R.id.replyQuotePreview).text.toString())
                 assertEquals(all, activity.findViewById<EditText>(R.id.composeCc).text.contains("copy@example.test"))
             } finally {
                 controller.pause().stop().destroy()

@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
@@ -150,6 +151,84 @@ class StructuredSearchDeviceTest {
                 val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
                 File(dir, "structured-search.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
             } finally { image.recycle() }
+
+            // Both same-UID results retain distinct checkbox identities in Select mode.
+            waitFor("offline search settles before bulk selection") {
+                ui { activity.findViewById<TextView>(R.id.structuredStatus).text.toString()
+                    .contains(ctx.getString(R.string.structured_partial_fmt, 2, 2)) }
+            }
+            ui { activity.findViewById<Button>(R.id.structuredSelect).performClick() }
+            fun checked(position: Int): Boolean {
+                ui { list.scrollToPosition(position) }
+                waitFor("native checkbox row $position") { ui { list.findViewHolderForAdapterPosition(position) != null } }
+                return ui {
+                    val check = list.findViewHolderForAdapterPosition(position)!!.itemView.findViewById<CheckBox>(R.id.structuredRowCheck)
+                    check.visibility == View.VISIBLE && check.isChecked
+                }
+            }
+            fun focusedCenter(position: Int) {
+                ui { list.scrollToPosition(position) }
+                waitFor("row $position laid out") { ui { list.findViewHolderForAdapterPosition(position) != null } }
+                ui { list.findViewHolderForAdapterPosition(position)!!.itemView.requestFocus() }
+                waitFor("row $position owns keypad focus") { ui { list.findViewHolderForAdapterPosition(position)?.itemView?.hasFocus() == true } }
+                key(KeyEvent.KEYCODE_DPAD_CENTER)
+            }
+            focusedCenter(0)
+            waitFor("first exact origin checked") { checked(0) }
+            assertFalse("same UID in another folder/account is not selected", checked(1))
+            focusedCenter(1)
+            waitFor("both exact origins checked") { checked(1) }
+            assertTrue(checked(0))
+            ui { activity.findViewById<Button>(R.id.structuredEdit).performClick() }
+            waitFor("bulk action menu") { ui { activity.activeChoiceDialog?.isShowing == true } }
+            val entries = ui {
+                val items = activity.activeChoiceDialog!!.listView.adapter
+                (0 until items.count).map { items.getItem(it).toString() }
+            }
+            assertTrue(entries.contains(ctx.getString(R.string.search_bulk_all_loaded_fmt, 2)))
+            assertTrue(entries.contains(ctx.getString(R.string.search_bulk_all_server)))
+            assertTrue(entries.contains(ctx.getString(R.string.action_mark_read)))
+            assertTrue(entries.contains(ctx.getString(R.string.action_mark_unread)))
+            assertTrue(entries.contains(ctx.getString(R.string.action_star)))
+            assertTrue(entries.contains(ctx.getString(R.string.action_unstar)))
+            assertTrue(entries.contains(ctx.getString(R.string.action_move)))
+            assertTrue(entries.contains(ctx.getString(R.string.action_trash)))
+            assertFalse("No permanent-delete bulk option", entries.contains(ctx.getString(R.string.action_delete_perm)))
+            choose(activity, 0) // Select all loaded explicitly.
+            assertTrue(checked(0))
+            assertTrue(checked(1))
+            val bulkImage = inst.uiAutomation.takeScreenshot()
+            if (bulkImage != null) try {
+                val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
+                File(dir, "structured-bulk-selected.png").outputStream().use { bulkImage.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            } finally { bulkImage.recycle() }
+
+            // An offline all-server enumeration may not silently select only cached rows.
+            ui { activity.findViewById<Button>(R.id.structuredEdit).performClick() }
+            choose(activity, 1)
+            waitFor("explicit incomplete server selection alert") {
+                ui { activity.activeBulkDialog?.let { it.isShowing &&
+                    it.findViewById<TextView>(android.R.id.message)?.text?.toString() ==
+                    ctx.getString(R.string.search_bulk_all_partial) } == true }
+            }
+            ui { activity.activeBulkDialog!!.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick() }
+            assertTrue("prior explicit loaded selection is retained", checked(0))
+            assertTrue(checked(1))
+            ui { activity.findViewById<Button>(R.id.structuredEdit).performClick() }
+            choose(activity, 3) // Mark read, but cancel the exact-count confirmation.
+            waitFor("bulk confirmation") { ui { activity.activeBulkDialog?.let { it.isShowing &&
+                it.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)?.isShown == true } == true } }
+            val confirmation = ui { activity.activeBulkDialog!!.findViewById<TextView>(android.R.id.message)?.text.toString() }
+            assertTrue(confirmation.contains(ctx.getString(R.string.search_bulk_confirm_fmt, 2,
+                ctx.getString(R.string.search_bulk_loaded_scope), ctx.getString(R.string.structured_all_accounts), 2)))
+            ui { activity.activeBulkDialog!!.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE).performClick() }
+            ui { activity.findViewById<Button>(R.id.structuredClear).performClick() }
+            waitFor("clear selection does not clear search") { !checked(0) && !checked(1) && count() == 2 }
+            key(KeyEvent.KEYCODE_BACK)
+            waitFor("Back exits selection, preserves results") {
+                ui { activity.hasWindowFocus() && activity.findViewById<Button>(R.id.structuredSelect).text.toString() ==
+                    ctx.getString(R.string.search_bulk_select) } && count() == 2
+            }
 
             // Clear/reset restores current Inbox; attachment-only ignores unknown metadata.
             ui { activity.findViewById<Button>(R.id.structuredClear).performClick() }

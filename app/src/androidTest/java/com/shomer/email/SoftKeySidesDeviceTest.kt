@@ -198,7 +198,11 @@ class SoftKeySidesDeviceTest {
             assertEquals(0, body.selectionStart)
             assertEquals(0, body.selectionEnd)
             original = body.text.toString()
-            assertTrue("Quoted original preserved", original.contains("> Are you free on Sunday"))
+            assertFalse("Quoted original is not editable by default", original.contains("> Are you free on Sunday"))
+            val quote = reply.findViewById<EditText>(R.id.replyQuoteEditor)
+            assertEquals(View.GONE, quote.visibility)
+            assertTrue("Full quote preserved", quote.text.toString().contains("> Are you free on Sunday"))
+            assertTrue(reply.findViewById<TextView>(R.id.replyQuotePreview).text.toString().contains("Are you free on Sunday"))
         }
         return original
     }

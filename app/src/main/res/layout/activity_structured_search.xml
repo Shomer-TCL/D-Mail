@@ -9,6 +9,8 @@
             android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/structured_edit" />
         <Button android:id="@+id/structuredClear" style="@style/DMail.BarButton" android:layout_width="0dp"
             android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/structured_clear" />
+        <Button android:id="@+id/structuredSelect" style="@style/DMail.BarButton" android:layout_width="0dp"
+            android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/search_bulk_select" />
     </LinearLayout>
     <TextView android:id="@+id/structuredStatus" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="2dp" android:paddingBottom="2dp"

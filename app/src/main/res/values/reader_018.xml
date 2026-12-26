@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="read_key_actions">Message links and actions</string>
+    <string name="read_key_link_fmt">Link %1$d: %2$s</string>
+    <string name="read_key_image_fmt">Image %1$d</string>
+</resources>

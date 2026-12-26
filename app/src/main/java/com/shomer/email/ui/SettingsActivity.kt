@@ -101,6 +101,14 @@ class SettingsActivity : SoftKeyActivity() {
             if (Settings.sortUnreadFirst(this)) 1 else 0
         ) { Settings.setSortUnreadFirst(this, it == 1) }
 
+        val unreadPeriods = com.shomer.email.mail.UnreadCountPeriod.choices
+        bindSpinner(
+            R.id.unreadCountPeriodSpinner,
+            unreadPeriods.map { if (it == 0) getString(R.string.unread_count_all_time)
+                else getString(R.string.unread_count_days, it) },
+            unreadPeriods.indexOf(Settings.unreadCountDays(this)).coerceAtLeast(0)
+        ) { Settings.setUnreadCountDays(this, unreadPeriods[it]) }
+
         bindSpinner(
             R.id.pageSizeSpinner,
             pageSizes.map { it.toString() },
