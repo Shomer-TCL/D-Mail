@@ -131,6 +131,12 @@ class SoftKeySidesTest {
         press(a, KeyEvent.KEYCODE_SOFT_LEFT)
         assertFalse(a.isFinishing)
         press(a, KeyEvent.KEYCODE_SOFT_RIGHT)
+        // This fixture opens existing custom-provider account details, not a
+        // new preset. The wizard must preserve that provider and route.
+        assertEquals("Back" to "Next", labels(a))
+        press(a, KeyEvent.KEYCODE_SOFT_RIGHT)
+        assertEquals("Back" to "Next", labels(a))
+        press(a, KeyEvent.KEYCODE_SOFT_RIGHT)
         assertEquals("Back" to "Test", labels(a))
     }
 

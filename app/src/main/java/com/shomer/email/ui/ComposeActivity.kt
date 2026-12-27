@@ -96,6 +96,7 @@ class ComposeActivity : SoftKeyActivity() {
     private var quoteRevision = 0L
     private var changingQuoteEditor = false
     private var headerExpanded = true
+    private var restoreFocusGeneration = 0L
     private var quoteEditDirty = false
     private var initialized = false
     internal val composerReady get() = initialized
@@ -711,10 +712,16 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) ++restoreFocusGeneration
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) cancelContactLookup()
         if (editorBusy) return true
         if (FlavorConfig.ATTACHMENTS && holdToRecord.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) ++restoreFocusGeneration
+        return super.dispatchTouchEvent(event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -736,6 +743,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun onPause() {
+        ++restoreFocusGeneration
         cancelContactLookup()
         contactDialog?.dismiss()
         contactDialog = null
@@ -803,13 +811,27 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun restoreSelection(state: Bundle) {
-        val id = state.getInt("focus", View.NO_ID)
-        if (id != View.NO_ID) findViewById<View>(id)?.requestFocus()
+        // Selection changes on an unfocused EditText and Android's default
+        // layout focus must not replace the saved explicit target.
         fields.forEach { view ->
             val saved = state.getIntArray("selection:${view.id}") ?: return@forEach
             if (saved.size == 2 && saved.all { it >= 0 }) {
                 view.setSelection(saved[0].coerceAtMost(view.length()), saved[1].coerceAtMost(view.length()))
             }
+        }
+        val id = state.getInt("focus", View.NO_ID)
+        if (id == View.NO_ID) return
+        val target = findViewById<View>(id) ?: return
+        if (target.visibility != View.VISIBLE || !target.isEnabled) return
+        target.requestFocus()
+        val generation = ++restoreFocusGeneration
+        // A worker-bound replacement content tree can receive Android's
+        // initial focus after the first request, unlike the old synchronous
+        // onCreate. One guarded post lets the selected field win; any user
+        // input, later restore, pause, or destruction invalidates it.
+        target.post {
+            if (generation == restoreFocusGeneration && !closed && !isFinishing && !isDestroyed &&
+                target.isShown && target.isEnabled && !target.hasFocus()) target.requestFocus()
         }
     }
 

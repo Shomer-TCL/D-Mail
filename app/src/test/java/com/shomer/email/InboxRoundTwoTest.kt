@@ -68,8 +68,11 @@ class InboxRoundTwoTest {
             .putString("folders-inbox", "[\"Archive\",\"INBOX\"]").commit()
         activity.findViewById<Button>(R.id.foldersButton).performClick()
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        assertEquals("Archive", checkNotNull(dialog.listView).adapter.getItem(0))
-        assertEquals("INBOX", checkNotNull(dialog.listView).adapter.getItem(1))
+        val list = checkNotNull(dialog.listView)
+        assertEquals(2, list.count)
+        assertEquals("INBOX", list.adapter.getItem(0))
+        assertEquals("Archive", list.adapter.getItem(1))
+        assertEquals("Current Inbox remains selected after display reorder", 0, list.checkedItemPosition)
         assertEquals(activity.getString(R.string.folders_refresh_choices),
             dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).text.toString())
     }

@@ -47,19 +47,33 @@ class SettingsUxTrialTest {
         assertEquals(4, spinner.adapter.count)
         assertEquals(2, spinner.selectedItemPosition)
         assertEquals("html", Settings.viewMode(ctx))
-        spinner.setSelection(3)
-        spinner.onItemSelectedListener!!.onItemSelected(spinner, null, 3, 3L)
-        val prompt = ShadowDialog.getLatestDialog() as AlertDialog
-        assertTrue(prompt.isShowing)
+        // Exercise the actual fourth-option picker, then wait for the exact
+        // subsequent consent dialog and its asynchronous dismiss callback.
+        fun selectFourth(): AlertDialog {
+            val prior = ShadowDialog.getLatestDialog()
+            spinner.setSelection(3)
+            spinner.onItemSelectedListener!!.onItemSelected(spinner, null, 3, 3L)
+            awaitSyncUi("Explicit auto-image consent shown") {
+                val dialog = ShadowDialog.getLatestDialog() as? AlertDialog
+                dialog != null && dialog !== prior && dialog.isShowing &&
+                    dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.text?.toString() ==
+                    a.getString(R.string.ux_auto_images_enable)
+            }
+            return ShadowDialog.getLatestDialog() as AlertDialog
+        }
+        val prompt = selectFourth()
         assertEquals("html", Settings.viewMode(ctx))
         prompt.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick()
+        awaitSyncUi("Canceled mode is restored and prompt dismissed") {
+            !prompt.isShowing && spinner.selectedItemPosition == 2
+        }
         assertEquals("html", Settings.viewMode(ctx))
-        awaitSyncUi("Canceled mode is restored") { spinner.selectedItemPosition == 2 }
-        spinner.setSelection(3)
-        spinner.onItemSelectedListener!!.onItemSelected(spinner, null, 3, 3L)
-        val next = ShadowDialog.getLatestDialog() as AlertDialog
+        // Drain the exact onDismiss and mode-reselection callback before
+        // issuing the next independent choice, as actual keypad use does.
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        val next = selectFourth()
         next.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
-        assertEquals("auto", Settings.viewMode(ctx))
+        awaitSyncUi("User confirmed automatic images") { Settings.viewMode(ctx) == "auto" && !next.isShowing }
         Settings.setViewMode(ctx, "textimg")
         controller.pause().stop().destroy()
     }

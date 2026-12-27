@@ -159,6 +159,9 @@ class SetupActivity : SoftKeyActivity() {
         val provAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, providerLabels)
         provAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         provider.adapter = provAdapter
+        // Backing spinner is intentionally hidden. Explicitly select the first
+        // provider before the wizard uses its value, even before a layout pass.
+        provider.setSelection(0, false)
         providerList.adapter = ArrayAdapter(this, R.layout.setup_provider_row, providerLabels)
         providerList.choiceMode = ListView.CHOICE_MODE_SINGLE
         providerList.setOnItemClickListener { _, _, position, _ ->

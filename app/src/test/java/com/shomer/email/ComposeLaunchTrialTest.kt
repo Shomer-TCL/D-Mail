@@ -8,6 +8,7 @@ import android.widget.EditText
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.ComposerJournal
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.PendingTextBudget
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.ComposeActivity
@@ -39,7 +40,7 @@ class ComposeLaunchTrialTest {
     private fun seed() {
         AccountStore.save(ctx, account)
         Settings.setSignature(ctx, account.id, "David")
-        assertTrue(MailDb.get(ctx).observeMailbox(account.id, "INBOX", 42L, 1L))
+        assertTrue(MailDb.get(ctx).observeMailbox(account.id, "INBOX", 42L, ImapService.observationBarrier()))
     }
 
     private fun launch(text: String): Intent {
@@ -91,10 +92,10 @@ class ComposeLaunchTrialTest {
         assertNull(ComposeLaunchSeed(ctx).load(token, account.id))
         // Fresh stage for the updated exact configuration.
         AccountStore.save(ctx, account)
-        assertTrue(MailDb.get(ctx).observeMailbox(account.id, "INBOX", 42L, 2L))
+        assertTrue(MailDb.get(ctx).observeMailbox(account.id, "INBOX", 42L, ImapService.observationBarrier()))
         val mailbox = launch("Message")
         val next = checkNotNull(mailbox.getStringExtra(ComposeLaunchSeed.EXTRA))
-        assertTrue(MailDb.get(ctx).observeMailbox(account.id, "INBOX", 43L, 3L))
+        assertTrue(MailDb.get(ctx).observeMailbox(account.id, "INBOX", 43L, ImapService.observationBarrier()))
         assertNull(ComposeLaunchSeed(ctx).load(next, account.id))
     }
 

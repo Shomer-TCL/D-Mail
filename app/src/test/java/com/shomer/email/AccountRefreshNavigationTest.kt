@@ -357,8 +357,14 @@ class AccountRefreshNavigationTest {
                 waitFor(a, "Both visible compact account counts") {
                     accountVisibleCount(a, slow.email) == "617" && accountVisibleCount(a, healthy.email) == "42"
                 }
+                // This fixture begins in Android touch mode. Enter keypad focus
+                // explicitly (as the native D-pad does) before asserting ownership.
+                controller.windowFocusChanged(true)
+                layoutFlip(a)
                 val row = checkNotNull(accountRow(a, healthy.email))
-                assertTrue(row.requestFocus())
+                assertTrue("Enter keypad focus on the exact healthy account", row.requestFocusFromTouch())
+                assertFalse("Keypad mode established", row.isInTouchMode)
+                assertTrue("Healthy account actually owns focus", row.hasFocus())
                 assertEquals(android.view.View.VISIBLE, a.findViewById<android.view.View>(R.id.accountTouchBar).visibility)
                 SoftKeys.setCustomCodes(ctx, android.view.KeyEvent.KEYCODE_SOFT_LEFT, android.view.KeyEvent.KEYCODE_SOFT_RIGHT)
                 SoftKeys.setMode(ctx, "custom")
@@ -367,6 +373,9 @@ class AccountRefreshNavigationTest {
                 assertEquals(android.view.View.GONE, a.findViewById<android.view.View>(R.id.accountTouchBar).visibility)
                 assertEquals(android.view.View.VISIBLE, a.findViewById<android.view.View>(R.id.softkeyBar).visibility)
                 assertEquals(a.getString(R.string.list_soft_menu), a.findViewById<android.widget.TextView>(R.id.softLeftLabel).text.toString())
+                waitFor(a, "Bar change preserves existing healthy account focus") {
+                    accountRow(a, healthy.email)?.hasFocus() == true
+                }
                 assertTrue(checkNotNull(accountRow(a, healthy.email)).hasFocus())
                 SoftKeys.setMode(ctx, "off")
                 controller.pause().resume()
