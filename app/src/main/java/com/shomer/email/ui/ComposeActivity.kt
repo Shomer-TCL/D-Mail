@@ -515,7 +515,6 @@ class ComposeActivity : SoftKeyActivity() {
             acquireEditorAttachments()
         }
         savedInstanceState?.let { state ->
-            restoreSelection(state)
             val fieldId = state.getInt("contactPermissionField", View.NO_ID)
             val digest = state.getString("contactPermissionState")
             val title = state.getString("contactPermissionTitle")
@@ -563,6 +562,8 @@ class ComposeActivity : SoftKeyActivity() {
         // Rejoining in-process can see an enqueued checkpoint before it reaches
         // disk. Retry that local write from the new editor, not the old Activity.
         if (existingSave == null && resumeCheckpoint != null) writeRecovery(strict = true, force = true)
+        // Restore after all visibility, soft-key bar and editor setup is final.
+        savedInstanceState?.let(::restoreSelection)
     }
 
     private fun beginQuoteEdit() {
@@ -825,14 +826,24 @@ class ComposeActivity : SoftKeyActivity() {
         if (target.visibility != View.VISIBLE || !target.isEnabled) return
         target.requestFocus()
         val generation = ++restoreFocusGeneration
-        // A worker-bound replacement content tree can receive Android's
-        // initial focus after the first request, unlike the old synchronous
-        // onCreate. One guarded post lets the selected field win; any user
-        // input, later restore, pause, or destruction invalidates it.
-        target.post {
+        // Async content replacement can receive framework default focus during
+        // its first traversal, after the first request. Reassert once on the
+        // actual first layout, not only on the handler queue. Any intervening
+        // user input, newer restore, pause or destruction invalidates both.
+        fun reassert() {
             if (generation == restoreFocusGeneration && !closed && !isFinishing && !isDestroyed &&
                 target.isShown && target.isEnabled && !target.hasFocus()) target.requestFocus()
         }
+        val decor = window.decorView
+        val observer = decor.viewTreeObserver
+        observer.addOnGlobalLayoutListener(object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (observer.isAlive) observer.removeOnGlobalLayoutListener(this)
+                else if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                reassert()
+            }
+        })
+        target.post { reassert() }
     }
 
     private fun scheduleRecovery() {

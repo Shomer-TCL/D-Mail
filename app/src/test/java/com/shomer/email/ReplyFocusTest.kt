@@ -105,9 +105,14 @@ class ReplyFocusTest {
 
     @Test fun recreationPreservesUserChosenFocusAndSelectionInsteadOfResettingReply() {
         seed()
-        val controller = Robolectric.buildActivity(ComposeActivity::class.java, actionIntent(reply = true)).setup().awaitComposer()
+        val controller = Robolectric.buildActivity(ComposeActivity::class.java, actionIntent(reply = true))
+            .setup().awaitComposer().windowFocusChanged(true)
         try {
             val original = controller.get()
+            awaitComposeCondition("Original reply content and window must be attached before user navigation") {
+                original.findViewById<View>(R.id.composeBody).isAttachedToWindow &&
+                    original.window.decorView.hasWindowFocus()
+            }
             original.findViewById<View>(R.id.replyRecipientSummary).performClick()
             val subject = original.findViewById<EditText>(R.id.composeSubject)
             assertTrue(subject.requestFocus())
@@ -116,15 +121,19 @@ class ReplyFocusTest {
             body.setSelection(4)
             // Programmatically changing a second EditText's selection is
             // not a physical navigation action. Pin the intended real focus.
-            assertTrue(subject.requestFocus())
-            assertTrue(subject.hasFocus())
+            assertTrue(subject.requestFocusFromTouch())
+            awaitComposeCondition("User-selected subject must own focus in the visible editor") {
+                original.currentFocus === subject && subject.hasFocus()
+            }
             val originalText = body.text.toString()
             controller.recreate()
-            controller.awaitComposer()
+            controller.awaitComposer().windowFocusChanged(true)
             val restored = controller.get()
             val restoredSubject = restored.findViewById<EditText>(R.id.composeSubject)
             val restoredBody = restored.findViewById<EditText>(R.id.composeBody)
-            awaitComposeCondition("Restored subject must regain actual focus after layout") { restoredSubject.hasFocus() }
+            awaitComposeCondition("Restored subject must regain actual focus after layout") {
+                restoredSubject.isAttachedToWindow && restored.currentFocus === restoredSubject && restoredSubject.hasFocus()
+            }
             assertTrue(restoredSubject.hasFocus())
             assertEquals(2, restoredSubject.selectionStart)
             assertEquals(4, restoredBody.selectionStart)
