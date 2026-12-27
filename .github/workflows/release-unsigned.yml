@@ -66,9 +66,11 @@ jobs:
           path: |
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
+            ~/.m2/repository/org/robolectric/android-all-instrumented
           key: shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-release-unsigned-release-apk-${{ matrix.flavor }}-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/release-unsigned.yml') }}
           restore-keys: |
             shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-release-unsigned-release-apk-${{ matrix.flavor }}-
+            shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-android-e2e-android-11-${{ matrix.flavor }}-
       - name: Restore checksum-pinned Gradle distribution
         id: gradle_distribution
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -109,6 +111,7 @@ jobs:
           path: |
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
+            ~/.m2/repository/org/robolectric/android-all-instrumented
           key: ${{ steps.shomer_dependencies.outputs.cache-primary-key }}
       - name: Verify and stage the one unsigned APK
         run: |
