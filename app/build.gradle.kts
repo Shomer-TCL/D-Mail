@@ -52,6 +52,19 @@ android {
     val hasKeystore = !maxDebugTrial && System.getenv("KEYSTORE_PASSWORD") != null && file(keystorePath).exists()
 
     signingConfigs {
+        // CI explicitly creates this disposable debug-only key in its temp
+        // directory. Never infer its location from Gradle's default user home.
+        if (maxDebugTrial) {
+            providers.gradleProperty("maxDebugTrialKeystore").orNull?.let { path ->
+                getByName("debug") {
+                    storeFile = file(path)
+                    storePassword = "android"
+                    keyAlias = "androiddebugkey"
+                    keyPassword = "android"
+                    storeType = "JKS"
+                }
+            }
+        }
         if (hasKeystore) {
             create("release") {
                 storeFile = file(keystorePath)
