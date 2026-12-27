@@ -36,7 +36,7 @@ class AccountRefreshNavigationTest {
     private fun waitUntil(why: String, condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
         do {
-            shadowOf(Looper.getMainLooper()).idle()
+            shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
             if (condition()) return
             Thread.sleep(20)
         } while (System.nanoTime() < deadline)
@@ -97,19 +97,31 @@ class AccountRefreshNavigationTest {
     @Test fun unsuccessfulRefreshIsRetriedOnTheNextVisitAndUpdatesVisibleCount() {
         prepare()
         val calls = AtomicInteger()
-        val c = Robolectric.buildActivity(AccountsActivity::class.java)
-        val a = c.get()
+        val first = Robolectric.buildActivity(AccountsActivity::class.java)
+        val a = first.get()
         a.fetchInboxOverview = { _, _, _, _, _, _ ->
-            if (calls.incrementAndGet() == 1) ImapService.InboxOverview(-1, null)
-            else ImapService.InboxOverview(42, null)
+            calls.incrementAndGet()
+            ImapService.InboxOverview(-1, null)
         }
         try {
-            c.setup()
-            waitUntil("Initial refresh didn't run") { calls.get() == 1 }
-            c.pause().resume()
-            waitUntil("A failed refresh blocked the next visit") {
-                calls.get() >= 2 && countLabel(a) == liveLabel(a, 42)
+            first.setup()
+            val cached = a.getString(R.string.unread_count_cached, liveLabel(a, 0))
+            waitUntil("Initial failed request didn't display the cached count") {
+                calls.get() >= 1 && countLabel(a) == cached
             }
-        } finally { c.pause().stop().destroy() }
+        } finally { first.pause().stop().destroy() }
+        val previousCalls = calls.get()
+        val next = Robolectric.buildActivity(AccountsActivity::class.java)
+        val b = next.get()
+        b.fetchInboxOverview = { _, _, _, _, _, _ ->
+            calls.incrementAndGet()
+            ImapService.InboxOverview(42, null)
+        }
+        try {
+            next.setup()
+            waitUntil("Reopened Accounts did not request fresh count after a failed visit") {
+                calls.get() > previousCalls && countLabel(b) == liveLabel(b, 42)
+            }
+        } finally { next.pause().stop().destroy() }
     }
 }
