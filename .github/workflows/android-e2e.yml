@@ -15,6 +15,7 @@ jobs:
       FLAVOR: gefilte
       EDITION: Gefilte
       DMAIL_MAX_DEBUG_TRIAL: '1'
+      DMAIL_MAX_STORE_TRIAL: '1'
     steps:
       - name: Put Android SDK command-line tools on PATH
         # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.

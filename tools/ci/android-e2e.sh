@@ -92,7 +92,14 @@ for flavor in "${flavors[@]}"; do
   printf '%s\n' "$result"
   (( instrument_status == 0 )) || failed+=" $flavor"
   mkdir -p "shots/$flavor"
-  if ! adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor"; then
+  if [[ ${DMAIL_MAX_STORE_TRIAL:-0} == 1 ]]; then
+    # This opt-in trial is intentionally non-debuggable. Android correctly
+    # denies run-as; do not bypass its app sandbox, even on the CI emulator.
+    # Keep the actual screen and full instrumentation result instead.
+    [[ ${DMAIL_MAX_DEBUG_TRIAL:-0} == 1 && "$package" == com.shomer.email.gefilte.debug ]]
+    adb exec-out screencap -p > "shots/$flavor/store-trial-final.png"
+    echo "Store trial: captured final emulator screen without run-as"
+  elif ! adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor"; then
     echo "Could not retrieve the $flavor device evidence" >&2
     failed+=" $flavor"
   fi
