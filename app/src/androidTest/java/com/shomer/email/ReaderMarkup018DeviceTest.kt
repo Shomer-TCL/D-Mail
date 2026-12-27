@@ -51,15 +51,6 @@ class ReaderMarkup018DeviceTest {
     private fun sees(value: String) = inst.uiAutomation.rootInActiveWindow
         ?.findAccessibilityNodeInfosByText(value)?.any { it.isVisibleToUser } == true
 
-    private fun clickVisible(label: String) {
-        waitFor("visible native $label") { sees(label) }
-        val node = checkNotNull(inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
-            ?.firstOrNull { it.isVisibleToUser })
-        val clickable = generateSequence(node) { it.parent }.firstOrNull { it.isClickable }
-        assertTrue("Native $label selection", clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
-        inst.waitForIdleSync()
-    }
-
     @Test fun malformedPlainDocumentScrollsBothWaysAndOffersDeliberateActions() {
         val id = "reader018-${System.nanoTime()}"
         val folder = "INBOX"
@@ -176,6 +167,43 @@ class ReaderMarkup018DeviceTest {
                 shot("action-$index")
                 key(KeyEvent.KEYCODE_DPAD_CENTER)
             }
+            fun chooseMode(position: Int, label: String) {
+                val meta = activity.findViewById<android.widget.TextView>(R.id.readMeta)
+                inst.runOnMainSync {
+                    assertTrue("Reader mode shortcut is visible and actionable", meta.isShown && meta.isClickable)
+                    assertTrue("Reader mode picker requested", meta.performClick())
+                }
+                // A single-choice picker opens at its checked mode. At 240x320
+                // Text only (row 0) may be above the initially visible list.
+                // Do not require that offscreen accessibility node to appear.
+                waitFor("native view-mode ListView owns input focus") {
+                    var readerHasWindow = false
+                    inst.runOnMainSync { readerHasWindow = activity.hasWindowFocus() }
+                    !readerHasWindow &&
+                        inst.uiAutomation.rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                            ?.className?.toString() == "android.widget.ListView"
+                }
+                shot("mode-picker-$position")
+                // Four source-defined modes, so at most three Up moves reach
+                // the beginning. All physical events use matching downTime.
+                repeat(3) { key(KeyEvent.KEYCODE_DPAD_UP) }
+                repeat(position) { key(KeyEvent.KEYCODE_DPAD_DOWN) }
+                // The selected row is now reachable; an exposed native label is
+                // additional evidence. The actual persisted-to-current visual
+                // mode label and content assertions below prove the selection
+                // even if Android's native accessibility tree omits its row.
+                val rows = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label).orEmpty()
+                if (rows.isNotEmpty()) assertTrue("Selected $label is visible", rows.any { it.isVisibleToUser })
+                shot("mode-selected-$position")
+                key(KeyEvent.KEYCODE_DPAD_CENTER)
+                waitFor("reader returns with mode $label") {
+                    var selected = false
+                    inst.runOnMainSync {
+                        selected = activity.hasWindowFocus() && meta.text.toString() == label
+                    }
+                    selected
+                }
+            }
             assertEquals(raw, db.message(id, folder, uid, validity)?.bodyPlain)
             waitFor("sanitized reader layout") { readerReady() }
             shot("initial")
@@ -248,8 +276,7 @@ class ReaderMarkup018DeviceTest {
                 // On image editions verify all three real reader modes against the
                 // malformed plaintext part, not just the HTML table reproduction.
                 var oldIds = choices().map { it.id }
-                inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.readMeta).performClick() }
-                clickVisible(ctx.getString(R.string.reader_mode_text))
+                chooseMode(0, ctx.getString(R.string.reader_mode_text))
                 waitFor("Text-only repaired reader") {
                     readerReady() && choices().isNotEmpty() && choices().map { it.id } != oldIds &&
                         choices().none { it.action is ReaderMarkup.Action.Image }
@@ -259,8 +286,7 @@ class ReaderMarkup018DeviceTest {
                 assertEquals(0, findCount("External image"))
                 shot("text-only")
                 oldIds = choices().map { it.id }
-                inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.readMeta).performClick() }
-                clickVisible(ctx.getString(R.string.reader_mode_manual))
+                chooseMode(1, ctx.getString(R.string.reader_mode_manual))
                 waitFor("Text+images repaired reader with blocked image actions") {
                     readerReady() && choices().map { it.id } != oldIds &&
                         choices().count { it.action is ReaderMarkup.Action.Image } == 2

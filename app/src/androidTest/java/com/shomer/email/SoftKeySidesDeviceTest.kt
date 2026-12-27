@@ -34,6 +34,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -461,12 +462,29 @@ class SoftKeySidesDeviceTest {
             compose.findViewById<EditText>(R.id.composeBody).setText("Hello")
         }
         left()
-        dialog(compose, R.string.draft_save, "4-compose-left")
-        assertTrue(sees(ctx.getString(R.string.contacts_add_to)))
+        // The consolidated Options menu has five rows in an attachment edition.
+        // Its last row need not be in the initial 240x320 accessibility viewport.
+        // First verify the actual dialog, then navigate its real rows with the
+        // physical D-pad instead of timing out waiting for an off-screen label.
+        dialog(compose, R.string.compose_options, "4-compose-left")
+        fun visibleOption(label: String): android.view.accessibility.AccessibilityNodeInfo? =
+            inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
+                ?.firstOrNull { it.text?.toString() == label && it.isVisibleToUser }
+        fun findOptionByKey(label: String, key: Int) {
+            repeat(8) { if (visibleOption(label) == null) press(key) }
+            assertNotNull("Options row must be reachable with the physical keypad: $label", visibleOption(label))
+        }
+        val recipients = ctx.getString(R.string.compose_recipients)
+        val contacts = ctx.getString(R.string.contacts_add_to)
+        val save = ctx.getString(R.string.draft_save)
+        findOptionByKey(recipients, KeyEvent.KEYCODE_DPAD_UP)
+        findOptionByKey(contacts, KeyEvent.KEYCODE_DPAD_DOWN)
+        findOptionByKey(save, KeyEvent.KEYCODE_DPAD_DOWN)
+        shot("4-compose-save-option")
         if (FlavorConfig.ATTACHMENTS) {
             val attachLabel = ctx.getString(R.string.compose_attach)
-            val node = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(attachLabel)
-                ?.firstOrNull { it.text?.toString() == attachLabel }
+            findOptionByKey(attachLabel, KeyEvent.KEYCODE_DPAD_UP)
+            val node = visibleOption(attachLabel)
             assertTrue("Attachment source remains available from Options",
                 node?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
             dialog(compose, R.string.attach_source_title, "4a-attach-sources")
