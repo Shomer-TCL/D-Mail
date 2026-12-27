@@ -11,6 +11,8 @@ import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailText
 import com.shomer.email.mail.ReplyRouting
@@ -72,10 +74,10 @@ internal object MessageComposeActions {
         return PreparedSource(source, copy?.text ?: source.bodyPlain, copy?.truncated == true)
     }
 
-    fun reply(context: Context, account: MailAccount, source: MailDb.CachedMessage, all: Boolean,
+    suspend fun reply(context: Context, account: MailAccount, source: MailDb.CachedMessage, all: Boolean,
               valid: () -> Boolean = { true }): AlertDialog? = reply(context, account, prepare(source), all, valid)
 
-    fun reply(context: Context, account: MailAccount, prepared: PreparedSource, all: Boolean,
+    suspend fun reply(context: Context, account: MailAccount, prepared: PreparedSource, all: Boolean,
               valid: () -> Boolean = { true }): AlertDialog? {
         val source = prepared.message
         if (!source.hasReplyHeaders || !valid()) { unavailable(context); return null }
@@ -103,15 +105,15 @@ internal object MessageComposeActions {
             .putExtra(ComposeActivity.EXTRA_TO, recipients.to).putExtra(ComposeActivity.EXTRA_CC, recipients.cc)
             .putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Re:"))
             .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, source.messageId).putExtra(ComposeActivity.EXTRA_REFERENCES, refs)
-        return launch(context, draft, if (original == null) "" else "\n\n", original.orEmpty(),
+        return launch(context, account, draft, if (original == null) "" else "\n\n", original.orEmpty(),
             quote = original != null, attachmentsExcluded = false, unquoted = unquoted,
             sourceShortened = prepared.shortened, valid = valid)
     }
 
-    fun forward(context: Context, account: MailAccount, source: MailDb.CachedMessage,
+    suspend fun forward(context: Context, account: MailAccount, source: MailDb.CachedMessage,
                 valid: () -> Boolean = { true }): AlertDialog? = forward(context, account, prepare(source), valid)
 
-    fun forward(context: Context, account: MailAccount, prepared: PreparedSource,
+    suspend fun forward(context: Context, account: MailAccount, prepared: PreparedSource,
                 valid: () -> Boolean = { true }): AlertDialog? {
         val source = prepared.message
         if (needsFetch(source, false) || !valid()) { unavailable(context); return null }
@@ -129,41 +131,62 @@ internal object MessageComposeActions {
         val header = context.getString(R.string.forward_header, source.fromName, source.fromEmail, source.subject)
         val draft = composer(context, account).putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Fwd:"))
             .putExtra(ComposeActivity.EXTRA_RESPONSE_ORIGIN, com.shomer.email.mail.ResponseOrigin.of(account, source, true))
-        return launch(context, draft, "\n\n$header\n\n", body,
+        return launch(context, account, draft, "\n\n$header\n\n", body,
             quote = false, attachmentsExcluded = source.blockedParts > 0 || source.hasAttachment,
             unquoted = false, sourceShortened = prepared.shortened, valid = valid)
     }
 
-    private fun launch(context: Context, draft: Intent, prefix: String, text: String,
+    private suspend fun launch(context: Context, account: MailAccount, draft: Intent, prefix: String, text: String,
                        quote: Boolean, attachmentsExcluded: Boolean, unquoted: Boolean,
                        sourceShortened: Boolean, valid: () -> Boolean): AlertDialog? {
         if (!valid()) return null
-        val body = ComposeSeed.putBody(draft, prefix, text, quote)
-        if (body == null) {
-            headerTooLarge(context)
+        val store = ComposeLaunchSeed(context)
+        var staged: ComposeLaunchSeed.Prepared? = null
+        val prepared = try {
+            withContext(Dispatchers.IO) { staged = store.stage(draft, account, prefix, text, quote); staged }
+        } catch (e: CancellationException) { staged?.let { store.retireSoon(it.token) }; throw e }
+        catch (_: Exception) { null }
+        if (prepared == null) {
+            unavailable(context)
             return null
         }
-        val shortened = sourceShortened || body.truncated
+        draft.putExtra(ComposeLaunchSeed.EXTRA, prepared.token)
+        // Cleanup is small, private and independent of Activity lifetime.
+        fun retire() = store.retireSoon(prepared.token)
+        var started = false
+        fun open(): Boolean {
+            if (!valid()) { retire(); return false }
+            started = runCatching { context.startActivity(draft) }.isSuccess
+            if (!started) retire()
+            return started
+        }
+        if (!valid()) { retire(); return null }
         val notes = buildList {
             if (unquoted) add(context.getString(R.string.compose_original_not_available))
-            if (shortened) add(context.getString(R.string.compose_quote_truncated))
+            if (sourceShortened || prepared.shortened) add(context.getString(R.string.compose_quote_truncated))
             if (attachmentsExcluded) add(context.getString(R.string.forward_text_only_explanation))
         }
         if (notes.isEmpty()) {
-            if (valid()) context.startActivity(draft)
+            open()
             return null
         }
+        // Dismiss listener is owned by the caller; explicit cancel and Back
+        // clean up immediately. Other obsolete launches expire automatically.
         return AlertDialog.Builder(context).setMessage(notes.joinToString("\n\n"))
-            .setPositiveButton(when {
-                unquoted -> R.string.compose_reply_without_quote
-                shortened -> R.string.compose_use_shortened_text
-                else -> R.string.forward_without_attachments
-            }) { _, _ -> if (valid()) context.startActivity(draft) }
-            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys().apply {
-                getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
-                    isFocusableInTouchMode = true
-                    requestFocus()
-                }
+            .setPositiveButton(R.string.compose_continue) { _, _ -> open() }
+            .setNegativeButton(android.R.string.cancel) { _, _ -> retire() }
+            .setOnCancelListener { retire() }
+            .show().apply {
+                wireExplicitConfirmationKeys(focusPositive = true)
+                // The calling screen owns OnDismissListener. Retire a canceled
+                // or obsolete dialog handoff even when it uses dismiss() not cancel().
+                window?.decorView?.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: android.view.View) = Unit
+                    override fun onViewDetachedFromWindow(v: android.view.View) {
+                        v.removeOnAttachStateChangeListener(this)
+                        if (!started) retire()
+                    }
+                })
             }
     }
 

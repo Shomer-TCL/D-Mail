@@ -21,6 +21,8 @@ class SoftKeyLearnActivity : ScaledActivity() {
     private var pressed: Press? = null
     private var leftCode: Int = 0
     private var rightCode: Int = 0
+    private lateinit var step: TextView
+    private lateinit var explanation: TextView
     private lateinit var prompt: TextView
     private lateinit var captured: TextView
     private lateinit var hint: TextView
@@ -33,6 +35,8 @@ class SoftKeyLearnActivity : ScaledActivity() {
         setContentView(R.layout.activity_softkey_learn)
         softLeft = findViewById(R.id.softLeftLabel)
         softRight = findViewById(R.id.softRightLabel)
+        step = findViewById(R.id.learnStep)
+        explanation = findViewById(R.id.learnExplanation)
         prompt = findViewById(R.id.learnPrompt)
         captured = findViewById(R.id.learnCaptured)
         hint = findViewById(R.id.learnHint)
@@ -45,6 +49,7 @@ class SoftKeyLearnActivity : ScaledActivity() {
             SoftKeys.setMode(this, "custom")
             finish()
         }
+        findViewById<Button>(R.id.learnCancel).setOnClickListener { finish() }
         renderCapture()
     }
 
@@ -66,16 +71,27 @@ class SoftKeyLearnActivity : ScaledActivity() {
 
     private fun renderCapture() {
         captured.text = when {
-            rightCode != 0 -> getString(R.string.learn_captured_both, leftCode, rightCode)
-            leftCode != 0 -> getString(R.string.learn_captured_left, leftCode)
-            else -> ""
+            rightCode != 0 -> getString(R.string.learn_ux_both_recorded)
+            leftCode != 0 -> getString(R.string.learn_ux_left_recorded)
+            else -> getString(R.string.learn_ux_waiting)
         }
         prompt.text = getString(when {
             rightCode != 0 -> R.string.learn_done
             leftCode != 0 -> R.string.learn_press_right
             else -> R.string.learn_press_left
         })
+        step.setText(when {
+            rightCode != 0 -> R.string.learn_ux_ready
+            leftCode != 0 -> R.string.learn_ux_step_two
+            else -> R.string.learn_ux_step_one
+        })
+        explanation.setText(when {
+            rightCode != 0 -> R.string.learn_ux_save_help
+            leftCode != 0 -> R.string.learn_ux_right_help
+            else -> R.string.learn_ux_left_help
+        })
         saveButton.isEnabled = leftCode != 0 && rightCode != 0
+        saveButton.visibility = if (saveButton.isEnabled) android.view.View.VISIBLE else android.view.View.GONE
         updateBar()
     }
 
@@ -111,7 +127,7 @@ class SoftKeyLearnActivity : ScaledActivity() {
                 keyCode != KeyEvent.KEYCODE_DPAD_CENTER &&
                 keyCode != KeyEvent.KEYCODE_ENTER
             ) {
-                hint.text = getString(R.string.learn_reserved, keyCode)
+                hint.text = getString(R.string.learn_ux_reserved)
             }
             return super.onKeyDown(keyCode, event)
         }

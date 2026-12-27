@@ -35,16 +35,18 @@ internal object StructuredSearchForm {
         var scope = initialScope
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            val p = (12 * resources.displayMetrics.density).toInt()
+            val p = (8 * resources.displayMetrics.density).toInt()
             setPadding(p, 0, p, p)
         }
-        fun label(res: Int) = TextView(context).apply { setText(res); column.addView(this) }
+        fun label(res: Int) = TextView(context).apply { setText(res); textSize = 12f; column.addView(this) }
         fun field(res: Int, value: String, date: Boolean = false): EditText {
             val title = label(res)
             return EditText(context).apply {
                 id = View.generateViewId()
                 title.labelFor = id
                 setSingleLine()
+                textSize = 14f
+                minHeight = (36 * resources.displayMetrics.density).toInt()
                 inputType = if (date) InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_DATE
                     else InputType.TYPE_CLASS_TEXT
                 filters = arrayOf(InputFilter.LengthFilter(if (date) 10 else MAX_TEXT))
@@ -112,6 +114,7 @@ internal object StructuredSearchForm {
             .setPositiveButton(R.string.search_go, null)
             .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()
+        dialog.window?.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
         dialog.setOnDismissListener { if (!submitted) cancelled() }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             var lo: Long? = null

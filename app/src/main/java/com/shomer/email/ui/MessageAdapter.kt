@@ -130,7 +130,7 @@ class MessageAdapter(
         // the warm day palette. Night keeps its previous opacity exactly.
         val light = (holder.itemView.resources.configuration.uiMode and
             android.content.res.Configuration.UI_MODE_NIGHT_MASK) != android.content.res.Configuration.UI_MODE_NIGHT_YES
-        val alpha = if (e.seen) (if (light) 0.85f else 0.55f) else 1f
+        val alpha = if (e.seen) (if (light) 0.90f else 0.85f) else 1f
         holder.from.alpha = alpha
         holder.subject.alpha = alpha
         holder.date.alpha = alpha

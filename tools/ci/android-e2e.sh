@@ -15,6 +15,10 @@ if (( $# == 1 )); then
   esac
 fi
 
+if [[ ${DMAIL_MAX_DEBUG_TRIAL:-0} == 1 ]]; then
+  [[ $# == 1 && ${1:-} == gefilte ]] || { echo "Trial mode requires exactly gefilte" >&2; exit 2; }
+fi
+
 # Use a fresh, non-Google AOSP device. Do not point this check at a physical phone.
 image='system-images;android-30;default;x86_64'
 sdkmanager 'emulator' "$image"
@@ -74,6 +78,7 @@ for flavor in "${flavors[@]}"; do
     kosher) package=com.shomer.email ;;
     *) package="com.shomer.email.$flavor" ;;
   esac
+  if [[ ${DMAIL_MAX_DEBUG_TRIAL:-0} == 1 ]]; then package=com.shomer.email.gefilte.debug; fi
   adb install "${apks[0]}"
   python3 tools/ci/android_smoke.py "$package"
 
@@ -83,7 +88,7 @@ for flavor in "${flavors[@]}"; do
   adb install "${tests[0]}"
   adb shell wm size 240x320
   instrument_status=0
-  result=$(timeout 480s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner") || instrument_status=$?
+  result=$(timeout "$(if [[ ${DMAIL_MAX_DEBUG_TRIAL:-0} == 1 ]]; then echo 720s; else echo 480s; fi)" adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner") || instrument_status=$?
   printf '%s\n' "$result"
   (( instrument_status == 0 )) || failed+=" $flavor"
   mkdir -p "shots/$flavor"

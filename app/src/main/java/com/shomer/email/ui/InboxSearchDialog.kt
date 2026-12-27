@@ -14,6 +14,7 @@ internal fun showInboxSearchDialog(
 ): AlertDialog {
     val field = EditText(context).apply {
         setSingleLine()
+        textSize = 14f
         filters = arrayOf(InputFilter.LengthFilter(maxLength))
         hint = context.getString(R.string.search_hint)
         setText(initialQuery)

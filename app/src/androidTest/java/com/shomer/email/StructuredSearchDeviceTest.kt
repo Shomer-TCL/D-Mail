@@ -108,6 +108,10 @@ class StructuredSearchDeviceTest {
         add(a, "INBOX", 7, 3, "alice@example.test", "Already read", true, AttachmentState.ABSENT)
         add(a, "Trash", 8, 1, "alice@example.test", "Search excluded trash", false, AttachmentState.PRESENT)
         add(b, "Archive", 9, 1, "alice@example.test", "Search Beta", false, AttachmentState.PRESENT)
+        val originalMode = com.shomer.email.input.SoftKeys.mode(ctx)
+        val originalCodes = com.shomer.email.input.SoftKeys.customCodes(ctx)
+        com.shomer.email.input.SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
+        com.shomer.email.input.SoftKeys.setMode(ctx, "custom")
         val inbox = inst.startActivitySync(Intent(ctx, MessageListActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, a.id)
             .putExtra(MessageListActivity.EXTRA_FOLDER, "INBOX")) as MessageListActivity
@@ -117,7 +121,8 @@ class StructuredSearchDeviceTest {
             waitFor("underlying inbox") { ui { inbox.hasWindowFocus() &&
                 (inbox.findViewById<RecyclerView>(R.id.messageList).adapter?.itemCount ?: 0) >= 3 } }
             val inboxTitle = ui { inbox.findViewById<TextView>(R.id.listTitle).text.toString() }
-            ui { inbox.findViewById<Button>(R.id.moreButton).performClick() }
+            assertEquals(View.GONE, ui { inbox.findViewById<View>(R.id.mailTouchBar).visibility })
+            key(KeyEvent.KEYCODE_SOFT_LEFT)
             val label = ctx.getString(R.string.menu_search)
             fun searchMenuNode() = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
                 ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == label }
@@ -179,9 +184,10 @@ class StructuredSearchDeviceTest {
             // Both same-UID results retain distinct checkbox identities in Select mode.
             waitFor("offline search settles before bulk selection") {
                 ui { activity.findViewById<TextView>(R.id.structuredStatus).text.toString()
-                    .contains(ctx.getString(R.string.structured_partial_fmt, 2, 2)) }
+                    .contains(ctx.getString(R.string.mailbox_search_partial, 2, 2)) }
             }
-            assertTrue(ui { activity.findViewById<Button>(R.id.structuredSelect).performClick() })
+            assertEquals(View.GONE, ui { activity.findViewById<View>(R.id.searchTouchBar).visibility })
+            key(KeyEvent.KEYCODE_SOFT_RIGHT)
             waitFor("Select mode's native controls and settled adapter") {
                 ui { activity.hasWindowFocus() && !list.hasPendingAdapterUpdates() &&
                     activity.findViewById<Button>(R.id.structuredSelect).text.toString() == ctx.getString(R.string.search_bulk_done) &&
@@ -300,6 +306,8 @@ class StructuredSearchDeviceTest {
             runCatching { screenshot("structured-bulk-failure") }
             throw failure
         } finally {
+            com.shomer.email.input.SoftKeys.setCustomCodes(ctx, originalCodes?.first ?: 0, originalCodes?.second ?: 0)
+            com.shomer.email.input.SoftKeys.setMode(ctx, originalMode)
             inst.removeMonitor(monitor)
             ui { search?.finish(); inbox.finish() }
             AccountStore.remove(ctx, a.id)

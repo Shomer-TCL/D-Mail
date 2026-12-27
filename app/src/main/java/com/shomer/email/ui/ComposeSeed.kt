@@ -1,34 +1,43 @@
 package com.shomer.email.ui
 
-import android.content.Intent
-import android.os.Parcel
-
-/** Bounds the complete internal Reply/Forward launch, not only the unquoted MIME source. */
+/** Canonical bounded Reply/Forward text formatting; launch payloads use private seeds. */
 internal object ComposeSeed {
-    const val MAX_INTENT_BYTES = 96 * 1024
     const val MAX_HEADER_CHARS = 8 * 1024
-    private const val ENVELOPE_RESERVE = 1024
 
     data class Body(val text: String, val truncated: Boolean)
 
-    private fun parcelSize(intent: Intent): Int {
-        val parcel = Parcel.obtain()
-        return try {
-            intent.writeToParcel(parcel, 0)
-            parcel.dataSize()
-        } finally {
-            parcel.recycle()
+    /** Canonical formatting, bounded by the actual UTF-8 pending body limit,
+     * rather than the UTF-16 size of the launch Intent. Never split a codepoint. */
+    fun formatForDraft(prefix: String, source: String, quote: Boolean, signature: String, splitForward: Boolean = false): Pair<ReplyQuote.Split, Boolean>? {
+        val limit = com.shomer.email.mail.PendingTextBudget.MAX_BODY_BYTES
+        if (prefix.length > limit) return null
+        val raw = formatBody(prefix, source, quote, limit)
+        fun split(text: String): ReplyQuote.Split {
+            val base = ReplyQuote.seed(text, signature, true, quote)
+            if (!splitForward) return base
+            val editable = if (signature.isNotBlank()) "\n\n-- \n$signature" else ""
+            return ReplyQuote.Split(editable, base.full.substring(editable.length))
         }
-    }
-
-    fun putBody(intent: Intent, prefix: String, source: String, quote: Boolean): Body? {
-        // Extras written here are Strings (two bytes per UTF-16 unit), with
-        // framing/alignment. Leave room for that framing, then measure again.
-        val budget = (MAX_INTENT_BYTES - parcelSize(intent) - ENVELOPE_RESERVE) / 2
-        if (budget < prefix.length || budget < 0) return null
-        val body = formatBody(prefix, source, quote, budget)
-        intent.putExtra(ComposeActivity.EXTRA_BODY, body.text)
-        return body.takeIf { parcelSize(intent) <= MAX_INTENT_BYTES }
+        val whole = split(raw.text)
+        if (whole.full.toByteArray(Charsets.UTF_8).size <= limit) return whole to raw.truncated
+        // Binary search UTF-16 prefixes by actual encoded size; find a complete
+        // unicode codepoint boundary. Preserve the unchanged canonical prefix.
+        if (split(prefix).full.toByteArray(Charsets.UTF_8).size > limit) return null
+        var lo = prefix.length
+        var hi = raw.text.length
+        while (lo < hi) {
+            val mid = lo + (hi - lo + 1) / 2
+            if (split(raw.text.substring(0, mid)).full.toByteArray(Charsets.UTF_8).size <= limit) lo = mid
+            else hi = mid - 1
+        }
+        if (lo in 1 until raw.text.length && raw.text[lo - 1].isHighSurrogate() && raw.text[lo].isLowSurrogate()) lo--
+        var result = split(raw.text.substring(0, lo))
+        while (result.full.toByteArray(Charsets.UTF_8).size > limit && lo > prefix.length) {
+            lo--
+            if (lo in 1 until raw.text.length && raw.text[lo - 1].isHighSurrogate() && raw.text[lo].isLowSurrogate()) lo--
+            result = split(raw.text.substring(0, lo))
+        }
+        return result.takeIf { it.full.toByteArray(Charsets.UTF_8).size <= limit }?.let { it to true }
     }
 
     fun formatBody(prefix: String, source: String, quote: Boolean, budget: Int): Body {

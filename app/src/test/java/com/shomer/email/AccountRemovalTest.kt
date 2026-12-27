@@ -61,7 +61,7 @@ class AccountRemovalTest {
         assertTrue(db.observeMailbox(target.id, "INBOX", 9L, 1L))
         assertTrue(db.observeMailbox(other.id, "INBOX", 10L, 1L))
         val editor = Robolectric.buildActivity(ComposeActivity::class.java,
-            Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, target.id)).setup()
+            Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, target.id)).setup().awaitComposer()
         try {
             assertEquals(AccountRemoval.Result.Blocked(0, 0, 0, 1), AccountRemoval.tryRemove(ctx, target.id))
         } finally { editor.pause().stop().destroy() }

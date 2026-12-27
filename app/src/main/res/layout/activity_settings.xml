@@ -1,254 +1,137 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/settingsScroll"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent">
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="12dp">
-
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/settings_title"
-            android:textAppearance="?attr/textAppearanceTitleMedium"
-            android:paddingBottom="10dp" />
-
-        <TextView
-            android:labelFor="@id/themeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/settings_theme" android:textStyle="bold" />
-        <Spinner android:id="@+id/themeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/textSizeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_text_size" android:textStyle="bold" />
-        <Spinner android:id="@+id/textSizeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/readBgSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_read_bg" android:textStyle="bold" />
-        <Spinner android:id="@+id/readBgSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/readFontSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_read_font" android:textStyle="bold" />
-        <Spinner android:id="@+id/readFontSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/sortSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_sort" android:textStyle="bold" />
-        <Spinner android:id="@+id/sortSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView android:id="@+id/viewModeLabel"
-            android:labelFor="@id/viewModeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp" android:visibility="gone"
-            android:text="@string/settings_view_mode" android:textStyle="bold" />
-        <Spinner android:id="@+id/viewModeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" android:visibility="gone" />
-
-        <TextView
-            android:labelFor="@id/unreadCountPeriodSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/unread_count_period" android:textStyle="bold" />
-        <Spinner android:id="@+id/unreadCountPeriodSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/unread_count_period_note"
-            android:textSize="11sp" android:alpha="0.7" />
-
-        <TextView
-            android:labelFor="@id/pageSizeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_page_size" android:textStyle="bold" />
-        <Spinner android:id="@+id/pageSizeSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/autoRefreshSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_auto_refresh" android:textStyle="bold" />
-        <Spinner android:id="@+id/autoRefreshSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/linksSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_links" android:textStyle="bold" />
-        <Spinner android:id="@+id/linksSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/tapContactsSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_tap_contacts" android:textStyle="bold" />
-        <Spinner android:id="@+id/tapContactsSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/notifySpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_notifications" android:textStyle="bold" />
-        <Spinner android:id="@+id/notifySpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/notify_start_note"
-            android:textSize="11sp" android:alpha="0.7" />
-
-        <Button android:id="@+id/notifyAccountsButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:visibility="gone" android:text="@string/notify_pick_title" />
-        <TextView
-            android:labelFor="@id/notifyDeliverySpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_notify_delivery" android:textStyle="bold" />
-        <Spinner android:id="@+id/notifyDeliverySpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/settings_notify_delivery_note"
-            android:textSize="11sp" android:alpha="0.7" />
-
-        <TextView
-            android:labelFor="@id/notifyPollSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_notify_poll_interval" android:textStyle="bold" />
-        <Spinner android:id="@+id/notifyPollSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/settings_notify_poll_note"
-            android:textSize="11sp" android:alpha="0.7" />
-
-        <Button android:id="@+id/notifyStatusButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/mailcheck_title" />
-        <Button android:id="@+id/notifySystemButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:visibility="gone" android:text="@string/notify_system_settings" />
-
-        <TextView
-            android:labelFor="@id/notifyContentSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_notify_content" android:textStyle="bold" />
-        <Spinner android:id="@+id/notifyContentSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:labelFor="@id/softkeySpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_softkeys" android:textStyle="bold" />
-        <Spinner android:id="@+id/softkeySpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/settings_softkeys_note"
-            android:textSize="11sp" android:alpha="0.7" />
-        <Button android:id="@+id/relearnSoftkeysButton" style="@style/DMail.Button"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/settings_softkeys_relearn" />
-
-        <TextView
-            android:labelFor="@id/prefetchSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/settings_prefetch" android:textStyle="bold" />
-        <Spinner android:id="@+id/prefetchSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:paddingTop="18dp"
-            android:text="@string/settings_about" android:textStyle="bold" />
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/about_url"
-            android:textSize="13sp" android:alpha="0.8" />
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/about_license"
-            android:textSize="11sp" android:alpha="0.6"
-            android:paddingTop="4dp" android:paddingBottom="8dp" />
-
-        <TextView android:id="@+id/versionText"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:textSize="12sp" android:alpha="0.8" />
-
-        <Button android:id="@+id/signatureButton" style="@style/DMail.Button"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/signature_open" />
-        <Button android:id="@+id/keyInfoButton" style="@style/DMail.Button"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:visibility="gone"
-            android:text="@string/keyinfo_open" />
-        <TextView android:id="@+id/keyInfoNote"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/keyinfo_open_note"
-            android:textSize="11sp" android:alpha="0.6"
-            android:visibility="gone"
-            android:paddingTop="4dp" android:paddingBottom="12dp" />
-    </LinearLayout>
-</ScrollView>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+    <TextView android:id="@+id/settingsHeader" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_title" android:textAppearance="?attr/textAppearanceTitleMedium" android:paddingStart="10dp" android:paddingBottom="5dp" android:textStyle="bold" android:paddingEnd="10dp" android:paddingTop="5dp" android:background="@color/cardBg" />
+    <ScrollView android:id="@+id/settingsScroll" android:layout_width="match_parent" android:layout_height="0dp" android:fillViewport="true" android:layout_weight="1">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="6dp">
+            <LinearLayout android:id="@+id/settingsCategoryMenu" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+                <LinearLayout android:id="@+id/settingsCatAppearance" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="39dp" android:orientation="vertical" android:paddingStart="10dp" android:paddingEnd="8dp" android:paddingTop="3dp" android:paddingBottom="3dp" android:layout_marginBottom="2dp" android:focusable="true" android:clickable="true" android:background="@drawable/ux_compact_row" android:gravity="center_vertical" android:contentDescription="@string/ux_settings_appearance" android:focusableInTouchMode="true">
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_appearance" android:textSize="13sp" android:textStyle="bold" />
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_appearance_desc" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                </LinearLayout>
+                <LinearLayout android:id="@+id/settingsCatSync" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="39dp" android:orientation="vertical" android:paddingStart="10dp" android:paddingEnd="8dp" android:paddingTop="3dp" android:paddingBottom="3dp" android:layout_marginBottom="2dp" android:focusable="true" android:clickable="true" android:background="@drawable/ux_compact_row" android:gravity="center_vertical" android:contentDescription="@string/ux_settings_sync" android:focusableInTouchMode="true">
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_sync" android:textSize="13sp" android:textStyle="bold" />
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_sync_desc" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                </LinearLayout>
+                <LinearLayout android:id="@+id/settingsCatNotifications" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="39dp" android:orientation="vertical" android:paddingStart="10dp" android:paddingEnd="8dp" android:paddingTop="3dp" android:paddingBottom="3dp" android:layout_marginBottom="2dp" android:focusable="true" android:clickable="true" android:background="@drawable/ux_compact_row" android:gravity="center_vertical" android:contentDescription="@string/ux_settings_notifications" android:focusableInTouchMode="true">
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_notifications" android:textSize="13sp" android:textStyle="bold" />
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_notifications_desc" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                </LinearLayout>
+                <LinearLayout android:id="@+id/settingsCatAccounts" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="39dp" android:orientation="vertical" android:paddingStart="10dp" android:paddingEnd="8dp" android:paddingTop="3dp" android:paddingBottom="3dp" android:layout_marginBottom="2dp" android:focusable="true" android:clickable="true" android:background="@drawable/ux_compact_row" android:gravity="center_vertical" android:contentDescription="@string/ux_settings_accounts" android:focusableInTouchMode="true">
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_accounts" android:textSize="13sp" android:textStyle="bold" />
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_accounts_desc" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                </LinearLayout>
+                <LinearLayout android:id="@+id/settingsCatKeypad" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="39dp" android:orientation="vertical" android:paddingStart="10dp" android:paddingEnd="8dp" android:paddingTop="3dp" android:paddingBottom="3dp" android:layout_marginBottom="2dp" android:focusable="true" android:clickable="true" android:background="@drawable/ux_compact_row" android:gravity="center_vertical" android:contentDescription="@string/ux_settings_keypad" android:focusableInTouchMode="true">
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_keypad" android:textSize="13sp" android:textStyle="bold" />
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_keypad_desc" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                </LinearLayout>
+                <LinearLayout android:id="@+id/settingsCatIdentity" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="39dp" android:orientation="vertical" android:paddingStart="10dp" android:paddingEnd="8dp" android:paddingTop="3dp" android:paddingBottom="3dp" android:layout_marginBottom="2dp" android:focusable="true" android:clickable="true" android:background="@drawable/ux_compact_row" android:gravity="center_vertical" android:contentDescription="@string/ux_settings_identity" android:focusableInTouchMode="true">
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_identity" android:textSize="13sp" android:textStyle="bold" />
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_identity_desc" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                </LinearLayout>
+            </LinearLayout>
+            <LinearLayout android:id="@+id/settingsAppearance" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/themeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_theme" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/themeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/textSizeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_text_size" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/textSizeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/readBgSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_read_bg" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/readBgSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/readFontSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_read_font" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/readFontSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/sortSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_sort" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/sortSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants" android:visibility="gone">
+                    <TextView android:id="@+id/viewModeLabel" android:labelFor="@id/viewModeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" android:text="@string/settings_view_mode" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/viewModeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:visibility="gone" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/linksSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_links" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/linksSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/tapContactsSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_tap_contacts" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/tapContactsSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+            </LinearLayout>
+            <LinearLayout android:id="@+id/settingsSync" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/unreadCountPeriodSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/unread_count_period" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/unreadCountPeriodSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/unread_count_period_note" android:textSize="11sp" android:alpha="0.7" />
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/pageSizeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_page_size" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/pageSizeSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/autoRefreshSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_auto_refresh" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/autoRefreshSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/prefetchSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_prefetch" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/prefetchSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp">
+                    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@id/threadedSpinner" android:text="@string/ux_settings_conversations" android:textSize="11sp" android:textStyle="bold" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/threadedSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="26dp" android:focusable="true" android:background="@android:color/transparent" android:spinnerMode="dialog" />
+                </LinearLayout>
+            </LinearLayout>
+            <LinearLayout android:id="@+id/settingsNotifications" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/notifySpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_notifications" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/notifySpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/notify_start_note" android:textSize="11sp" android:alpha="0.7" />
+                <Button android:id="@+id/notifyAccountsButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" android:text="@string/notify_pick_title" />
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/notifyDeliverySpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_notify_delivery" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/notifyDeliverySpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_notify_delivery_note" android:textSize="11sp" android:alpha="0.7" />
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/notifyPollSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_notify_poll_interval" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/notifyPollSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_notify_poll_note" android:textSize="11sp" android:alpha="0.7" />
+                <Button android:id="@+id/notifyStatusButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/mailcheck_title" />
+                <Button android:id="@+id/notifySystemButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" android:text="@string/notify_system_settings" />
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/notifyContentSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_notify_content" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/notifyContentSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+            </LinearLayout>
+            <LinearLayout android:id="@+id/settingsAccounts" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
+                <Button android:id="@+id/settingsManageAccounts" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_manage_accounts" style="@style/DMail.Button" />
+                <Button android:id="@+id/settingsAddAccount" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_settings_add_account" style="@style/DMail.Button" />
+            </LinearLayout>
+            <LinearLayout android:id="@+id/settingsKeypad" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/ux_compact_row" android:paddingStart="7dp" android:paddingEnd="4dp" android:paddingTop="3dp" android:paddingBottom="2dp" android:layout_marginBottom="2dp" android:minHeight="40dp" android:descendantFocusability="afterDescendants">
+                    <TextView android:labelFor="@id/softkeySpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_softkeys" android:textStyle="bold" android:textSize="11sp" android:textColor="?attr/colorOnSurfaceVariant" />
+                    <Spinner android:id="@+id/softkeySpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:focusable="true" android:background="@android:color/transparent" android:minHeight="26dp" android:spinnerMode="dialog" />
+                </LinearLayout>
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_softkeys_note" android:textSize="11sp" android:alpha="0.7" />
+                <Button android:id="@+id/relearnSoftkeysButton" style="@style/DMail.Button" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_softkeys_relearn" />
+                <Button android:id="@+id/keyInfoButton" style="@style/DMail.Button" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" android:text="@string/keyinfo_open" />
+                <TextView android:id="@+id/keyInfoNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/keyinfo_open_note" android:textSize="11sp" android:alpha="0.6" android:visibility="gone" android:paddingTop="4dp" android:paddingBottom="12dp" />
+                <Button android:id="@+id/settingsKeyGuide" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/ux_key_guide" style="@style/DMail.Button" />
+            </LinearLayout>
+            <LinearLayout android:id="@+id/settingsIdentity" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="18dp" android:text="@string/settings_about" android:textStyle="bold" />
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/about_url" android:textSize="13sp" android:alpha="0.8" />
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/about_license" android:textSize="11sp" android:alpha="0.6" android:paddingTop="4dp" android:paddingBottom="8dp" />
+                <TextView android:id="@+id/versionText" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="12sp" android:alpha="0.8" />
+                <Button android:id="@+id/signatureButton" style="@style/DMail.Button" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/signature_open" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

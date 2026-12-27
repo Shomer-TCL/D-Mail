@@ -3,8 +3,8 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
-    android:paddingStart="12dp" android:paddingEnd="12dp"
-    android:paddingTop="10dp" android:paddingBottom="10dp"
+    android:paddingStart="8dp" android:paddingEnd="8dp"
+    android:paddingTop="5dp" android:paddingBottom="5dp" android:minHeight="46dp"
     android:gravity="center_vertical"
     android:focusable="true"
     android:clickable="true"
@@ -19,7 +19,7 @@
 
         <TextView android:id="@+id/accountName"
             android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:textSize="15sp" android:textStyle="bold"
+            android:textSize="14sp" android:textStyle="bold"
             android:singleLine="true" android:ellipsize="end" />
 
         <TextView android:id="@+id/accountEmail"
@@ -31,7 +31,7 @@
     <TextView android:id="@+id/accountUnread"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:textSize="13sp"
-        android:textStyle="bold"
-        android:textColor="@color/colorAccent" />
+        android:textSize="13sp" android:layout_marginStart="6dp"
+        android:maxWidth="88dp" android:singleLine="true" android:ellipsize="end"
+        android:textStyle="bold" />
 </LinearLayout>

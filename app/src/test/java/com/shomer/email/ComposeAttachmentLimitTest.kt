@@ -42,7 +42,7 @@ class ComposeAttachmentLimitTest {
             to = "to@example.test", cc = "", subject = "Original", body = "Original", files = files))
         val controller = Robolectric.buildActivity(ComposeActivity::class.java,
             Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account)
-                .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)).setup()
+                .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)).setup().awaitComposer()
         val activity = controller.get()
         assertTrue(activity.findViewById<TextView>(R.id.attachedLabel).text.contains(files.last().name))
         val before = ShadowDialog.getLatestDialog()

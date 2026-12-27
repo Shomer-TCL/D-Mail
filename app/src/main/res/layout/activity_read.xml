@@ -4,22 +4,27 @@
     android:layout_height="match_parent"
     android:orientation="vertical">
 
-    <TextView android:id="@+id/readFrom"
-        android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="4dp"
-        android:textStyle="bold" android:textSize="14sp"
-        android:singleLine="true" android:ellipsize="end" />
-
+    <!-- Subject is the reading title; sender, date and position are compact
+         nonfocusable metadata. Only the explicit mode picker is a focus stop. -->
     <TextView android:id="@+id/readSubject"
         android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:paddingStart="8dp" android:paddingEnd="8dp"
-        android:textSize="13sp" android:maxLines="2" android:ellipsize="end" />
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="4dp"
+        android:textStyle="bold" android:textSize="15sp" android:maxLines="2" android:ellipsize="end" />
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:paddingStart="8dp" android:paddingEnd="8dp">
+        <TextView android:id="@+id/readFrom"
+            android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+            android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+        <TextView android:id="@+id/readDate"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:textSize="11sp" android:singleLine="true" android:ellipsize="end" />
+    </LinearLayout>
 
     <TextView android:id="@+id/readMeta"
         android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingBottom="2dp"
-        android:textSize="11sp" android:alpha="0.7"
-        android:focusable="false" android:clickable="false"
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="3dp" android:paddingBottom="3dp"
+        android:textSize="12sp" android:focusable="false" android:clickable="false"
         android:background="@drawable/focus_bg" />
 
     <!-- Attachments and (Pro) images live at the TOP — no scrolling to the bottom. -->
@@ -51,7 +56,7 @@
             android:text="@string/read_reply" />
         <Button android:id="@+id/forwardButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-            android:text="@string/read_forward" />
+            android:text="@string/read_forward" android:visibility="gone" />
         <Button android:id="@+id/deleteButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
             android:text="@string/select_actions" />

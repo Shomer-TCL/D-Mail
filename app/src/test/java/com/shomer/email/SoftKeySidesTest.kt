@@ -85,6 +85,10 @@ class SoftKeySidesTest {
             }
         } else if (activity is MessageListActivity) {
             awaitInboxBound(activity, "Inbox action controls did not bind after async entry")
+        } else if (activity is ComposeActivity) {
+            awaitSyncUi("Composer admission completes") { activity.composerReady }
+        } else if (activity is SetupActivity) {
+            awaitSyncUi("Setup account lookup completes") { activity.setupReady }
         }
         return activity
     }
@@ -107,26 +111,32 @@ class SoftKeySidesTest {
         assertEquals(ComposeActivity::class.java.name, started(a))
     }
 
-    @Test fun accountsAddFromTheRightAndSettingsFromTheLeft() {
+    @Test fun accountsAddFromTheRightAndSettingsFromTheLeftMenu() {
         val a = open(AccountsActivity::class.java)
-        assertEquals("Settings" to "Add account", labels(a))
+        assertEquals("Menu" to "Add account", labels(a))
         while (shadowOf(a).nextStartedActivity != null) Unit
         press(a, KeyEvent.KEYCODE_SOFT_RIGHT)
         assertEquals(SetupActivity::class.java.name, started(a))
         press(a, KeyEvent.KEYCODE_SOFT_LEFT)
+        val dialog = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+        val items = checkNotNull(dialog.listView)
+        val index = (0 until items.adapter.count).single { items.adapter.getItem(it).toString() == a.getString(R.string.settings) }
+        items.performItemClick(items.adapter.getView(index, null, items), index, items.adapter.getItemId(index))
         assertEquals(SettingsActivity::class.java.name, started(a))
     }
 
     @Test fun setupSavesFromTheRightOnly() {
         val a = open(SetupActivity::class.java)
-        assertEquals("" to "Test & save", labels(a))
+        assertEquals("" to "Next", labels(a))
         press(a, KeyEvent.KEYCODE_SOFT_LEFT)
         assertFalse(a.isFinishing)
+        press(a, KeyEvent.KEYCODE_SOFT_RIGHT)
+        assertEquals("Back" to "Test", labels(a))
     }
 
     @Test fun composeLeftIsNeverSend() {
         val a = open(ComposeActivity::class.java)
-        assertEquals((if (FlavorConfig.ATTACHMENTS) "Attach" else "Options") to "Send", labels(a))
+        assertEquals("Options" to "Send", labels(a))
         val before = ShadowDialog.getLatestDialog()
         // The release of the press that opened this screen: it never saw that press start.
         a.dispatchKeyEvent(KeyEvent(40L, 45L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SOFT_RIGHT, 0))

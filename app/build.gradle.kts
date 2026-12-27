@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Explicit opt-in for the isolated Max UI review package; ordinary builds use
+// their original IDs. The trial never enables a production variant.
+val maxDebugTrial = providers.gradleProperty("maxDebugTrial").map { it == "true" }.orElse(false).get()
+
 android {
     namespace = "com.shomer.email"
     compileSdk = 34
@@ -11,8 +15,8 @@ android {
         // minSdk 23: androidx.security-crypto (encrypted credential storage) requires API 23+.
         minSdk = 23
         targetSdk = 34
-        versionCode = 13
-        versionName = "0.1.12"
+        versionCode = if (maxDebugTrial) 14 else 13
+        versionName = if (maxDebugTrial) "0.2.0-debug" else "0.1.12"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -37,15 +41,15 @@ android {
         }
         create("gefilte") {
             dimension = "policy"
-            applicationId = "com.shomer.email.gefilte"
-            resValue("string", "app_name", "D-Mail Max")
+            applicationId = if (maxDebugTrial) "com.shomer.email.gefilte.debug" else "com.shomer.email.gefilte"
+            resValue("string", "app_name", if (maxDebugTrial) "D-Mail Max Debug" else "D-Mail Max")
         }
     }
 
     // Release signing is injected by CI (see .github/workflows/build.yml).
     // If no keystore env vars are present, release builds are unsigned and CI skips them.
     val keystorePath = System.getenv("KEYSTORE_FILE") ?: "/tmp/release.keystore"
-    val hasKeystore = System.getenv("KEYSTORE_PASSWORD") != null && file(keystorePath).exists()
+    val hasKeystore = !maxDebugTrial && System.getenv("KEYSTORE_PASSWORD") != null && file(keystorePath).exists()
 
     signingConfigs {
         if (hasKeystore) {
@@ -88,6 +92,15 @@ android {
             "META-INF/NOTICE", "META-INF/NOTICE.txt", "META-INF/NOTICE.md",
             "META-INF/DEPENDENCIES"
         )
+    }
+}
+
+androidComponents {
+    beforeVariants { variant ->
+        if (maxDebugTrial && (variant.buildType != "debug" ||
+                ("policy" to "gefilte") !in variant.productFlavors)) {
+            variant.enable = false
+        }
     }
 }
 

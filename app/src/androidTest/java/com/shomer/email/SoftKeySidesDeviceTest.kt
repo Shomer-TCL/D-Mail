@@ -172,6 +172,7 @@ class SoftKeySidesDeviceTest {
      * New reply focus must not move these launches into the body; the keypad
      * must still let the user reach the initially empty recipient field. */
     private fun assertRecipientEntryUnchanged(editor: ComposeActivity) {
+        waitFor("Composer is ready") { var ready = false; inst.runOnMainSync { ready = editor.composerReady }; ready }
         inst.runOnMainSync {
             val recipient = editor.findViewById<EditText>(R.id.composeTo)
             assertTrue(recipient.text.isEmpty() && recipient.isFocusable && recipient.isEnabled)
@@ -190,6 +191,11 @@ class SoftKeySidesDeviceTest {
     }
 
     private fun assertReplyReady(reply: ComposeActivity): String {
+        waitFor("Reply composer and quote preview ready") {
+            var ready = false
+            inst.runOnMainSync { ready = reply.composerReady && reply.findViewById<TextView>(R.id.replyQuotePreview).text.toString().contains("Are you free on Sunday") }
+            ready
+        }
         var original = ""
         inst.runOnMainSync {
             assertTrue(reply.findViewById<EditText>(R.id.composeTo).text.contains("sender1@example.test"))
@@ -201,7 +207,7 @@ class SoftKeySidesDeviceTest {
             assertFalse("Quoted original is not editable by default", original.contains("> Are you free on Sunday"))
             val quote = reply.findViewById<EditText>(R.id.replyQuoteEditor)
             assertEquals(View.GONE, quote.visibility)
-            assertTrue("Full quote preserved", quote.text.toString().contains("> Are you free on Sunday"))
+            assertTrue("Hidden quote editor is not eagerly populated", quote.text.isEmpty())
             assertTrue(reply.findViewById<TextView>(R.id.replyQuotePreview).text.toString().contains("Are you free on Sunday"))
         }
         return original
@@ -338,6 +344,10 @@ class SoftKeySidesDeviceTest {
         Settings.setNotifyPollMinutes(ctx, 15)
         val settings = open(SettingsActivity::class.java)
         try {
+            waitFor("Settings categories shown") { sees(ctx.getString(R.string.ux_settings_notifications)) }
+            inst.runOnMainSync { settings.findViewById<View>(R.id.settingsCatNotifications).requestFocus() }
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            waitFor("Notification category shown") { sees(ctx.getString(R.string.settings_notify_delivery)) }
             chooseDeliveryOption(settings, R.id.notifyDeliverySpinner, "Push (IMAP IDLE)")
             assertEquals("push", Settings.notifyDeliveryMode(ctx))
             chooseDeliveryOption(settings, R.id.notifyPollSpinner, "Every 60 min", viaDeliveryDpad = true)
@@ -429,7 +439,7 @@ class SoftKeySidesDeviceTest {
             assertEquals("Forwarded", forwarded.contentDescription)
         }
         left()
-        waitFor("menu") { !focused(list) && sees("Refresh") && sees("Folders") && sees("More") }
+        waitFor("menu") { !focused(list) && sees("Refresh") && sees("Folders") && sees("Search") }
         shot("2-menu")
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         right()
@@ -438,24 +448,28 @@ class SoftKeySidesDeviceTest {
         left() // Cancel
         waitFor("folders closed by the left key") { focused(list) }
         left()
-        waitFor("menu again") { !focused(list) && sees("Refresh") && sees("Folders") && sees("More") }
+        waitFor("menu again") { !focused(list) && sees("Refresh") && sees("Folders") && sees("Search") }
         back(list)
         right()
         val compose = on(ComposeActivity::class.java)
         assertRecipientEntryUnchanged(compose)
 
         // Writing: Attach or Options / Send. The press that opened it must not reach Send.
-        check(compose, "3-compose",
-            if (FlavorConfig.ATTACHMENTS) R.string.compose_attach else R.string.compose_options, R.string.compose_send)
+        check(compose, "3-compose", R.string.compose_options, R.string.compose_send)
         inst.runOnMainSync {
             compose.findViewById<EditText>(R.id.composeTo).setText("friend@example.test")
             compose.findViewById<EditText>(R.id.composeBody).setText("Hello")
         }
         left()
-        if (FlavorConfig.ATTACHMENTS) dialog(compose, R.string.attach_source_title, "4-compose-left")
-        else {
-            dialog(compose, R.string.draft_save, "4-compose-left")
-            assertTrue(sees(ctx.getString(R.string.contacts_add_to)))
+        dialog(compose, R.string.draft_save, "4-compose-left")
+        assertTrue(sees(ctx.getString(R.string.contacts_add_to)))
+        if (FlavorConfig.ATTACHMENTS) {
+            val attachLabel = ctx.getString(R.string.compose_attach)
+            val node = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(attachLabel)
+                ?.firstOrNull { it.text?.toString() == attachLabel }
+            assertTrue("Attachment source remains available from Options",
+                node?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+            dialog(compose, R.string.attach_source_title, "4a-attach-sources")
         }
         back(compose)
         right()
@@ -526,24 +540,41 @@ class SoftKeySidesDeviceTest {
         inst.runOnMainSync { forward.finish() }
         on(ReadActivity::class.java)
 
-        // Accounts: Settings / Add account
+        // Accounts: Menu / Add account; Settings is now an exact menu choice.
         val accounts = open(AccountsActivity::class.java)
-        check(accounts, "9-accounts", R.string.settings, R.string.add_account)
+        check(accounts, "9-accounts", R.string.list_soft_menu, R.string.add_account)
         left()
+        val settingsLabel = ctx.getString(R.string.settings)
+        fun settingsRow() = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(settingsLabel)
+            ?.firstOrNull { it.text?.toString() == settingsLabel && it.isVisibleToUser }
+        waitFor("accounts menu opened") { !focused(accounts) }
+        repeat(8) { if (settingsRow() == null) press(KeyEvent.KEYCODE_DPAD_DOWN) }
+        assertTrue("Settings menu option", settingsRow()?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
         check(on(SettingsActivity::class.java), "10-settings", R.string.soft_back, null)
         left()
         on(AccountsActivity::class.java)
         right()
         val setup = on(SetupActivity::class.java)
-        check(setup, "11-setup", null, R.string.setup_save)
-        inst.runOnMainSync { setup.findViewById<View>(R.id.password).requestFocus() }
+        waitFor("Setup account lookup completes") {
+            var ready = false; inst.runOnMainSync { ready = setup.setupReady }; ready
+        }
+        check(setup, "11-setup-provider", null, R.string.setup_ux_next)
         left()
         assertFalse(setup.isFinishing)
-        right() // Save checks the empty address first and goes to it.
-        waitFor("Save asking for the address") {
+        right() // Provider -> Basic
+        waitFor("Basic setup fields") {
+            var ready = false
+            inst.runOnMainSync { ready = setup.findViewById<View>(R.id.email).isShown &&
+                setup.findViewById<TextView>(R.id.softRightLabel).text.toString() == ctx.getString(R.string.setup_ux_test) }
+            ready
+        }
+        inst.runOnMainSync { setup.findViewById<View>(R.id.password).requestFocus() }
+        right() // Test checks the empty address first and goes to it.
+        waitFor("Test asking for the address") {
             var asked = false
             inst.runOnMainSync { asked = setup.findViewById<View>(R.id.email).hasFocus() }
             asked
         }
+
     }
 }

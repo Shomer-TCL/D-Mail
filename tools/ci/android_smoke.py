@@ -7,7 +7,10 @@ import time
 import xml.etree.ElementTree as ET
 
 PACKAGE = sys.argv[1]
-assert PACKAGE in {"com.shomer.email", "com.shomer.email.plus", "com.shomer.email.pro", "com.shomer.email.gefilte"}
+if os.environ.get("DMAIL_MAX_DEBUG_TRIAL") == "1":
+    assert PACKAGE == "com.shomer.email.gefilte.debug"
+else:
+    assert PACKAGE in {"com.shomer.email", "com.shomer.email.plus", "com.shomer.email.pro", "com.shomer.email.gefilte"}
 DUMP_PATH = "/data/local/tmp/shomer-e2e.xml"
 assert os.environ.get("ANDROID_SERIAL") == "emulator-5554"
 
@@ -107,7 +110,7 @@ def focused(ui, name):
 
 
 def press_save():
-    nodes = wait_until("the setup Save button", lambda ui: resource(ui, "saveButton"))
+    nodes = wait_until("the setup action is ready", lambda ui: any(n.get("enabled") == "true" for n in resource(ui, "saveButton")))
     button, = resource(nodes, "saveButton")
     tap(button)
 
@@ -124,6 +127,10 @@ def main():
     skip = [node for node in resource(ui, "button2") if node.get("text") == "Skip"]
     if skip:
         tap(skip[0])
+    ui = wait_until("provider or basic setup", lambda ui: resource(ui, "setupProviderList") or
+                    (resource(ui, "email") and resource(ui, "password")))
+    if resource(ui, "setupProviderList"):
+        press_save()  # explicit Next from the provider selector
     wait_until("fresh account setup", lambda ui: resource(ui, "email") and resource(ui, "password"))
     press_save()
     wait_until("local validation focusing the empty email field", lambda ui: focused(ui, "email"))

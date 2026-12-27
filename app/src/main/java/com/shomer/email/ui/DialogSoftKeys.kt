@@ -115,3 +115,45 @@ internal fun AlertDialog.wireSendConfirmationKeys() {
         true // Never pass unmatched/repeated soft-key or OK events into another click path.
     }
 }
+
+/** Only genuine compose omissions: Left Cancel, Right Continue, Continue default.
+ * No blanket mapping for other confirmations. */
+internal fun AlertDialog.wireExplicitConfirmationKeys(focusPositive: Boolean) {
+    val keys = SoftKeys.resolve(context)
+    val decor = window?.decorView ?: return
+    val cancel = getButton(DialogInterface.BUTTON_NEGATIVE)
+    val proceed = getButton(DialogInterface.BUTTON_POSITIVE)
+    // Physical button order remains Left Cancel / Right Continue even for
+    // an RTL message; text directions remain independent.
+    (cancel.parent as? View)?.layoutDirection = View.LAYOUT_DIRECTION_LTR
+    val default = if (focusPositive) proceed else cancel
+    default.isFocusableInTouchMode = true
+    default.requestFocus()
+    data class Press(val key: Int, val device: Int, val source: Int, val time: Long, val button: Button)
+    var armed: Press? = null
+    decor.viewTreeObserver.addOnWindowFocusChangeListener { if (!it) armed = null }
+    setOnKeyListener { _, key, event ->
+        val button = when {
+            key == keys?.first -> cancel
+            key == keys?.second -> proceed
+            com.shomer.email.dpad.isOk(key) -> if (cancel.hasFocus()) cancel else proceed
+            else -> null
+        }
+        if (button == null) {
+            if (event.action == KeyEvent.ACTION_DOWN) armed = null
+            return@setOnKeyListener false
+        }
+        val current = Press(key, event.deviceId, event.source, event.downTime, button)
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> armed = current.takeIf { event.repeatCount == 0 &&
+                !event.isCanceled && isShowing && decor.hasWindowFocus() && button.isShown && button.isEnabled }
+            KeyEvent.ACTION_UP -> {
+                val accepted = armed == current
+                armed = null
+                if (accepted && !event.isCanceled && isShowing && decor.hasWindowFocus() &&
+                    button.isShown && button.isEnabled) button.performClick()
+            }
+        }
+        true
+    }
+}

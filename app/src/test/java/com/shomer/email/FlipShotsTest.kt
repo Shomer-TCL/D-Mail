@@ -53,7 +53,11 @@ class FlipShotsTest {
         File(dir, "$name.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    @Test fun setup() = shot(Robolectric.buildActivity(SetupActivity::class.java).setup().get(), "setup")
+    @Test fun setup() {
+        val screen = Robolectric.buildActivity(SetupActivity::class.java).setup().get()
+        awaitSyncUi("Setup is ready for visual evidence") { screen.setupReady }
+        shot(screen, "setup")
+    }
     @Test fun accounts() {
         val ctx = RuntimeEnvironment.getApplication()
         syncFixtureIo { AccountStore.save(ctx, MailAccount("shots-account", "Test", "test@example.test", "unused",
@@ -79,6 +83,6 @@ class FlipShotsTest {
             RuntimeEnvironment.getApplication(),
             MailAccount("test", "Test", "test@example.com", "x", "imap.example.com", 993, true, "smtp.example.com", 465, true)
         )
-        shot(Robolectric.buildActivity(ComposeActivity::class.java).setup().get(), "compose")
+        shot(Robolectric.buildActivity(ComposeActivity::class.java).setup().awaitComposer().get(), "compose")
     }
 }

@@ -51,6 +51,15 @@ class ReaderMarkup018DeviceTest {
     private fun sees(value: String) = inst.uiAutomation.rootInActiveWindow
         ?.findAccessibilityNodeInfosByText(value)?.any { it.isVisibleToUser } == true
 
+    private fun clickVisible(label: String) {
+        waitFor("visible native $label") { sees(label) }
+        val node = checkNotNull(inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
+            ?.firstOrNull { it.isVisibleToUser })
+        val clickable = generateSequence(node) { it.parent }.firstOrNull { it.isClickable }
+        assertTrue("Native $label selection", clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+        inst.waitForIdleSync()
+    }
+
     @Test fun malformedPlainDocumentScrollsBothWaysAndOffersDeliberateActions() {
         val id = "reader018-${System.nanoTime()}"
         val folder = "INBOX"
@@ -213,7 +222,7 @@ class ReaderMarkup018DeviceTest {
             assertEquals(0, findCount("<meta"))
             assertEquals(0, findCount("fixture-hidden-css"))
             assertEquals(0, findCount("Fixture title only"))
-            assertEquals(if (FlavorConfig.IMAGES) 2 else 0, findCount("[image]"))
+            assertEquals(if (FlavorConfig.IMAGES) 2 else 0, findCount("External image"))
             val actions = choices()
             val central = actions.indexOfFirst { it.action == ReaderMarkup.Action.Link(centerUrl) }
             assertTrue("Deliberate central link exists", central >= 0)
@@ -240,23 +249,25 @@ class ReaderMarkup018DeviceTest {
                 // malformed plaintext part, not just the HTML table reproduction.
                 var oldIds = choices().map { it.id }
                 inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.readMeta).performClick() }
+                clickVisible(ctx.getString(R.string.reader_mode_text))
                 waitFor("Text-only repaired reader") {
                     readerReady() && choices().isNotEmpty() && choices().map { it.id } != oldIds &&
                         choices().none { it.action is ReaderMarkup.Action.Image }
                 }
                 assertEquals(1, findCount("Readable fixture opening"))
                 assertEquals(0, findCount("<meta"))
-                assertEquals(0, findCount("[image]"))
+                assertEquals(0, findCount("External image"))
                 shot("text-only")
                 oldIds = choices().map { it.id }
                 inst.runOnMainSync { activity.findViewById<android.view.View>(R.id.readMeta).performClick() }
+                clickVisible(ctx.getString(R.string.reader_mode_manual))
                 waitFor("Text+images repaired reader with blocked image actions") {
                     readerReady() && choices().map { it.id } != oldIds &&
                         choices().count { it.action is ReaderMarkup.Action.Image } == 2
                 }
                 assertEquals(1, findCount("Readable fixture opening"))
                 assertEquals(0, findCount("<meta"))
-                assertEquals(2, findCount("[image]"))
+                assertEquals(2, findCount("External image"))
                 shot("text-images")
             }
             assertEquals("Display repair never changes cached MIME plaintext", raw,

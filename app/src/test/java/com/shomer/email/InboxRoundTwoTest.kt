@@ -82,9 +82,11 @@ class InboxRoundTwoTest {
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         val list = checkNotNull(dialog.listView)
         assertEquals(3, list.count)
-        assertEquals(1, list.checkedItemPosition)
+        assertEquals(0, list.checkedItemPosition)
+        assertEquals("INBOX", list.adapter.getItem(0))
+        assertEquals("Archive", list.adapter.getItem(1))
         assertEquals("Work", list.adapter.getItem(2))
-        assertEquals(activity.getString(R.string.folders_limited_title),
+        assertEquals(activity.getString(R.string.mailbox_folders_limited),
             dialog.findViewById<android.widget.TextView>(androidx.appcompat.R.id.alertTitle)?.text.toString())
         assertEquals(activity.getString(R.string.folders_refresh_choices),
             dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).text.toString())
@@ -103,7 +105,8 @@ class InboxRoundTwoTest {
         val list = checkNotNull(dialog.listView)
         val capturedAccount = checkNotNull(AccountStore.get(activity, id))
         syncFixtureIo { AccountStore.save(activity.applicationContext, capturedAccount.copy(displayName = "Replaced account snapshot")) }
-        assertTrue(list.performItemClick(list.adapter.getView(0, null, list), 0, list.adapter.getItemId(0)))
+        val archive = (0 until list.count).single { list.adapter.getItem(it) == "Archive" }
+        assertTrue(list.performItemClick(list.adapter.getView(archive, null, list), archive, list.adapter.getItemId(archive)))
         assertEquals(before, title.text.toString())
     }
 

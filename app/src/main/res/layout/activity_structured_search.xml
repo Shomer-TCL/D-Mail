@@ -4,7 +4,9 @@
     <TextView android:id="@+id/structuredTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:paddingStart="8dp" android:paddingEnd="8dp" android:textSize="14sp" android:textStyle="bold"
         android:singleLine="true" android:ellipsize="end" android:text="@string/structured_search" />
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+    <TextView android:id="@+id/structuredSubtitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:textSize="11sp" android:singleLine="true" android:ellipsize="end" />
+    <LinearLayout android:id="@+id/searchTouchBar" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
         <Button android:id="@+id/structuredEdit" style="@style/DMail.BarButton" android:layout_width="0dp"
             android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/structured_edit" />
         <Button android:id="@+id/structuredClear" style="@style/DMail.BarButton" android:layout_width="0dp"

@@ -98,7 +98,7 @@ class ComposerDraftSaveTest {
         val id = "draft-save-ui"
         account(id)
         val intent = Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)
-        val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+        val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
         val activity = controller.get()
         activity.findViewById<EditText>(R.id.composeBody).setText("Draft from Back")
         @Suppress("DEPRECATION")

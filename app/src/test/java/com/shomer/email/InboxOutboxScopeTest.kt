@@ -42,7 +42,11 @@ class InboxOutboxScopeTest {
         val secondUid = add(second, "Must remain queued elsewhere")
         val controller = inbox(first, second)
         val menu = more(controller.get())
-        click(menu, ctx.getString(R.string.menu_outbox_fmt, 2))
+        click(menu, ctx.getString(R.string.mailbox_outbox))
+        controller.windowFocusChanged(true)
+        awaitSyncUi("Actual Outbox list opened") {
+            latestItems() !== menu && latestItems().adapter.count == 3
+        }
         val outbox = latestItems()
         assertEquals(3, outbox.adapter.count)
         assertTrue((0..1).map { outbox.adapter.getItem(it).toString() }.all {
@@ -60,7 +64,11 @@ class InboxOutboxScopeTest {
         val second = "outbox-empty-second"
         val secondUid = add(second, "Only the other account")
         val controller = inbox(first, second)
-        click(more(controller.get()), ctx.getString(R.string.menu_outbox_fmt, 0))
+        click(more(controller.get()), ctx.getString(R.string.mailbox_outbox))
+        controller.windowFocusChanged(true)
+        awaitSyncUi("Empty only for this exact account") {
+            ShadowToast.getTextOfLatestToast() == ctx.getString(R.string.outbox_none_fmt, "$first@example.test")
+        }
         assertEquals(ctx.getString(R.string.outbox_none_fmt, "$first@example.test"),
             ShadowToast.getTextOfLatestToast())
         assertEquals(OutboxState.LIMIT, db.pending(PendingMail.OUTBOX, secondUid)?.attempts)

@@ -11,29 +11,40 @@
     <LinearLayout
         android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="16dp"
-        android:gravity="center_horizontal">
+        android:padding="8dp"
+        android:gravity="start">
 
     <TextView
         android:layout_width="match_parent" android:layout_height="wrap_content"
         android:text="@string/learn_title"
         android:textAppearance="?attr/textAppearanceTitleMedium"
-        android:paddingBottom="12dp" />
+        android:paddingBottom="4dp" />
 
+    <TextView android:id="@+id/learnStep"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textColor="?android:attr/textColorSecondary" android:paddingBottom="8dp" />
     <TextView android:id="@+id/learnPrompt"
         android:layout_width="match_parent" android:layout_height="wrap_content"
         android:textSize="17sp" android:textStyle="bold"
-        android:gravity="center" android:paddingBottom="10dp" />
+        android:gravity="start" android:paddingBottom="10dp" />
 
+    <TextView android:id="@+id/learnExplanation"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:paddingBottom="8dp" />
     <TextView android:id="@+id/learnCaptured"
         android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:gravity="center" android:paddingBottom="10dp" />
+        android:gravity="start" android:paddingBottom="10dp" />
 
     <TextView android:id="@+id/learnHint"
         android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:gravity="center" android:textSize="13sp" android:alpha="0.75"
+        android:gravity="start" android:textSize="13sp" android:alpha="0.75"
         android:paddingBottom="16dp" />
 
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="@string/learn_ux_cancel_help" android:textSize="12sp" android:paddingBottom="4dp" />
+    <Button android:id="@+id/learnCancel" style="@style/DMail.Button"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="@string/setup_ux_cancel" />
     <Button android:id="@+id/learnSave" style="@style/DMail.Button"
         android:layout_width="match_parent" android:layout_height="wrap_content"
         android:text="@string/learn_save" />

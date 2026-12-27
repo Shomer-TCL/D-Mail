@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="setup_ux_add_title">Add account</string>
+    <string name="setup_ux_edit_title">Edit account</string>
+    <string name="setup_ux_server_title">Server settings</string>
+    <string name="setup_ux_test_title">Test account</string>
+    <string name="setup_ux_choose">Choose a provider</string>
+    <string name="setup_ux_basic">Basic details</string>
+    <string name="setup_ux_incoming">Incoming IMAP</string>
+    <string name="setup_ux_outgoing">Outgoing SMTP</string>
+    <string name="setup_ux_next">Next</string>
+    <string name="setup_ux_test">Test</string>
+    <string name="setup_ux_cancel">Cancel</string>
+    <string name="setup_ux_connected">Connected</string>
+    <string name="setup_ux_checking">Checking…</string>
+    <string name="setup_ux_waiting">Waiting…</string>
+    <string name="setup_ux_loading">Opening account setup…</string>
+    <string name="setup_ux_failed">Could not connect</string>
+    <string name="setup_ux_not_checked">Not checked</string>
+    <string name="setup_ux_ready">Both servers connected. Save this account?</string>
+    <string name="setup_ux_note_images">Images follow your reading settings. Attachments load only when you ask.</string>
+    <string name="setup_ux_label">Account label</string>
+    <string name="setup_ux_sender">Sender name</string>
+    <string name="setup_ux_email">Email address</string>
+    <string name="setup_ux_password">Password / app password</string>
+    <string name="setup_ux_host">Server name</string>
+    <string name="setup_ux_port">Port</string>
+    <string name="setup_ux_security">Security</string>
+    <string name="setup_ux_login">Username (optional)</string>
+    <string name="setup_ux_incoming_note">The connection will be checked next.</string>
+    <string name="setup_ux_outgoing_note">Test before saving this account.</string>
+    <string name="learn_ux_step_one">Step 1 of 2</string>
+    <string name="learn_ux_step_two">Step 2 of 2</string>
+    <string name="learn_ux_ready">Ready to save</string>
+    <string name="learn_ux_left_help">Press the button directly beneath the left side of the screen, not OK or a number key.</string>
+    <string name="learn_ux_right_help">Press the button directly beneath the right side of the screen.</string>
+    <string name="learn_ux_save_help">Save to use these keys, or Retry to start over.</string>
+    <string name="learn_ux_waiting">Waiting for a key…</string>
+    <string name="learn_ux_left_recorded">Left soft key recorded.</string>
+    <string name="learn_ux_both_recorded">Both soft keys recorded.</string>
+    <string name="learn_ux_reserved">That key keeps its usual function. Press the soft key itself.</string>
+    <string name="learn_ux_cancel_help">Back or Cancel leaves your previous settings unchanged.</string>
+</resources>

@@ -1,0 +1,14 @@
+<resources>
+    <string name="compose_continue">Continue</string>
+    <string name="compose_opening">Opening message…</string>
+    <string name="compose_quote_preparing">Preparing previous message…</string>
+    <string name="compose_quote_cancel_edit">Cancel quote edit</string>
+    <string name="compose_discard_confirmation">Discard unsaved changes?</string>
+    <string name="compose_recipients">Recipients</string>
+    <string name="compose_recipient_summary_fmt">%1$s\n%2$s%3$s</string>
+    <string name="compose_forwarded_text">Forwarded text</string>
+    <string name="compose_quote_previous_page">Previous page</string>
+    <string name="compose_import_in_progress">Adding attachment…</string>
+    <string name="compose_remove_confirm_fmt">Remove %1$s from this draft?</string>
+    <string name="compose_remove_attachment">Remove</string>
+</resources>

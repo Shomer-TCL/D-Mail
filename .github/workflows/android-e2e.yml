@@ -1,14 +1,7 @@
-name: Android end-to-end checks
+name: D-Mail Max Debug review
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/android-e2e.yml'
-      - 'tools/ci/**'
 
 permissions:
   contents: read
@@ -17,23 +10,11 @@ jobs:
   android-11:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        include:
-          - flavor: kosher
-            edition: Kosher
-          - flavor: plus
-            edition: Plus
-          - flavor: pro
-            edition: Pro
-          - flavor: gefilte
-            edition: Gefilte
     env:
       ANDROID_SERIAL: emulator-5554
-      FLAVOR: ${{ matrix.flavor }}
-      EDITION: ${{ matrix.edition }}
+      FLAVOR: gefilte
+      EDITION: Gefilte
+      DMAIL_MAX_DEBUG_TRIAL: '1'
     steps:
       - name: Put Android SDK command-line tools on PATH
         # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.
@@ -60,9 +41,9 @@ jobs:
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
             ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-android-e2e-android-11-${{ matrix.flavor }}-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/android-e2e.yml') }}
+          key: shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-android-e2e-android-11-gefilte-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/android-e2e.yml') }}
           restore-keys: |
-            shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-android-e2e-android-11-${{ matrix.flavor }}-
+            shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-android-e2e-android-11-gefilte-
       - name: Restore checksum-pinned Gradle distribution
         id: gradle_distribution
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -82,39 +63,70 @@ jobs:
           unzip -q gradle-8.7.zip
           printf '%s\n' "$RUNNER_TEMP/gradle-8.7/bin" >> "$GITHUB_PATH"
           sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
-      - name: Save checksum-verified Gradle distribution
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.gradle_distribution.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: ${{ runner.temp }}/gradle-8.7.zip
-          key: ${{ steps.gradle_distribution.outputs.cache-primary-key }}
-
       - name: Verify bounded Maven retry policy
         run: python3 tools/ci/test-maven-retry.py
       - name: Run this edition's privacy/unit suites and build debug and instrumentation APKs
         run: |
           python3 tools/ci/maven-retry.py --test-results "app/build/test-results/test${EDITION}DebugUnitTest" -- \
-            gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
+            gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g -PmaxDebugTrial=true \
             ":app:test${EDITION}DebugUnitTest" ":app:assemble${EDITION}Debug" \
             ":app:assemble${EDITION}DebugAndroidTest"
-      - name: Save dependency cache from trusted successful build
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.shomer_dependencies.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-            ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: ${{ steps.shomer_dependencies.outputs.cache-primary-key }}
+      - name: Verify isolated Max Debug APK identity and debug signature
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/gefilte/debug/*.apk)
+          tests=(app/build/outputs/apk/androidTest/gefilte/debug/*.apk)
+          (( ${#apks[@]} == 1 && ${#tests[@]} == 1 ))
+          mkdir -p max-debug-review
+          aapt="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          "$aapt" dump badging "${apks[0]}" > max-debug-review/badging.txt
+          "$aapt" dump xmltree "${apks[0]}" AndroidManifest.xml > max-debug-review/manifest.txt
+          "$aapt" dump badging "${tests[0]}" > max-debug-review/instrumentation.txt
+          "$apksigner" verify --verbose --print-certs "${apks[0]}" > max-debug-review/signature.txt
+          keytool -exportcert -alias androiddebugkey -keystore "$HOME/.android/debug.keystore" -storepass android |
+            sha256sum | cut -d' ' -f1 > max-debug-review/runner-debug-cert.txt
+          python3 - <<'PYVERIFY'
+          import pathlib, re
+          report = pathlib.Path("max-debug-review")
+          pkg = "com.shomer.email.gefilte.debug"
+          badging = (report / "badging.txt").read_text()
+          assert re.search(r"^package: name='" + re.escape(pkg) + r"'", badging, re.M)
+          assert "application-label:'D-Mail Max Debug'" in badging
+          assert re.search(r"^application-debuggable", badging, re.M)
+          assert "versionName='0.2.0-debug'" in badging
+          manifest = (report / "manifest.txt").read_text()
+          authorities = re.findall(r'android:authorities[^=]*="([^"]+)"', manifest)
+          assert authorities, "Missing provider authorities"
+          values = [value for group in authorities for value in group.split(";")]
+          assert len(values) == len(set(values)) and all(v.startswith(pkg + ".") for v in values), values
+          assert pkg + ".fileprovider" in values
+          test = (report / "instrumentation.txt").read_text()
+          assert re.search(r"^package: name='" + re.escape(pkg + ".test") + r"'", test, re.M)
+          assert "targetPackage='" + pkg + "'" in test
+          sig = (report / "signature.txt").read_text()
+          digest = re.search(r"Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+)", sig).group(1).lower()
+          assert digest == (report / "runner-debug-cert.txt").read_text().strip().lower()
+          print("Verified trial package, label, debuggable flag, provider namespace, instrumentation and runner debug certificate")
+          PYVERIFY
+          sha256sum "${apks[0]}" > max-debug-review/apk-sha256.txt
       - name: Exercise this edition's setup validation and soft keys offline
         run: bash tools/ci/android-e2e.sh "$FLAVOR"
       - name: Keep this edition's 240x320 pictures and test reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dmail-pictures-${{ matrix.flavor }}-attempt-${{ github.run_attempt }}
+          name: dmail-max-debug-report-attempt-${{ github.run_attempt }}
           path: |
-            shots/${{ matrix.flavor }}/
-            app/build/reports/tests/test${{ matrix.edition }}DebugUnitTest/
-            app/build/test-results/test${{ matrix.edition }}DebugUnitTest/
+            shots/gefilte/
+            max-debug-review/
+            app/build/reports/tests/testGefilteDebugUnitTest/
+            app/build/test-results/testGefilteDebugUnitTest/
           if-no-files-found: warn
+      - name: Archive verified Max Debug APK only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmail-max-debug-apk
+          path: app/build/outputs/apk/gefilte/debug/*.apk
+          if-no-files-found: error

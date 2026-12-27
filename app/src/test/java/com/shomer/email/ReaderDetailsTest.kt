@@ -57,9 +57,30 @@ class ReaderDetailsTest {
         val menu = openActions(activity)
         choose(menu, activity.getString(R.string.read_view_mode))
         val modes = ShadowDialog.getLatestDialog() as AlertDialog
-        choose(modes, activity.getString(R.string.view_html))
+        choose(modes, activity.getString(R.string.reader_mode_embedded))
         val meta = activity.findViewById<TextView>(R.id.readMeta)
-        assertTrue(meta.text.toString().contains(activity.getString(R.string.view_html)))
+        assertTrue(meta.text.toString().contains(activity.getString(R.string.reader_mode_embedded)))
+    }
+
+    @Test fun fourthModeRequiresCurrentMessageConfirmationAndDoesNotRewriteDefault() {
+        assumeTrue(FlavorConfig.IMAGES)
+        val activity = reader("auto-mode", "from@example.test", "", "auto-mode@example.test", "")
+        val prior = Settings.viewMode(activity)
+        val meta = activity.findViewById<TextView>(R.id.readMeta)
+        val previous = meta.text.toString()
+        meta.performClick()
+        val menu = ShadowDialog.getLatestDialog() as AlertDialog
+        choose(menu, activity.getString(R.string.reader_mode_auto))
+        val warning = ShadowDialog.getLatestDialog() as AlertDialog
+        assertTrue(checkNotNull(warning.findViewById<TextView>(android.R.id.message)).text.toString().contains("IP address"))
+        warning.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick()
+        assertEquals(previous, meta.text.toString())
+        assertEquals(prior, Settings.viewMode(activity))
+        meta.performClick()
+        choose(ShadowDialog.getLatestDialog() as AlertDialog, activity.getString(R.string.reader_mode_auto))
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        assertEquals(activity.getString(R.string.reader_mode_auto), meta.text.toString())
+        assertEquals(prior, Settings.viewMode(activity))
     }
 
     private fun openDetails(activity: ReadActivity): String {

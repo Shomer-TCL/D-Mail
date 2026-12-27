@@ -37,7 +37,18 @@ class SafeWebView @JvmOverloads constructor(
     attrs: AttributeSet? = null
 ) : WebView(context, attrs) {
 
-    enum class RenderMode { TEXT, TEXT_IMG, HTML }
+    enum class RenderMode(val preference: String, val images: Boolean, val formatted: Boolean,
+                          val autoEmbedded: Boolean, val autoRemote: Boolean) {
+        TEXT("text", false, false, false, false),
+        TEXT_IMG("textimg", true, false, false, false),
+        HTML("html", true, true, true, false),
+        AUTO("auto", true, true, true, true);
+
+        companion object {
+            fun fromPreference(value: String, imagesAllowed: Boolean): RenderMode =
+                if (!imagesAllowed) TEXT else entries.firstOrNull { it.preference == value } ?: TEXT_IMG
+        }
+    }
 
     internal data class PageAction(val id: String, val action: ReaderMarkup.Action, val label: String?)
     internal var onActionClicked: ((ReaderMarkup.Action) -> Unit)? = null
@@ -132,7 +143,9 @@ class SafeWebView @JvmOverloads constructor(
         handleReaderKey(event) || super.dispatchKeyEvent(event)
 
     private fun bottomQuoteAction(available: List<PageAction> = currentPageActions()): PageAction? =
-        if (canScrollVertically(1)) null else available.firstOrNull { it.action is ReaderMarkup.Action.MoreQuotes }
+        if (canScrollVertically(1)) null else available.firstOrNull {
+            it.action is ReaderMarkup.Action.MoreQuotes || it.action === ReaderMarkup.Action.RetryBody
+        }
 
     /** Physical D-pad focus belongs to the native WebView, not Chromium's
      * anchor. Paint the selected action's lower edge and corners on the
@@ -161,6 +174,8 @@ class SafeWebView @JvmOverloads constructor(
         canvas.drawLine(left, bottom, right, bottom, quoteFocusPaint)
         canvas.drawLine(right, bottom, right, bottom - corner, quoteFocusPaint)
     }
+
+    internal fun approvedImageCount(): Int = approvedResources.size
 
     internal fun currentPageActions(): List<PageAction> =
         actions.map { (id, action) -> PageAction(id, action, actionLabels[id]) }
@@ -292,14 +307,23 @@ class SafeWebView @JvmOverloads constructor(
         runCatching { Color.parseColor(textColors().first) }.getOrDefault(Color.WHITE)
 
     /** Neutral placeholder (e.g. "Loading…"). */
-    fun showPlaceholder(text: String) {
+    fun showPlaceholder(text: String, retryLabel: String? = null) {
         readerPage = null
         pendingScroll = null
         lockNetwork()
         settings.textZoom = (Settings.textScale(context) * 100).toInt()
         setBackgroundColor(textBgColor())
+        val retry = retryLabel?.let { label ->
+            val id = "https://dmail-actions.invalid/${UUID.randomUUID()}/retry"
+            actions = mapOf(id to ReaderMarkup.Action.RetryBody)
+            actionLabels = mapOf(id to label)
+            "<p class=\"dmail-quote-more\"><a href=\"$id\">${ReaderMarkup.escape(label)}</a></p>"
+        }.orEmpty()
+        quoteFocusEnabled = retryLabel != null
+        quoteFocusOnLightBackground = Color.luminance(textBgColor()) > 0.35f
+        quoteFocusPaint.color = if (quoteFocusOnLightBackground) Color.rgb(31, 86, 165) else Color.rgb(61, 139, 255)
         val doc = "<html><head>${headMeta(false)}<style>${baseCss()}</style></head>" +
-                "<body><i>${ReaderMarkup.escape(text)}</i></body></html>"
+                "<body><p>${ReaderMarkup.escape(text)}</p>$retry</body></html>"
         loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
     }
 
@@ -346,7 +370,10 @@ class SafeWebView @JvmOverloads constructor(
         val font = fontFamily()
         return "body{background:$bg;color:$fg;font-family:$font;font-size:16px;margin:8px;overflow-wrap:anywhere;}" +
             "pre{white-space:pre-wrap;word-wrap:break-word;font-family:$font;margin:0;}" +
-            "a{color:$link;text-decoration:underline;}img{max-width:100%;height:auto;}" +
+            "a{color:$link;text-decoration:underline;}img{max-width:100%;height:auto;display:inline-block;}" +
+            ".dmail-image-action,.dmail-image-status{display:block;padding:6px;margin:3px 0;" +
+            "border:1px solid currentColor;border-radius:3px;white-space:normal;overflow-wrap:anywhere;}" +
+            ".dmail-image-action:focus{outline:3px solid $link;}" +
             "table{max-width:100%;width:100%;table-layout:fixed;}blockquote{margin-inline:12px;}" +
             // Narrow displays must not force long link labels into three tiny
             // side-by-side cells. Preserve source order and every cell's content.

@@ -46,7 +46,7 @@ class ComposeReplyQuoteTest {
             .putExtra(ComposeActivity.EXTRA_IN_REPLY_TO, "<previous@example.test>")
             .putExtra(ComposeActivity.EXTRA_REFERENCES, "<first@example.test> <previous@example.test>")
             .putExtra(ComposeActivity.EXTRA_BODY, given)
-        val controller = Robolectric.buildActivity(ComposeActivity::class.java, base).setup()
+        val controller = Robolectric.buildActivity(ComposeActivity::class.java, base).setup().awaitComposer()
         val journal = ComposerJournal(ctx)
         try {
             val a = controller.get()
@@ -55,9 +55,10 @@ class ComposeReplyQuoteTest {
             val preview = a.findViewById<TextView>(R.id.replyQuotePreview)
             val load = a.findViewById<Button>(R.id.replyQuoteMore)
             assertEquals("\n\n-- \nSignature", edit.text.toString())
-            assertEquals(given, quote.text.toString())
+            assertEquals("", quote.text.toString())
             assertEquals(View.GONE, quote.visibility)
             assertFalse(preview.isFocusable)
+            awaitComposeCondition("Actual quote preview") { preview.text.toString().trim() == "Immediate previous" }
             assertEquals("Immediate previous", preview.text.toString().trim())
             assertEquals(View.VISIBLE, load.visibility)
             load.performClick()
@@ -86,15 +87,21 @@ class ComposeReplyQuoteTest {
             assertEquals(exact, db.pending(PendingMail.DRAFTS, id)?.body)
             assertEquals(saved.replyQuoteOffset, db.pending(PendingMail.DRAFTS, id)?.replyQuoteOffset)
             controller.recreate()
+            controller.awaitComposer()
             val restored = controller.get()
             assertEquals("New reply\n\n-- \nSignature", restored.findViewById<EditText>(R.id.composeBody).text.toString())
+            assertEquals("", restored.findViewById<EditText>(R.id.replyQuoteEditor).text.toString())
+            restored.findViewById<View>(R.id.replyQuoteEdit).performClick()
             assertEquals(given.replace("Older 21", "Manually edited oldest"),
                 restored.findViewById<EditText>(R.id.replyQuoteEditor).text.toString())
+            restored.findViewById<View>(R.id.replyQuoteCancel).performClick()
             val reopened = Robolectric.buildActivity(ComposeActivity::class.java,
                 Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, account.id)
-                    .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)).setup()
+                    .putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)).setup().awaitComposer()
             try {
                 assertEquals("New reply\n\n-- \nSignature", reopened.get().findViewById<EditText>(R.id.composeBody).text.toString())
+                assertEquals("", reopened.get().findViewById<EditText>(R.id.replyQuoteEditor).text.toString())
+                reopened.get().findViewById<View>(R.id.replyQuoteEdit).performClick()
                 assertEquals(given.replace("Older 21", "Manually edited oldest"),
                     reopened.get().findViewById<EditText>(R.id.replyQuoteEditor).text.toString())
             } finally { reopened.pause().stop().destroy() }
