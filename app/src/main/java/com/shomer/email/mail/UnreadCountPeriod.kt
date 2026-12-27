@@ -40,8 +40,8 @@ internal object UnreadCountPeriod {
 
     /** ESEARCH avoids materializing UIDs. Older servers use bounded native
      * UID SEARCH windows; no client-side search or message content fetch. */
-    fun count(folder: IMAPFolder, cutoff: Long, zone: TimeZone = TimeZone.getDefault()): Int {
-        val date = dateAtom(cutoff, zone)
+    fun count(folder: IMAPFolder, cutoff: Long?, zone: TimeZone = TimeZone.getDefault()): Int {
+        val date = cutoff?.let { dateAtom(it, zone) }
         val efficient = runCatching {
             folder.doCommand { protocol ->
                 if (!protocol.hasCapability("ESEARCH")) null
@@ -80,14 +80,18 @@ internal object UnreadCountPeriod {
         return count
     }
 
-    private fun command(protocol: IMAPProtocol, date: String, range: LongRange?, counted: Boolean): Int {
+    /** Null cutoff intentionally omits SINCE: a whole-INBOX native count. */
+    internal fun criteria(cutoffDate: String?): List<String> =
+        if (cutoffDate == null) listOf("UNSEEN") else listOf("UNSEEN", "SINCE", cutoffDate)
+
+    private fun command(protocol: IMAPProtocol, date: String?, range: LongRange?, counted: Boolean): Int {
         val args = Argument().apply {
             if (counted) {
                 writeAtom("RETURN")
                 writeArgument(Argument().apply { writeAtom("COUNT") })
             }
             range?.let { writeAtom("UID"); writeAtom("${it.first}:${it.last}") }
-            writeAtom("UNSEEN"); writeAtom("SINCE"); writeAtom(date)
+            criteria(date).forEach { writeAtom(it) }
         }
         val responses: Array<Response?> = protocol.command("UID SEARCH", args)
         try { return collect(responses, range, counted) }

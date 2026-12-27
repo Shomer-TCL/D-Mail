@@ -21,6 +21,11 @@ class UnreadCountPeriodTest {
         assertThrows(IllegalArgumentException::class.java) { UnreadCountPeriod.cutoff(1, now.timeInMillis, zone) }
     }
 
+    @Test fun selectedInboxCountUsesUnseenForAllTimeAndSinceOnlyForDatedScope() {
+        assertEquals(listOf("UNSEEN"), UnreadCountPeriod.criteria(null))
+        assertEquals(listOf("UNSEEN", "SINCE", "04-Mar-2026"), UnreadCountPeriod.criteria("04-Mar-2026"))
+    }
+
     @Test fun nativeCountSupportsZeroAndLargeUncachedMailboxes() {
         assertEquals(617, UnreadCountPeriod.collect(responses(
             "* ESEARCH (TAG \"A1\") UID COUNT 617", "A1 OK search"), null, true))

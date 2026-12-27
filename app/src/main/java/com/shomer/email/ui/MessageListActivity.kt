@@ -315,10 +315,10 @@ class MessageListActivity : SoftKeyActivity() {
                     windowValidity = old.uidValidity
                     updateLoadOlderVisibility()
                 }
-                if (savedInstanceState == null && notified) refresh(silent = true, forceServer = true)
+                if (savedInstanceState == null && notified) refresh(silent = true)
                 // Selecting an account is explicit user interest in that inbox.
-                // The old picker pre-fetched every account's metadata; now only
-                // this selected head is admitted, with exact recent cache reuse.
+                // Reuse the exact account-list metadata/count sync, including
+                // an in-flight task; never start an independent entry refresh.
                 else if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_OPENED_FROM_ACCOUNTS, false))
                     refresh(silent = true)
                 else autoOpen()
@@ -445,11 +445,21 @@ class MessageListActivity : SoftKeyActivity() {
     private fun inboxOnScreen() {
         if (!folder.equals("INBOX", true) || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         val shown = account.id
-        Notifier.inboxShownAsync(this, shown) { announced ->
-            if (announced) runOnUiThread {
-                // The announced mail may not be in the saved list yet.
-                if (!isFinishing && !isDestroyed && account.id == shown && folder.equals("INBOX", true) &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) refresh(silent = true, forceServer = true)
+        val owner = syncEntry
+        val visit = folderVisit
+        Notifier.inboxShownAsync(this, shown) { uncovered ->
+            if (uncovered != null) runOnUiThread {
+                if (!isFinishing && !isDestroyed && visit == folderVisit && engine.isCurrent(owner) &&
+                    account.id == shown && folder.equals("INBOX", true) &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) lifecycleScope.launch {
+                    // A genuinely unseen announcement invalidates the exact
+                    // cached proof. A refresh observing a pre-signal ticket
+                    // cannot publish through this fence. Already cached mail
+                    // merely clears the notification, not the server freshness.
+                    val invalidated = runCatching { engine.invalidateInbox(owner, uncovered.validity, uncovered.newestUid) }
+                    if (invalidated.getOrDefault(false) && visit == folderVisit && engine.isCurrent(owner))
+                        refresh(silent = true, forceServer = true)
+                }
             }
         }
     }
@@ -915,7 +925,7 @@ class MessageListActivity : SoftKeyActivity() {
         }
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
-            val result = runCatching { engine.head(owner, source, pageSize, manual = !silent, allowCached = !forceServer) }
+            val result = runCatching { engine.head(owner, source, pageSize, manual = !silent, allowCached = !forceServer || source.equals("INBOX", true)) }
             if (visit != folderVisit || !engine.isCurrent(owner)) return@launch
             loading = false
             result.onSuccess { head ->
@@ -961,7 +971,9 @@ class MessageListActivity : SoftKeyActivity() {
             refresh(silent = false)
         } else if (forcedRefreshVisit == visit) {
             forcedRefreshVisit = null
-            refresh(silent = true, forceServer = true)
+            // Re-evaluate durable dirty proof: the just-finished joined head
+            // may already cover the signal. No unconditional second socket.
+            refresh(silent = true)
         }
     }
 

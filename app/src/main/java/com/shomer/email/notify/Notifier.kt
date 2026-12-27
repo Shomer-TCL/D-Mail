@@ -357,8 +357,13 @@ object Notifier {
      * acknowledged and its notification (and with it the launcher's dot) goes away. Unread flags stay as
      * they are. Returns true when there was something announced, which the list may not have fetched yet.
      */
-    internal fun inboxShown(context: Context, id: String): Boolean = synchronized(lock) {
-        AccountStore.get(context, id) ?: return false
+    internal data class UncoveredNotice(val validity: Long, val newestUid: Long?)
+    private data class InboxShownResult(val announced: Boolean, val uncovered: UncoveredNotice?)
+
+    internal fun inboxShown(context: Context, id: String): Boolean = inboxShownResult(context, id).announced
+
+    private fun inboxShownResult(context: Context, id: String): InboxShownResult = synchronized(lock) {
+        AccountStore.get(context, id) ?: return InboxShownResult(false, null)
         val db = MailDb.get(context)
         val validity = db.mailboxUidValidity(id, "INBOX")
         val newest = if (validity > 0) db.newestUid(id, "INBOX", validity) else 0L
@@ -370,20 +375,26 @@ object Notifier {
         }
         val old = pending(context, id)
         val announced = old != null && old.count > 0
+        // deliveredThrough is an arrival ordinal, NOT an IMAP UID.
+        val uncovered = old?.takeIf { announced }?.let {
+            val newestAnnounced = it.previews.lastOrNull()
+            if (it.validity != validity || newestAnnounced == null || newestAnnounced > newest)
+                UncoveredNotice(it.validity, newestAnnounced) else null
+        }
         if (old != null && announced) {
             edit.putString(pendingKey(id), old.acknowledge(old.epoch, old.deliveredThrough).encode())
             changed = true
         }
-        if (changed && !edit.commit()) return false
+        if (changed && !edit.commit()) return InboxShownResult(false, null)
         verifiedHeaders.remove(id)
         cancelSurface(context, id)
-        return announced
+        InboxShownResult(announced, uncovered)
     }
 
-    /** Same queue as [init] and the notification's own acknowledgement, so it always runs after them. */
-    internal fun inboxShownAsync(context: Context, id: String, done: (Boolean) -> Unit) {
+    /** Same queue as [init] and acknowledgement; report only the exact uncovered signal. */
+    internal fun inboxShownAsync(context: Context, id: String, done: (UncoveredNotice?) -> Unit) {
         val ctx = context.applicationContext
-        acknowledgements.execute { done(runCatching { inboxShown(ctx, id) }.getOrDefault(false)) }
+        acknowledgements.execute { done(runCatching { inboxShownResult(ctx, id).uncovered }.getOrNull()) }
     }
 
     internal fun acknowledge(context: Context, id: String, epoch: String, through: Long) = synchronized(lock) {

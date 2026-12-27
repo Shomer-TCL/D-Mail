@@ -3,7 +3,9 @@ package com.shomer.email.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.os.Build
 import android.util.AttributeSet
 import android.view.KeyEvent
@@ -47,6 +49,13 @@ class SafeWebView @JvmOverloads constructor(
     private var centerPress: CenterPress? = null
     private var readerPage: String? = null
     private var pendingScroll: Pair<Int, Int>? = null
+    private var quoteFocusEnabled = false
+    private var quoteFocusOnLightBackground = false
+    private val quoteFocusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(31, 86, 165)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
 
     /** Reading position 0–100 while the body scrolls. */
     var onScrollPercent: ((Int) -> Unit)? = null
@@ -58,6 +67,7 @@ class SafeWebView @JvmOverloads constructor(
         val denom = computeVerticalScrollRange() - computeVerticalScrollExtent()
         val pct = if (denom <= 0) 100 else (computeVerticalScrollOffset() * 100 / denom).coerceIn(0, 100)
         onScrollPercent?.invoke(pct)
+        if (quoteFocusEnabled) invalidate()
     }
 
     /** Vertical keypad movement reads the page, rather than Chromium's spatial
@@ -106,8 +116,8 @@ class SafeWebView @JvmOverloads constructor(
                     val available = currentPageActions()
                     // The bottom pagination row is an explicit local action; retain
                     // its one-press behavior after the user scrolls to the end.
-                    val more = available.firstOrNull { it.action is ReaderMarkup.Action.MoreQuotes }
-                    if (more != null && !canScrollVertically(1)) activatePageAction(more)
+                    val more = bottomQuoteAction(available)
+                    if (more != null) activatePageAction(more)
                     else if (available.isNotEmpty()) onKeyboardActions?.invoke(available)
                 }
             }
@@ -120,6 +130,37 @@ class SafeWebView @JvmOverloads constructor(
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         handleReaderKey(event) || super.dispatchKeyEvent(event)
+
+    private fun bottomQuoteAction(available: List<PageAction> = currentPageActions()): PageAction? =
+        if (canScrollVertically(1)) null else available.firstOrNull { it.action is ReaderMarkup.Action.MoreQuotes }
+
+    /** Physical D-pad focus belongs to the native WebView, not Chromium's
+     * anchor. Paint the selected action's lower edge and corners on the
+     * native foreground when that exact local pagination shortcut is armed.
+     * The footer CSS keeps its bottom margin zero and body inset 8px,
+     * allowing this accent to follow the real footer even at changed zoom.
+     * No DOM scripting, focus traversal or page relayout is involved. */
+    internal fun hasQuoteActionFocus(): Boolean =
+        quoteFocusEnabled && hasFocus() && hasWindowFocus() && isShown &&
+            progress == 100 && contentHeight > 0 && pendingScroll == null && bottomQuoteAction() != null
+
+    override fun onDrawForeground(canvas: Canvas) {
+        super.onDrawForeground(canvas)
+        if (!hasQuoteActionFocus()) return
+        @Suppress("DEPRECATION")
+        val pageScale = scale.takeIf { it.isFinite() && it > 0f } ?: resources.displayMetrics.density
+        val inset = 8f * pageScale
+        val stroke = 3f * resources.displayMetrics.density
+        val left = scrollX + inset + stroke / 2
+        val right = scrollX + width - inset - stroke / 2
+        val bottom = scrollY + height - inset - stroke / 2
+        val corner = 12f * pageScale
+        if (right <= left || bottom - corner < scrollY) return
+        quoteFocusPaint.strokeWidth = stroke
+        canvas.drawLine(left, bottom - corner, left, bottom, quoteFocusPaint)
+        canvas.drawLine(left, bottom, right, bottom, quoteFocusPaint)
+        canvas.drawLine(right, bottom, right, bottom - corner, quoteFocusPaint)
+    }
 
     internal fun currentPageActions(): List<PageAction> =
         actions.map { (id, action) -> PageAction(id, action, actionLabels[id]) }
@@ -135,11 +176,13 @@ class SafeWebView @JvmOverloads constructor(
     override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
         if (!focused) centerPress = null
         super.onFocusChanged(focused, direction, previouslyFocusedRect)
+        if (quoteFocusEnabled) invalidate()
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         if (!hasWindowFocus) centerPress = null
         super.onWindowFocusChanged(hasWindowFocus)
+        if (quoteFocusEnabled) invalidate()
     }
 
     init {
@@ -171,6 +214,7 @@ class SafeWebView @JvmOverloads constructor(
 
         webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String?) {
+                if (quoteFocusEnabled) invalidate()
                 if (url == null || url != readerPage || pendingScroll == null) return
                 val anchor = pendingScroll ?: return
                 // The document is still local; wait for its layout rather than applying
@@ -180,6 +224,7 @@ class SafeWebView @JvmOverloads constructor(
                         if (readerPage == url && pendingScroll == anchor) {
                             pendingScroll = null
                             scrollTo(anchor.first, anchor.second)
+                            if (quoteFocusEnabled) invalidate()
                         }
                     }
                 })
@@ -212,6 +257,8 @@ class SafeWebView @JvmOverloads constructor(
         actions = emptyMap()
         actionLabels = emptyMap()
         centerPress = null
+        quoteFocusEnabled = false
+        invalidate()
         settings.blockNetworkLoads = true
         settings.blockNetworkImage = true
         settings.loadsImagesAutomatically = false
@@ -267,6 +314,12 @@ class SafeWebView @JvmOverloads constructor(
         approvedResources = prepared.resources
         actions = prepared.actions
         actionLabels = prepared.actionLabels
+        // Use the reading surface (including a custom background), not just
+        // app night mode. Both palettes have an obvious native focus accent.
+        quoteFocusEnabled = actions.values.any { it is ReaderMarkup.Action.MoreQuotes }
+        quoteFocusOnLightBackground = Color.luminance(textBgColor()) > 0.35f
+        quoteFocusPaint.color = if (quoteFocusOnLightBackground)
+            Color.rgb(31, 86, 165) else Color.rgb(61, 139, 255)
         if (prepared.resources.isNotEmpty()) {
             // Interceptor returns only approved synthetic resources; all other
             // traffic stays blocked by both the interceptor and restrictive CSP.
@@ -301,7 +354,18 @@ class SafeWebView @JvmOverloads constructor(
             "tr{margin:4px 0;}td,th{padding:2px 0;}a{overflow-wrap:anywhere;}}" +
             ".dmail-quote{border-inline-start:2px solid currentColor;padding-inline-start:6px;margin:10px 0;}" +
             ".dmail-quote-header{font-size:0.82em;font-weight:bold;white-space:pre-wrap;margin-bottom:4px;}" +
-            ".dmail-quote-more{margin:12px 0;}.dmail-quote-more a{display:block;padding:6px;}" +
-            ".dmail-quote-more a:focus{outline:2px solid currentColor;}"
+            if (quoteFocusEnabled) {
+                val border = if (quoteFocusOnLightBackground) "#8B9BB0" else "#46576C"
+                val fill = if (quoteFocusOnLightBackground) "#E9E2D2" else "#161B22"
+                val focus = if (quoteFocusOnLightBackground) "#1F56A5" else "#3D8BFF"
+                val focusFill = if (quoteFocusOnLightBackground) "#D2E3F5" else "#1E2A3C"
+                ".dmail-quote-more{margin:12px 0 0;}" +
+                    ".dmail-quote-more a{display:block;padding:6px;border:1px solid $border;" +
+                    "border-radius:3px;background:$fill;}" +
+                    ".dmail-quote-more a:focus{outline:3px solid $focus;background:$focusFill;}"
+            } else {
+                ".dmail-quote-more{margin:12px 0;}.dmail-quote-more a{display:block;padding:6px;}" +
+                    ".dmail-quote-more a:focus{outline:2px solid currentColor;}"
+            }
     }
 }

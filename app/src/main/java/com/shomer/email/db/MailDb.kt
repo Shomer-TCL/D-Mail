@@ -559,6 +559,116 @@ class MailDb internal constructor(context: Context) :
         return accepted
     }
 
+    /** One exact INBOX observation, from one read-only connection, for both badge and recent rows. */
+    @androidx.annotation.WorkerThread
+    internal fun beginInboxRefresh(countScope: UnreadSummaryScope,
+                                   headScope: MetadataHeadScope): InboxRefreshTicket? {
+        requireRefreshWorker()
+        if (headScope.folder != "INBOX" || countScope.accountId != headScope.accountId ||
+            countScope.configurationRevision != headScope.configurationRevision ||
+            countScope.mailboxRevision != headScope.mailboxRevision) return null
+        val id = countScope.accountId
+        return synchronized(this) { refreshTransaction { db ->
+            if (accountRemoved(id) || route(db, id) != countScope.mailboxRevision)
+                return@refreshTransaction null
+            var owner = ensureState(db, id, countScope.configurationRevision)
+            if (owner.sequence >= Long.MAX_VALUE - 1) owner = newRefreshState(owner.config).copy(fence = owner.fence)
+            val oldHead = db.rawQuery("SELECT epoch,requestSequence FROM metadata_heads WHERE accountId=? AND folder=? AND pageSize=?",
+                metadataKey(headScope)).use { if (it.moveToFirst() && it.getString(0) == owner.epoch) it.getLong(1) else null }
+            if (oldHead != null && oldHead >= Long.MAX_VALUE - 1) return@refreshTransaction null
+            owner = owner.copy(sequence = owner.sequence + 1)
+            putState(db, id, owner)
+            val headSequence = (oldHead ?: 0L) + 1
+            val cv = ContentValues().apply { put("epoch", owner.epoch); put("requestSequence", headSequence) }
+            if (oldHead == null) {
+                db.delete("metadata_heads", "accountId=? AND folder=? AND pageSize=?", metadataKey(headScope))
+                cv.put("accountId", id); cv.put("folder", "INBOX"); cv.put("pageSize", headScope.pageSize)
+                check(db.insertOrThrow("metadata_heads", null, cv) >= 0)
+            } else check(db.update("metadata_heads", cv, "accountId=? AND folder=? AND pageSize=?", metadataKey(headScope)) == 1)
+            val generation = mailboxUidValidity(id, "INBOX")
+            InboxRefreshTicket(
+                UnreadSummaryTicket(countScope, owner.epoch, owner.fence, owner.sequence, generation),
+                MetadataHeadTicket(headScope, owner.epoch, owner.fence, headSequence, generation))
+        } }
+    }
+
+    /**
+     * Apply an authoritative whole-Inbox count plus verified bounded newest page
+     * in one transaction. A fresh badge never precedes its associated metadata.
+     * The page may itself dirty the mailbox; both proofs use the post-page fence.
+     */
+    @androidx.annotation.WorkerThread
+    internal fun commitInboxRefresh(ticket: InboxRefreshTicket, count: Int, page: ImapService.Page,
+                                    verifiedAtWallMillis: Long, uidValidity: Long): Boolean {
+        requireRefreshWorker()
+        val ct = ticket.count
+        val ht = ticket.head
+        val scope = ct.scope
+        val headScope = ht.scope
+        val id = scope.accountId
+        val proof = MetadataHeadProof.from(page, headScope.pageSize) ?: return false
+        if (count !in 0..proof.totalCount || verifiedAtWallMillis < 0L ||
+            uidValidity != proof.validity || headScope.folder != "INBOX" ||
+            id != headScope.accountId || scope.configurationRevision != headScope.configurationRevision ||
+            scope.mailboxRevision != headScope.mailboxRevision || ct.epoch != ht.epoch ||
+            ct.dirtyFence != ht.dirtyFence || ct.cacheGeneration != ht.cacheGeneration) return false
+
+        val accepted = synchronized(this) {
+            val result = refreshTransaction { db ->
+                val owner = state(db, id) ?: return@refreshTransaction false
+                if (accountRemoved(id) || route(db, id) != scope.mailboxRevision ||
+                    owner.config != scope.configurationRevision || owner.epoch != ct.epoch ||
+                    owner.fence != ct.dirtyFence || owner.sequence != ct.requestSequence ||
+                    mailboxUidValidity(id, "INBOX") != ct.cacheGeneration) return@refreshTransaction false
+                val currentHead = db.rawQuery("SELECT epoch,requestSequence FROM metadata_heads WHERE accountId=? AND folder=? AND pageSize=?",
+                    metadataKey(headScope)).use { it.moveToFirst() && it.getString(0) == owner.epoch && it.getLong(1) == ht.requestSequence }
+                if (!currentHead) return@refreshTransaction false
+                // A zero-range response cannot prove deletion of previously
+                // cached UIDs in the same generation. Do not publish a false head.
+                if (ct.cacheGeneration == proof.validity &&
+                    newestUid(id, "INBOX", proof.validity) > (proof.verifiedRange?.last ?: 0L))
+                    return@refreshTransaction false
+                val write = applyCachePage(db, id, "INBOX", page, proof.uids)
+                if (!write.accepted) return@refreshTransaction false
+                // All subsequent failures throw, so the enclosing transaction
+                // rolls back both the envelopes and count/checkpoint changes.
+                val verifiedOwner = checkNotNull(state(db, id))
+                val headValues = ContentValues().apply {
+                    put("uidValidity", proof.validity); put("newestUid", proof.newestUid); put("totalCount", proof.totalCount)
+                    if (proof.nextBeforeUid == null) putNull("nextBeforeUid") else put("nextBeforeUid", proof.nextBeforeUid)
+                    if (proof.verifiedRange == null) { putNull("rangeFirst"); putNull("rangeLast") }
+                    else { put("rangeFirst", proof.verifiedRange.first); put("rangeLast", proof.verifiedRange.last) }
+                    put("uids", proof.uids.joinToString(",")); put("verifiedAtWallMillis", verifiedAtWallMillis)
+                    put("verifiedFence", verifiedOwner.fence); put("epoch", verifiedOwner.epoch)
+                    put("requestSequence", ht.requestSequence + 1)
+                }
+                check(db.update("metadata_heads", headValues, "accountId=? AND folder=? AND pageSize=?", metadataKey(headScope)) == 1)
+                val countValues = ContentValues().apply {
+                    put("accountId", id); put("days", scope.days); put("cutoffKey", scope.cutoffKey)
+                    put("zoneId", scope.zoneId); put("serverCount", count); put("verifiedAtWallMillis", verifiedAtWallMillis)
+                    put("serverUidValidity", uidValidity); put("verifiedEpoch", verifiedOwner.epoch)
+                    put("verifiedFence", verifiedOwner.fence)
+                }
+                val row = db.insertWithOnConflict("unread_summaries", null, countValues, SQLiteDatabase.CONFLICT_REPLACE)
+                check(row >= 0)
+                // Consume both request identities even when the page advanced the dirty fence.
+                putState(db, id, verifiedOwner.copy(sequence = ct.requestSequence + 1))
+                db.execSQL("DELETE FROM unread_summaries WHERE rowid IN (SELECT rowid FROM unread_summaries " +
+                    "WHERE accountId=? ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END, verifiedAtWallMillis DESC,rowid DESC LIMIT -1 OFFSET 24)",
+                    arrayOf(id, row))
+                true
+            }
+            if (result) observations[id to "INBOX"] = page.mailboxObservation
+            result
+        }
+        if (accepted) {
+            unreadSummaryEvents.tryEmit(id)
+            metadataCacheEvents.tryEmit(id to "INBOX")
+            inboxEnvelopeChanges.tryEmit(id)
+        }
+        return accepted
+    }
+
     @androidx.annotation.WorkerThread
     internal fun readMetadataHead(scope: MetadataHeadScope): MetadataHeadCheckpoint? {
         requireRefreshWorker()

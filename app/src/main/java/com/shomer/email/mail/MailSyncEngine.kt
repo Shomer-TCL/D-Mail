@@ -5,6 +5,7 @@ import android.os.SystemClock
 import com.shomer.email.Settings
 import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.db.MailDb
+import com.shomer.email.db.MetadataHeadCheckpoint
 import com.shomer.email.db.MetadataHeadScope
 import com.shomer.email.db.UnreadSummaryScope
 import com.shomer.email.db.UnreadSummaryView
@@ -35,12 +36,15 @@ internal class MailSyncEngine(
     private val elapsedNow: () -> Long = SystemClock::elapsedRealtime
 ) {
     interface Transport {
+        fun overview(account: MailAccount, cutoff: Long?, zone: TimeZone, pageSize: Int): ImapService.InboxOverview
         fun unread(account: MailAccount, cutoff: Long?, zone: TimeZone): ImapService.InboxUnreadTotal
         fun page(account: MailAccount, folder: String, before: Long?, size: Int, validity: Long?): ImapService.Page
         fun body(account: MailAccount, folder: String, validity: Long, uid: Long): ImapService.FullMessage?
     }
 
     private object RealTransport : Transport {
+        override fun overview(account: MailAccount, cutoff: Long?, zone: TimeZone, pageSize: Int) =
+            ImapService(account, "INBOX").inboxOverview(cutoff, zone, pageSize)
         override fun unread(account: MailAccount, cutoff: Long?, zone: TimeZone) =
             ImapService(account, "INBOX").inboxUnreadTotal(cutoff, zone)
         override fun page(account: MailAccount, folder: String, before: Long?, size: Int, validity: Long?) =
@@ -49,13 +53,15 @@ internal class MailSyncEngine(
             ImapService(account, folder, validity).fetchMessage(uid, markSeen = false)
     }
 
-    data class CountPeriod(val days: Int, val cutoff: Long?, val zoneId: String)
+    data class CountPeriod(val days: Int, val cutoff: Long?, val zoneId: String, val pageSize: Int)
     data class AccountRow(val account: AccountDirectory.Summary, val scope: UnreadSummaryScope,
-                          val summary: UnreadSummaryView, val checking: Boolean = false,
+                          val summary: UnreadSummaryView, val head: MetadataHeadCheckpoint?, val checking: Boolean = false,
                           val failed: Boolean = false) {
         val count: Int? get() = summary.serverCount ?: summary.localCachedCount
-        fun fresh(now: Long): Boolean = !summary.dirty && summary.serverCount != null &&
-            summary.verifiedAtWallMillis?.let { now >= it && now - it < COUNT_FRESH_MS } == true
+        fun fresh(now: Long): Boolean = coherentFresh(summary, head, now)
+        // An evicted window is visibly stale, but must not cause an endless
+        // background refresh storm when the global cache cannot hold all heads.
+        fun recentlyVerified(now: Long): Boolean = verifiedTogether(summary, head, now)
     }
     data class AccountsSnapshot(val rosterRevision: Long, val period: CountPeriod, val rows: List<AccountRow>)
     data class HeadResult(val uidValidity: Long, val nextBeforeUid: Long?, val totalCount: Int,
@@ -69,7 +75,6 @@ internal class MailSyncEngine(
     val accounts: StateFlow<AccountsSnapshot?> = state
     private val retry = ConcurrentHashMap<UnreadSummaryScope, Retry>()
     private val scheduledCounts = ConcurrentHashMap<UnreadSummaryScope, Int>()
-    private val countOp = coordinator.operation<UnreadSummaryView>(MailSyncCoordinator.Kind.COUNT)
     private val headOp = coordinator.operation<HeadResult>(MailSyncCoordinator.Kind.HEAD)
     private val olderOp = coordinator.operation<ImapService.Page>(MailSyncCoordinator.Kind.OLDER)
     private val bodyOp = coordinator.operation<MailDb.CachedMessage?>(MailSyncCoordinator.Kind.BODY)
@@ -115,12 +120,16 @@ internal class MailSyncEngine(
     private fun period(): CountPeriod {
         val days = Settings.unreadCountDays(context)
         val zone = TimeZone.getDefault()
-        return CountPeriod(days, UnreadCountPeriod.cutoff(days, wallNow(), zone), zone.id)
+        return CountPeriod(days, UnreadCountPeriod.cutoff(days, wallNow(), zone), zone.id,
+            Settings.pageSize(context).coerceIn(1, UidPaging.MAX_PAGE_SIZE))
     }
 
     private fun scope(entry: AccountDirectory.Entry, period: CountPeriod) =
         UnreadSummaryScope(entry.account.id, period.days, period.cutoff, period.zoneId,
             entry.revision, entry.mailboxRevision)
+
+    private fun headScope(entry: AccountDirectory.Entry, size: Int) =
+        MetadataHeadScope(entry.account.id, entry.revision, entry.mailboxRevision, "INBOX", size)
 
     /** Read-only UI cache. Reject a roster/settings/date-scope mismatch cheaply. */
     fun cachedAccounts(): AccountsSnapshot? = state.value?.takeIf {
@@ -137,6 +146,7 @@ internal class MailSyncEngine(
                     val key = scope(entry, currentPeriod)
                     check(db.ensureMailboxCacheScope(entry.account.id, entry.mailboxRevision))
                     AccountRow(entry.summary, key, db.readUnreadSummary(key),
+                        db.readMetadataHead(headScope(entry, currentPeriod.pageSize)),
                         checking = scheduledCounts.containsKey(key), failed = retry[key]?.failures?.let { it > 0 } == true)
                 } ?: throw ImapService.MailboxChanged()
             }
@@ -184,12 +194,15 @@ internal class MailSyncEngine(
             val row = old.rows.firstOrNull { it.account.id == id } ?: return@withLock
             val view = runCatching {
                 AccountRemoval.withRosterRevision(old.rosterRevision) {
-                    MailDb.get(context).readUnreadSummary(row.scope)
+                    val db = MailDb.get(context)
+                    db.readUnreadSummary(row.scope) to db.readMetadataHead(MetadataHeadScope(
+                        row.scope.accountId, row.scope.configurationRevision, row.scope.mailboxRevision,
+                        "INBOX", old.period.pageSize))
                 }
             }.getOrNull() ?: return@withLock
             if (old.rosterRevision != AccountStore.revision() || old.period != period()) return@withLock
             state.value = old.copy(rows = old.rows.map {
-                if (it.account.id != id) it else it.copy(summary = view,
+                if (it.account.id != id) it else it.copy(summary = view.first, head = view.second,
                     checking = scheduledCounts.containsKey(row.scope),
                     failed = retry[row.scope]?.failures?.let { n -> n > 0 } == true)
             })
@@ -204,7 +217,7 @@ internal class MailSyncEngine(
         for (row in rows) {
             if (manualAccount != null && row.account.id != manualAccount) continue
             val manual = manualAccount != null
-            if (!manual && (row.fresh(wallNow()) || retry[row.scope]?.nextAt?.let { elapsedNow() < it } == true)) continue
+            if (!manual && (row.recentlyVerified(wallNow()) || retry[row.scope]?.nextAt?.let { elapsedNow() < it } == true)) continue
             // The scheduler deduplicates exact work. This display-side set also
             // prevents accumulating one waiter for every repeated Back visit.
             val admitted = synchronized(scheduledCounts) {
@@ -215,7 +228,7 @@ internal class MailSyncEngine(
                 // A queued UI collector may hold a pre-commit snapshot after
                 // the worker has completed. Recheck the authoritative row while
                 // serializing admission; it cannot schedule a duplicate count.
-                if (latest == null || (!manual && (n > 0 || latest.fresh(wallNow()) ||
+                if (latest == null || (!manual && (n > 0 || latest.recentlyVerified(wallNow()) ||
                         retry[row.scope]?.nextAt?.let { elapsedNow() < it } == true))) false
                 else { scheduledCounts[row.scope] = n + 1; true }
             }
@@ -226,22 +239,9 @@ internal class MailSyncEngine(
                 try {
                     updateOne(row.account.id)
                     if (entry == null || snapshot.period != period()) return@launch
-                    val result = coordinator.submit(countOp, MailSyncCoordinator.Request(identity(entry), "INBOX",
-                        MailSyncCoordinator.Parameters.Count(row.scope.cutoffMillis, row.scope.days, row.scope.zoneId),
-                        priority = if (manual) MailSyncCoordinator.Priority.MANUAL else
-                            if (row.account.id == focusedId) MailSyncCoordinator.Priority.VISIBLE else MailSyncCoordinator.Priority.BACKGROUND,
-                        forceFresh = manual)) { lease ->
-                        val ticket = withCache(entry) { it.beginUnreadSummary(row.scope) }
-                            ?: throw ImapService.MailboxChanged()
-                        val count = transport.unread(entry.account, row.scope.cutoffMillis,
-                            TimeZone.getTimeZone(row.scope.zoneId))
-                        lease.ensureCurrent()
-                        withCache(entry) {
-                            if (!it.commitUnreadSummary(ticket, count.unread, wallNow(), count.uidValidity))
-                                throw ImapService.MailboxChanged()
-                            it.readUnreadSummary(row.scope)
-                        }
-                    }
+                    val result = submitInbox(entry, snapshot.period, manual,
+                        if (manual) MailSyncCoordinator.Priority.MANUAL else
+                            if (row.account.id == focusedId) MailSyncCoordinator.Priority.VISIBLE else MailSyncCoordinator.Priority.BACKGROUND)
                     if (result is MailSyncCoordinator.Outcome.Success) retry.remove(row.scope)
                     else {
                         val n = ((retry[row.scope]?.failures ?: 0) + 1).coerceAtMost(3)
@@ -271,12 +271,62 @@ internal class MailSyncEngine(
         entry?.also { readCache(it) { Unit } }
     }
 
+    private fun cachedInbox(entry: AccountDirectory.Entry, requested: CountPeriod): HeadResult? =
+        readCache(entry) { db ->
+            val count = db.readUnreadSummary(scope(entry, requested))
+            val head = db.readMetadataHead(headScope(entry, requested.pageSize))
+            if (head != null && coherentFresh(count, head, wallNow()))
+                HeadResult(head.uidValidity, head.nextBeforeUid, head.totalCount, null, head.verifiedAtWallMillis)
+            else null
+        }
+
+    /** Accounts and Inbox use the SAME typed task/key. A visible caller joins
+     * an already running background sync and promotes queued work. An explicit
+     * manual refresh requests a successor, not an unrelated count or page. */
+    private suspend fun submitInbox(entry: AccountDirectory.Entry, requested: CountPeriod, manual: Boolean,
+                                    priority: MailSyncCoordinator.Priority,
+                                    allowCached: Boolean = true): MailSyncCoordinator.Outcome<HeadResult> =
+        coordinator.submit(headOp, MailSyncCoordinator.Request(identity(entry), "INBOX",
+            MailSyncCoordinator.Parameters.Head(requested.pageSize, cutoffMillis = requested.cutoff,
+                periodDays = requested.days, zoneId = requested.zoneId), priority,
+            forceFresh = manual, timeoutMillis = 120_000L)) { lease ->
+            if (!manual && allowCached) cachedInbox(entry, requested)?.let { return@submit it }
+            val countKey = scope(entry, requested)
+            val headKey = headScope(entry, requested.pageSize)
+            val ticket = withCache(entry) { it.beginInboxRefresh(countKey, headKey) }
+                ?: throw ImapService.MailboxChanged()
+            val overview = transport.overview(entry.account, requested.cutoff,
+                TimeZone.getTimeZone(requested.zoneId), requested.pageSize)
+            lease.ensureCurrent()
+            val verifiedAt = wallNow()
+            withCache(entry) {
+                if (!it.commitInboxRefresh(ticket, overview.count.unread, overview.page,
+                        verifiedAt, overview.count.uidValidity ?: throw ImapService.MailboxChanged())) throw ImapService.MailboxChanged()
+            }
+            HeadResult(overview.page.uidValidity, overview.page.nextBeforeUid, overview.page.totalCount,
+                overview.page, verifiedAt)
+        }
+
     /** Reuse only an exact, still-covered recent head; every manual call requests
      * a new server check. A real check reconciles the bounded visible UID range. */
     suspend fun head(entry: AccountDirectory.Entry, folder: String, size: Int, manual: Boolean,
                      allowCached: Boolean = true): HeadResult = withContext(Dispatchers.IO) {
         loadRoster()
         val pageSize = size.coerceIn(1, UidPaging.MAX_PAGE_SIZE)
+        if (folder.equals("INBOX", true)) {
+            val requested = period().copy(pageSize = pageSize)
+            if (!manual && allowCached) cachedInbox(entry, requested)?.let { return@withContext it }
+            val outcome = submitInbox(entry, requested, manual,
+                if (manual) MailSyncCoordinator.Priority.MANUAL else MailSyncCoordinator.Priority.VISIBLE, allowCached)
+            val key = scope(entry, requested)
+            if (outcome is MailSyncCoordinator.Outcome.Success) retry.remove(key)
+            else if (!scheduledCounts.containsKey(key)) {
+                val n = ((retry[key]?.failures ?: 0) + 1).coerceAtMost(3)
+                retry[key] = Retry(elapsedNow() + 15_000L * (1L shl (n-1)), n)
+            }
+            updateOne(entry.account.id)
+            return@withContext requireResult(outcome)
+        }
         val key = MetadataHeadScope(entry.account.id, entry.revision, entry.mailboxRevision, folder, pageSize)
         if (!manual && allowCached) {
             val old = readCache(entry) { it.readMetadataHead(key) }
@@ -287,7 +337,7 @@ internal class MailSyncEngine(
         requireResult(coordinator.submit(headOp, MailSyncCoordinator.Request(identity(entry), folder,
             MailSyncCoordinator.Parameters.Head(pageSize),
             priority = if (manual) MailSyncCoordinator.Priority.MANUAL else MailSyncCoordinator.Priority.VISIBLE,
-            forceFresh = manual || !allowCached)) { lease ->
+            forceFresh = manual)) { lease ->
             val ticket = withCache(entry) { it.beginMetadataHead(key) } ?: throw ImapService.MailboxChanged()
             val page = transport.page(entry.account, folder, null, pageSize, null)
             lease.ensureCurrent()
@@ -340,6 +390,23 @@ internal class MailSyncEngine(
             work(lease)
         })
     }
+
+    suspend fun invalidateInbox(entry: AccountDirectory.Entry, validity: Long, newestUid: Long?): Boolean =
+        withContext(Dispatchers.IO) {
+            withCache(entry) { db ->
+                // A joined refresh may have covered this exact notification
+                // between the acknowledgement worker and our admission.
+                synchronized(db) {
+                    if (newestUid != null && db.mailboxUidValidity(entry.account.id, "INBOX") == validity &&
+                        db.newestUid(entry.account.id, "INBOX", validity) >= newestUid) false
+                    else {
+                        if (!db.readUnreadSummary(scope(entry, period())).dirty)
+                            db.markUnreadSummaryDirty(entry.account.id)
+                        true
+                    }
+                }
+            }
+        }
 
     suspend fun cachedMailboxValidity(entry: AccountDirectory.Entry, folder: String): Long =
         withContext(Dispatchers.IO) { readCache(entry) { it.mailboxUidValidity(entry.account.id, folder) } }
@@ -405,6 +472,12 @@ internal class MailSyncEngine(
     companion object {
         const val COUNT_FRESH_MS = 60_000L
         const val HEAD_FRESH_MS = 30_000L
+        private fun verifiedTogether(summary: UnreadSummaryView, head: MetadataHeadCheckpoint?, now: Long): Boolean =
+            summary.fresh(now, COUNT_FRESH_MS) && head != null &&
+                !head.dirtySinceVerification && summary.serverUidValidity == head.uidValidity &&
+                summary.verifiedAtWallMillis == head.verifiedAtWallMillis
+        private fun coherentFresh(summary: UnreadSummaryView, head: MetadataHeadCheckpoint?, now: Long): Boolean =
+            verifiedTogether(summary, head, now) && head?.cacheCoverageValid == true
         @Volatile private var instance: Pair<Context, MailSyncEngine>? = null
         fun get(context: Context): MailSyncEngine {
             val app = context.applicationContext

@@ -1,6 +1,7 @@
 package com.shomer.email.mail
 
 import android.content.Context
+import com.shomer.email.db.MetadataHeadProof
 import com.sun.mail.imap.IMAPFolder
 import com.sun.mail.imap.IMAPStore
 import com.sun.mail.iap.Argument
@@ -220,64 +221,39 @@ class ImapService(
         }
     }
 
-    /** Account picker STATUS and optional bounded list metadata from the same connection. */
-    internal data class InboxOverview(val unread: Int, val page: Page?, val head: InboxMetadataHead? = null)
-
-    internal fun inboxOverview(cachedValidity: Long, cachedNewest: Long, seedSize: Int,
-                               unreadCutoff: Long? = null,
-                               countZone: java.util.TimeZone = java.util.TimeZone.getDefault()): InboxOverview = withStore { store ->
-        require(folderName == "INBOX")
-        val folder = store.getFolder(folderName) as IMAPFolder
-        val statusStamp = observationBarrier()
-        val unread = if (unreadCutoff == null) folder.unreadMessageCount else runCatching {
-            folder.open(Folder.READ_ONLY)
-            try {
-                check(folder.mode == Folder.READ_ONLY)
-                UnreadCountPeriod.count(folder, unreadCutoff, countZone)
-            } finally { runCatching { folder.close(false) } }
-        }.getOrDefault(-1)
-        // STATUS remains useful even if the optional list metadata cannot be obtained.
-        // Distinguish an explicitly verified current head from an absent/failed page.
-        val current = runCatching {
-            val validity = folder.uidValidity
-            val next = folder.uidNext
-            if (InboxMetadataWindow.canSkip(cachedValidity, cachedNewest, validity, next))
-                InboxMetadataHead(validity, cachedNewest, folder.messageCount, statusStamp)
-                    .takeIf { it.total > 0 }
-            else null
-        }.getOrNull()
-        if (current != null) return@withStore InboxOverview(unread, null, current)
-
-        val page = runCatching {
-            val stamp = observationBarrier()
-            folder.open(Folder.READ_ONLY)
-            try {
-                val validity = folder.uidValidity
-                check(validity in 1..UidPaging.MAX_UID && folder.mode == Folder.READ_ONLY)
-                val total = folder.messageCount
-                val range = InboxMetadataWindow.range(cachedValidity, cachedNewest, validity, total, seedSize) {
-                    folder.getUID(folder.getMessage(it))
-                }
-                val envelopes = range?.let {
-                    verifiedUidMessages(folder, it, InboxMetadataWindow.MAX_MEMBERS)
-                        .map { message -> toEnvelope(folder, message, stamp) }
-                        .sortedByDescending { message -> message.uid }
-                }.orEmpty()
-                // This is only a cache seed/delta, never a verified complete paging window.
-                Page(envelopes, total, null, validity, stamp)
-            } finally {
-                runCatching { folder.close(false) }
+    /** A single SELECTed read-only INBOX observation: exact server count for
+     * the requested period, and the complete verified bounded head. Neither
+     * half is returned if the selected-mailbox observation is invalid. */
+    internal data class InboxOverview(val count: InboxUnreadTotal, val page: Page) {
+        companion object {
+            fun verified(unread: Int, page: Page, pageSize: Int, selectedValidity: Long,
+                         selectedTotal: Int, selectedNext: Long, finalValidity: Long,
+                         finalTotal: Int, finalNext: Long): InboxOverview {
+                if (selectedValidity != finalValidity || page.uidValidity != selectedValidity ||
+                    selectedTotal != finalTotal || page.totalCount != selectedTotal ||
+                    selectedNext != finalNext || unread !in 0..selectedTotal ||
+                    MetadataHeadProof.from(page, pageSize) == null) throw MailboxChanged()
+                return InboxOverview(InboxUnreadTotal(unread, selectedValidity), page)
             }
-        }.getOrNull()
-        val head = page?.let {
-            // A nonempty mailbox with no returned envelopes may have lost its old
-            // head (e.g. expunge). Do not claim an inbox entry is covered in that case.
-            val newest = it.envelopes.maxOfOrNull { e -> e.uid } ?: 0L
-            if (it.totalCount == 0 || newest > 0)
-                InboxMetadataHead(it.uidValidity, newest, it.totalCount, it.mailboxObservation)
-            else null
         }
-        InboxOverview(unread, page, head)
+    }
+
+    internal fun inboxOverview(cutoff: Long?, zone: java.util.TimeZone, pageSize: Int): InboxOverview {
+        require(folderName == "INBOX")
+        val size = pageSize.coerceIn(1, UidPaging.MAX_PAGE_SIZE)
+        return withObservedFolder { folder, stamp ->
+            check(folder.mode == Folder.READ_ONLY)
+            val validity = folder.uidValidity
+            if (validity !in 1..UidPaging.MAX_UID) throw MailboxChanged()
+            val total = folder.messageCount
+            val next = folder.uidNext
+            val page = fetchSelectedPage(folder, stamp, null, size)
+            // Server-side UNSEEN [SINCE ...] across the whole scope, not the
+            // cached window, using bounded native UID count/search commands.
+            val unread = UnreadCountPeriod.count(folder, cutoff, zone)
+            InboxOverview.verified(unread, page, size, validity, total, next,
+                folder.uidValidity, folder.messageCount, folder.uidNext)
+        }
     }
 
     internal data class NoticeHeader(val sender: String, val subject: String)
@@ -361,34 +337,38 @@ class ImapService(
      */
     fun fetchPage(beforeUid: Long?, pageSize: Int): Page =
         withObservedFolder(uidTarget = beforeUid != null) { folder, stamp ->
-            require(beforeUid == null || beforeUid in 1..UidPaging.MAX_UID)
-            val size = pageSize.coerceIn(1, UidPaging.MAX_PAGE_SIZE)
-            val total = folder.messageCount
-            val validity = folder.uidValidity
-            val end = beforeUid?.let { boundary ->
-                UidPaging.lastBefore(total, boundary) { folder.getUID(folder.getMessage(it)) }
-            } ?: total
-            val highestExisting = if (end > 0) folder.getUID(folder.getMessage(end)).also {
-                check(it in 1..UidPaging.MAX_UID && (beforeUid == null || it < beforeUid))
-            } else 0L
-            // UIDNEXT bounds the checked snapshot so mail arriving during the
-            // fetch isn't mistaken for missing mail. It also covers deletions
-            // at the top (and previously nonempty mailboxes now empty).
-            val upper = beforeUid?.minus(1) ?: maxOf(highestExisting,
-                folder.uidNext.takeIf { it in 1..(UidPaging.MAX_UID + 1) }?.minus(1) ?: 0L)
-            val start = maxOf(1, end - size + 1)
-            val lower = if (start == 1) 1L else folder.getUID(folder.getMessage(start)).also {
-                check(it in 1..highestExisting) { "Mailbox changed during paging" }
-            }
-            if (upper < lower) return@withObservedFolder Page(emptyList(), total, null, validity, stamp)
-            val range = lower..upper
-            // JavaMail's range API silently omits UIDs it could not map to
-            // Message objects. Keep the actual tagged-OK protocol membership
-            // separate, then require one validated envelope per returned UID.
-            val messages = verifiedUidMessages(folder, range, size)
-            val envelopes = messages.map { toEnvelope(folder, it, stamp) }.sortedByDescending { it.uid }
-            Page(envelopes, total, lower.takeIf { start > 1 }, validity, stamp, verifiedRange = range)
+            fetchSelectedPage(folder, stamp, beforeUid, pageSize)
         }
+
+    private fun fetchSelectedPage(folder: IMAPFolder, stamp: Long, beforeUid: Long?, pageSize: Int): Page {
+        require(beforeUid == null || beforeUid in 1..UidPaging.MAX_UID)
+        val size = pageSize.coerceIn(1, UidPaging.MAX_PAGE_SIZE)
+        val total = folder.messageCount
+        val validity = folder.uidValidity
+        val end = beforeUid?.let { boundary ->
+            UidPaging.lastBefore(total, boundary) { folder.getUID(folder.getMessage(it)) }
+        } ?: total
+        val highestExisting = if (end > 0) folder.getUID(folder.getMessage(end)).also {
+            check(it in 1..UidPaging.MAX_UID && (beforeUid == null || it < beforeUid))
+        } else 0L
+        // UIDNEXT bounds the checked snapshot so mail arriving during the
+        // fetch isn't mistaken for missing mail. It also covers deletions
+        // at the top (and previously nonempty mailboxes now empty).
+        val upper = beforeUid?.minus(1) ?: maxOf(highestExisting,
+            folder.uidNext.takeIf { it in 1..(UidPaging.MAX_UID + 1) }?.minus(1) ?: 0L)
+        val start = maxOf(1, end - size + 1)
+        val lower = if (start == 1) 1L else folder.getUID(folder.getMessage(start)).also {
+            check(it in 1..highestExisting) { "Mailbox changed during paging" }
+        }
+        if (upper < lower) return Page(emptyList(), total, null, validity, stamp)
+        val range = lower..upper
+        // JavaMail's range API silently omits UIDs it could not map to
+        // Message objects. Keep the actual tagged-OK protocol membership
+        // separate, then require one validated envelope per returned UID.
+        val messages = verifiedUidMessages(folder, range, size)
+        val envelopes = messages.map { toEnvelope(folder, it, stamp) }.sortedByDescending { it.uid }
+        return Page(envelopes, total, lower.takeIf { start > 1 }, validity, stamp, verifiedRange = range)
+    }
 
     private fun verifiedUidMessages(folder: IMAPFolder, range: LongRange, max: Int): Array<Message> =
         UidPaging.verifiedMembers(

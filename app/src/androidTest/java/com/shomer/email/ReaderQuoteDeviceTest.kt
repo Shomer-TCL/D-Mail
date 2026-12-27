@@ -2,6 +2,7 @@ package com.shomer.email
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import android.view.KeyEvent
@@ -10,6 +11,7 @@ import android.view.KeyCharacterMap
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.test.platform.app.InstrumentationRegistry
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.ImapService
@@ -61,7 +63,13 @@ class ReaderQuoteDeviceTest {
         assertTrue("$label; ${diagnostic()}", condition())
     }
 
-    @Test fun keypadLoadsOlderQuotesWithoutReturningToTopAndOriginalOptionRestoresBody() {
+    @Test fun keypadLoadsOlderQuotesWithoutReturningToTopAndOriginalOptionRestoresBody() =
+        checkQuotePaging(AppCompatDelegate.MODE_NIGHT_NO, Color.rgb(31, 86, 165), "light")
+
+    @Test fun darkModeShowsTheActualSelectedQuoteActionAndPreservesPaging() =
+        checkQuotePaging(AppCompatDelegate.MODE_NIGHT_YES, Color.rgb(61, 139, 255), "dark")
+
+    private fun checkQuotePaging(mode: Int, focusColor: Int, palette: String) {
         val id = "quote-fixture-${System.nanoTime()}"
         val folder = "INBOX"
         val uid = 1L
@@ -85,6 +93,12 @@ class ReaderQuoteDeviceTest {
             "Quote fixture", 1_700_000_000_000, true, false, false,
             uidValidity = validity, mailboxObservation = uid))
         db.saveBody(id, folder, uid, body, null, 0, "[]", validity)
+        val priorMode = AppCompatDelegate.getDefaultNightMode()
+        val priorBg = Settings.readBg(ctx)
+        inst.runOnMainSync {
+            Settings.setReadBg(ctx, "default")
+            AppCompatDelegate.setDefaultNightMode(mode)
+        }
         val activity = inst.startActivitySync(Intent(ctx, ReadActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, id)
@@ -122,6 +136,36 @@ class ReaderQuoteDeviceTest {
                 inst.runOnMainSync { result = web.hasFocus() && !web.canScrollVertically(1) }
                 return result
             }
+            fun quoteFocus(): Boolean {
+                var result = false
+                inst.runOnMainSync { result = web.hasQuoteActionFocus() }
+                return result
+            }
+            fun focusAccentVisible(): Boolean {
+                val xy = IntArray(2)
+                var width = 0
+                var height = 0
+                inst.runOnMainSync {
+                    web.getLocationOnScreen(xy)
+                    width = web.width
+                    height = web.height
+                }
+                val bitmap = inst.uiAutomation.takeScreenshot() ?: return false
+                try {
+                    // Check the real composed screen inside the reader's lower
+                    // viewport; the static link and neutral footer use other colors.
+                    val blue = focusColor
+                    val left = xy[0].coerceAtLeast(0)
+                    val right = (xy[0] + width).coerceAtMost(bitmap.width)
+                    val top = (xy[1] + height - 48).coerceAtLeast(0)
+                    val bottom = (xy[1] + height).coerceAtMost(bitmap.height)
+                    var hits = 0
+                    for (y in top until bottom) for (x in left until right) {
+                        if (bitmap.getPixel(x, y) == blue && ++hits >= 20) return true
+                    }
+                    return false
+                } finally { bitmap.recycle() }
+            }
             fun diagnostic(): String {
                 var hit = ""
                 inst.runOnMainSync {
@@ -138,7 +182,7 @@ class ReaderQuoteDeviceTest {
                 val image = inst.uiAutomation.takeScreenshot() ?: return
                 try {
                     val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
-                    File(dir, "quote-$label.png").outputStream().use {
+                    File(dir, "quote-$palette-$label.png").outputStream().use {
                         image.compress(Bitmap.CompressFormat.PNG, 100, it)
                     }
                 } finally { image.recycle() }
@@ -211,6 +255,7 @@ class ReaderQuoteDeviceTest {
                 assertEquals(body, cached.bodyPlain)
                 waitFor("native reader document layout") { nativeReady() }
                 shot("initial")
+                assertFalse("Unreached footer is not selected", quoteFocus())
                 val initialOffset = offset()
                 assertEquals("Fresh reader starts at top", 0, initialOffset)
                 waitForText("Current synthetic message", true)
@@ -225,6 +270,15 @@ class ReaderQuoteDeviceTest {
                 val old = offset()
                 val (compactHeight, viewport) = dimensions()
                 assertTrue("Fixture scrolled down before expansion", old > 0)
+                waitFor("$palette footer native selection and visible blue accent") {
+                    quoteFocus() && focusAccentVisible()
+                }
+                key(KeyEvent.KEYCODE_DPAD_UP)
+                waitFor("scrolling away clears footer selection and blue accent") {
+                    !quoteFocus() && !focusAccentVisible()
+                }
+                downUntil("$palette footer focus returns", ::atBottom, ::diagnostic)
+                waitFor("$palette footer accent returns") { quoteFocus() && focusAccentVisible() }
                 shot("footer")
                 // Actual directional traversal + physical Center must activate the
                 // generated footer. No accessibility click, JS or direct callback.
@@ -234,6 +288,7 @@ class ReaderQuoteDeviceTest {
                 shot("expanded-anchor")
                 downUntil("expanded document bottom must be reachable", ::atBottom, ::diagnostic)
                 shot("expanded-bottom")
+                assertFalse("No selected pagination when all quotes are shown", quoteFocus())
                 waitForText("History 5 paragraph 0", true)
                 waitForText(more, false)
 
@@ -251,7 +306,11 @@ class ReaderQuoteDeviceTest {
             assertEquals("Reading never edits stored body", body,
                 db.message(id, folder, uid, validity)?.bodyPlain)
         } finally {
-            inst.runOnMainSync { activity.finish() }
+            inst.runOnMainSync {
+                activity.finish()
+                Settings.setReadBg(ctx, priorBg)
+                AppCompatDelegate.setDefaultNightMode(priorMode)
+            }
             AccountStore.remove(ctx, id)
         }
     }

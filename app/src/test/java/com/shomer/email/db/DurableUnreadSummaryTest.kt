@@ -255,4 +255,86 @@ class DurableUnreadSummaryTest {
             assertEquals("outbox", db.pending("outbox", outbox)?.body)
         }
     }
+
+    @Test fun unifiedRefreshPublishesWholeCountAndNewHeadAtSameFence() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            val h = headScope()
+            val first = checkNotNull(db.beginInboxRefresh(scope, h))
+            val initial = page(800, 799, total = 800, first = 799, last = 800, next = 799)
+            assertTrue(db.commitInboxRefresh(first, 617, initial, 10_000, 7))
+            assertEquals(617, db.readUnreadSummary(scope).serverCount)
+            assertEquals(2, db.readUnreadSummary(scope).localCachedCount)
+            assertFalse(db.readUnreadSummary(scope).dirty)
+            assertFalse(db.readMetadataHead(h)!!.dirtySinceVerification)
+            val later = checkNotNull(db.beginInboxRefresh(scope, h))
+            val newPage = page(801, 800, total = 801, first = 800, last = 801, next = 800)
+            assertTrue(db.commitInboxRefresh(later, 618, newPage, 11_000, 7))
+            assertFalse("New arrivals advance the fence but both proofs use the new fence", db.readUnreadSummary(scope).dirty)
+            assertFalse(db.readMetadataHead(h)!!.dirtySinceVerification)
+            assertEquals(618, db.readUnreadSummary(scope).serverCount)
+            assertEquals(801L, db.readMetadataHead(h)!!.newestUid)
+            assertEquals(11_000L, db.readUnreadSummary(scope).verifiedAtWallMillis)
+            assertEquals(11_000L, db.readMetadataHead(h)!!.verifiedAtWallMillis)
+            assertTrue(db.readMetadataHead(h)!!.cacheCoverageValid)
+            assertFalse(db.commitInboxRefresh(later, 1, newPage, 12_000, 7))
+        }
+        MailDb(ctx).use { db ->
+            assertEquals(618, db.readUnreadSummary(scope).serverCount)
+            assertEquals(801L, db.readMetadataHead(headScope())!!.newestUid)
+            assertFalse(db.readUnreadSummary(scope).dirty)
+        }
+    }
+
+    @Test fun unifiedRefreshRejectsIncompleteMismatchedAndSupersededWithoutPublishingEither() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            val h = headScope()
+            val first = checkNotNull(db.beginInboxRefresh(scope, h))
+            assertTrue(db.commitInboxRefresh(first, 2, page(2, 1), 10_000, 7))
+            val old = checkNotNull(db.beginInboxRefresh(scope, h))
+            val partial = page(3, 2, total = 3, first = 2, last = 3, next = 2, partial = true)
+            val full = page(3, 2, total = 3, first = 2, last = 3, next = 2)
+            assertFalse(db.commitInboxRefresh(old, 3, partial, 11_000, 7))
+            assertFalse(db.commitInboxRefresh(old, 3, full, 11_000, 8))
+            assertFalse(db.commitInboxRefresh(old, 4, full, 11_000, 7))
+            assertNull(db.message(id, "INBOX", 3, 7))
+            assertEquals(2, db.readUnreadSummary(scope).serverCount)
+            assertEquals(2L, db.readMetadataHead(h)!!.newestUid)
+            val next = checkNotNull(db.beginInboxRefresh(scope, h))
+            assertFalse(db.commitInboxRefresh(old, 3, full, 11_000, 7))
+            db.setSeen(id, "INBOX", 1, true, 7)
+            assertFalse(db.commitInboxRefresh(next, 3, full, 11_001, 7))
+            assertEquals(2, db.readUnreadSummary(scope).serverCount)
+            assertTrue(db.readUnreadSummary(scope).dirty)
+            assertEquals(2L, db.readMetadataHead(h)!!.newestUid)
+            assertNull(db.message(id, "INBOX", 3, 7))
+        }
+    }
+
+    @Test fun unifiedRefreshGenerationReplacementAndRouteFenceAreAtomic() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            val h = headScope()
+            assertTrue(db.commitInboxRefresh(checkNotNull(db.beginInboxRefresh(scope, h)), 2, page(2, 1), 10_000, 7))
+            db.saveBody(id, "INBOX", 1, "old generation", null, 0, "[]", 7)
+            val replacement = checkNotNull(db.beginInboxRefresh(scope, h))
+            val observation = ImapService.observationBarrier()
+            val fresh = ImapService.Page(listOf(env(1, 8, observation)), 1, null, 8, observation,
+                verifiedRange = 1L..1L)
+            assertTrue(db.commitInboxRefresh(replacement, 1, fresh, 11_000, 8))
+            assertEquals(8L, db.mailboxUidValidity(id, "INBOX"))
+            assertNull(db.message(id, "INBOX", 1, 7))
+            assertNull(db.message(id, "INBOX", 1, 8)?.bodyPlain)
+            assertEquals(8L, db.readUnreadSummary(scope).serverUidValidity)
+            assertFalse(db.readUnreadSummary(scope).dirty)
+            assertEquals(8L, db.readMetadataHead(h)!!.uidValidity)
+            val late = checkNotNull(db.beginInboxRefresh(scope, h))
+            assertTrue(db.ensureMailboxCacheScope(id, "route-2"))
+            assertFalse(db.commitInboxRefresh(late, 1, fresh, 12_000, 8))
+            assertNull(db.readUnreadSummary(scope).serverCount)
+            assertNull(db.readMetadataHead(h))
+            assertNull(db.message(id, "INBOX", 1, 8))
+        }
+    }
 }

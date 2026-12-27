@@ -63,3 +63,8 @@ internal data class MetadataHeadCheckpoint(
 
 internal fun validRevision(value: String): Boolean =
     value.isNotBlank() && value.length <= 128 && value.none { it.isISOControl() }
+
+/** Both observations are admitted against one durable account fence. */
+internal data class InboxRefreshTicket internal constructor(
+    val count: UnreadSummaryTicket, val head: MetadataHeadTicket
+)

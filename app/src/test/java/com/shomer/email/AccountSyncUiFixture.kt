@@ -94,18 +94,55 @@ internal fun <T> syncFixtureIo(block: suspend () -> T): T = runBlocking(Dispatch
 internal class AccountSyncUiFixture(context: Context,
     val wall: AtomicLong = AtomicLong(System.currentTimeMillis()),
     val elapsed: AtomicLong = AtomicLong(10_000L),
+    overviewHandler: ((MailAccount, Long?, TimeZone, Int) -> ImapService.InboxOverview)? = null,
+    pageHandler: ((MailAccount, String, Long?, Int, Long?) -> ImapService.Page)? = null,
     unreadHandler: (MailAccount, Long?, TimeZone) -> ImapService.InboxUnreadTotal =
         { _, _, _ -> ImapService.InboxUnreadTotal(0, null) }
 ) : AutoCloseable {
     val coordinator = MailSyncCoordinator(Dispatchers.IO)
     val engine = MailSyncEngine(context.applicationContext, coordinator, object : MailSyncEngine.Transport {
+        private val ceilings = java.util.concurrent.ConcurrentHashMap<Pair<String, Long>, Long>()
         override fun unread(account: MailAccount, cutoff: Long?, zone: TimeZone): ImapService.InboxUnreadTotal {
             check(Looper.myLooper() != Looper.getMainLooper()) { "Count transport ran on main" }
             return unreadHandler(account, cutoff, zone)
         }
 
+        override fun overview(account: MailAccount, cutoff: Long?, zone: TimeZone, pageSize: Int): ImapService.InboxOverview {
+            check(Looper.myLooper() != Looper.getMainLooper()) { "Combined transport ran on main" }
+            overviewHandler?.let { return it(account, cutoff, zone, pageSize) }
+            val unread = unreadHandler(account, cutoff, zone)
+            // Older count-only assertions use a synthetic provider model: the
+            // older unread population is outside the exact recent head, whose
+            // named fixture messages are read. This preserves the three old
+            // cached unread UIDs and never invents mailbox data from real mail.
+            val validity = unread.uidValidity ?: 7L
+            require(unread.unread >= 0)
+            val stamp = ImapService.observationBarrier()
+            val identity = account.id to validity
+            val oldCeiling = ceilings[identity] ?: 0L
+            val page = if (unread.unread == 0 && oldCeiling == 0L)
+                ImapService.Page(emptyList(), 0, null, validity, stamp)
+            else {
+                val total = unread.unread + pageSize
+                // UIDNEXT never goes backwards just because the unread total falls.
+                val ceiling = ceilings.merge(identity, total.toLong()) { old, newer -> maxOf(old, newer) }!!
+                val first = ceiling - pageSize + 1
+                val ids = (first..ceiling).reversed()
+                ImapService.Page(ids.map { uid ->
+                    ImapService.Envelope(uid, "Fixture read mail", "read@example.test", "Recent fixture $uid",
+                        uid, true, false, false, uidValidity = validity, mailboxObservation = stamp)
+                }, total, first.takeIf { total > pageSize }, validity, stamp,
+                    verifiedRange = (if (total > pageSize) first else 1L)..ceiling)
+            }
+            return ImapService.InboxOverview(unread.copy(uidValidity = validity), page)
+        }
+
         override fun page(account: MailAccount, folder: String, before: Long?, size: Int,
-                          validity: Long?): ImapService.Page = error("Accounts must not fetch message pages")
+                          validity: Long?): ImapService.Page {
+            check(Looper.myLooper() != Looper.getMainLooper()) { "Page transport ran on main" }
+            return pageHandler?.invoke(account, folder, before, size, validity)
+                ?: error("Unexpected separate page fetch in Accounts or cached inbox fixture")
+        }
 
         override fun body(account: MailAccount, folder: String, validity: Long,
                           uid: Long): ImapService.FullMessage? = error("Accounts must not fetch bodies")
