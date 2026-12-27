@@ -326,12 +326,17 @@ class AccountRefreshNavigationTest {
             val controller = open(fixture)
             try {
                 val a = controller.get()
-                waitFor(a, "Initial count failure should display cached zero (not a verified zero)") {
-                    calls.get() == 1 && accountLabel(a, slow.email) == failed(a, 0)
+                val unknownOffline = a.getString(R.string.unread_count_offline,
+                    a.getString(R.string.unread_count_unknown))
+                waitFor(a, "Initial count failure without a proved mailbox must display unknown, not a false zero") {
+                    calls.get() == 1 && accountLabel(a, slow.email) == unknownOffline
                 }
+                assertEquals(a.getString(R.string.mailbox_count_unavailable), accountVisibleCount(a, slow.email))
+                assertNull(fixture.engine.cachedAccounts()?.rows?.single()?.summary?.serverCount)
+                assertNull(fixture.engine.cachedAccounts()?.rows?.single()?.summary?.localCachedCount)
                 controller.pause().resume()
-                waitFor(a, "Back before the deadline must retain the failed cached display") {
-                    accountLabel(a, slow.email) == failed(a, 0)
+                waitFor(a, "Back before the deadline must retain the failed unknown display") {
+                    accountLabel(a, slow.email) == unknownOffline
                 }
                 assertEquals(1, calls.get())
                 fixture.elapsed.addAndGet(15_001L)

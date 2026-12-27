@@ -153,11 +153,19 @@ class AccountRemovalTest {
         AccountStore.save(ctx, target)
         AccountStore.save(ctx, other)
         val outbox = AccountRemoval.enqueue(ctx, message(target.id), null).id
+        val db = MailDb.get(ctx)
+        assertTrue(db.compareOutbox(outbox, 0, OutboxState.ACCEPTED))
         val transfer = File(SentCopy.dir(ctx), "${target.id}__outbox-$outbox.eml").apply { writeText("Stage") }
         val chosen = File(SentCopy.dir(ctx), "${target.id}__orphan.eml").apply { writeText("Old") }
         val neighbor = File(SentCopy.dir(ctx), "${other.id}__orphan.eml").apply { writeText("Other") }
-        val staged = SentCopy.localCopies(ctx, target.id).single { it.name == transfer.name }
+        // The accepted row owns its staged MIME, so the legacy Sent-copy
+        // list must not duplicate the row. Even an exact old selection is busy.
+        assertFalse(SentCopy.localCopies(ctx, target.id).any { it.name == transfer.name })
+        assertFalse(SentCopy.localCopiesPage(ctx, target.id, 24, null).any { it.name == transfer.name })
+        val staged = SentCopy.LocalCopy(transfer.name, transfer.lastModified(), transfer.length(), "", false)
         assertEquals(SentCopy.Discard.BUSY, SentCopy.discardLocalCopy(ctx, target.id, staged))
+        assertNull(SentCopy.withLocalCopy(ctx, target.id, staged) { it.readText() })
+        assertFalse(SentCopy.retryLocalCopy(ctx, target.id, staged))
         val selection = SentCopy.localCopies(ctx, target.id).single { it.name == chosen.name }
         chosen.writeText("Changed length")
         assertEquals(SentCopy.Discard.CHANGED, SentCopy.discardLocalCopy(ctx, target.id, selection))
@@ -170,5 +178,7 @@ class AccountRemovalTest {
         assertFalse(marker.exists())
         assertEquals("Other", neighbor.readText())
         assertEquals("Stage", transfer.readText())
+        assertEquals(OutboxState.ACCEPTED, db.pending("outbox", outbox)?.attempts)
+        assertEquals("Unsent text", db.pending("outbox", outbox)?.body)
     }
 }
