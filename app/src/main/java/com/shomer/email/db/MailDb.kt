@@ -35,7 +35,7 @@ internal data class SearchCachePage(val rows: List<MailDb.CachedMessage>, val ne
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 10) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 11) {
 
     data class CachedMessage(
         val accountId: String,
@@ -137,6 +137,7 @@ class MailDb internal constructor(context: Context) :
         migrateStructuredSearchV8(db)
         migrateReplyQuoteV9(db)
         migrateUnreadSummaryV10(db)
+        migrateSeenV11(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -184,6 +185,7 @@ class MailDb internal constructor(context: Context) :
         if (oldVersion < 8) migrateStructuredSearchV8(db)
         if (oldVersion < 9) migrateReplyQuoteV9(db)
         if (oldVersion < 10) migrateUnreadSummaryV10(db)
+        if (oldVersion < 11) migrateSeenV11(db)
     }
 
     /** Only additive cache tables; no pending/draft/outbox/journal migration. */
@@ -205,6 +207,14 @@ class MailDb internal constructor(context: Context) :
             rangeFirst INTEGER, rangeLast INTEGER, uids TEXT, verifiedAtWallMillis INTEGER,
             verifiedFence INTEGER,
             PRIMARY KEY(accountId,folder,pageSize))""")
+    }
+
+    private fun migrateSeenV11(db: SQLiteDatabase) {
+        ensureColumn(db, "unread_summaries", "localDelta", "INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS pending_seen(
+            accountId TEXT NOT NULL, folder TEXT NOT NULL, generation INTEGER NOT NULL,
+            uid INTEGER NOT NULL, mailboxRevision TEXT NOT NULL, seen INTEGER NOT NULL,
+            token TEXT NOT NULL, PRIMARY KEY(accountId,folder,generation,uid))""")
     }
 
     private fun migrateReplyQuoteV9(db: SQLiteDatabase) {
@@ -362,6 +372,7 @@ class MailDb internal constructor(context: Context) :
                     // unsent mail, durable unsubscribe/cleanup journals and receipts.
                     val args = arrayOf(accountId)
                     db.delete("messages", "accountId=?", args)
+                    db.delete("pending_seen", "accountId=?", args)
                     db.delete("mailboxes", "accountId=?", args)
                     db.delete("sent_responses", "accountId=?", args)
                     clearRefreshRecords(db, accountId)
@@ -416,15 +427,16 @@ class MailDb internal constructor(context: Context) :
         return synchronized(this) { refreshTransaction { db ->
             if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision)
                 return@refreshTransaction UnreadSummaryView(null, null, true, null, null)
-            val local = unreadCount(scope.accountId, "INBOX", scope.cutoffMillis)
+            val local = if (mailboxUidValidity(scope.accountId, "INBOX") > 0L)
+                unreadCount(scope.accountId, "INBOX", scope.cutoffMillis) else null
             val owner = state(db, scope.accountId)?.takeIf { it.config == scope.configurationRevision }
                 ?: return@refreshTransaction UnreadSummaryView(null, null, true, null, local)
-            db.rawQuery("SELECT serverCount,verifiedAtWallMillis,serverUidValidity,verifiedEpoch,verifiedFence " +
+            db.rawQuery("SELECT serverCount,verifiedAtWallMillis,serverUidValidity,verifiedEpoch,verifiedFence,localDelta " +
                 "FROM unread_summaries WHERE accountId=? AND days=? AND cutoffKey=? AND zoneId=?",
                 arrayOf(scope.accountId, scope.days.toString(), scope.cutoffKey.toString(), scope.zoneId)).use { c ->
                 if (!c.moveToFirst()) UnreadSummaryView(null, null, true, null, local)
                 else UnreadSummaryView(c.getInt(0), c.getLong(1), c.getString(3) != owner.epoch || c.getLong(4) != owner.fence,
-                    if (c.isNull(2)) null else c.getLong(2), local)
+                    if (c.isNull(2)) null else c.getLong(2), local, c.getLong(5))
             }
         } }
     }
@@ -458,6 +470,8 @@ class MailDb internal constructor(context: Context) :
                 owner.config != scope.configurationRevision || owner.epoch != ticket.epoch ||
                 owner.fence != ticket.dirtyFence || owner.sequence != ticket.requestSequence ||
                 mailboxUidValidity(scope.accountId, "INBOX") != ticket.cacheGeneration) return@refreshTransaction false
+            if (hasPendingInbox(db, scope.accountId, uidValidity ?: ticket.cacheGeneration))
+                return@refreshTransaction false
             // A positive server generation is evidence even without envelopes.
             // Do not expose old-generation cached bodies while showing a new
             // generation's count. Consume the exact ticket in the same transaction.
@@ -643,6 +657,13 @@ class MailDb internal constructor(context: Context) :
                     put("requestSequence", ht.requestSequence + 1)
                 }
                 check(db.update("metadata_heads", headValues, "accountId=? AND folder=? AND pageSize=?", metadataKey(headScope)) == 1)
+                // Metadata may still refresh while offline flag writes are awaiting verification.
+                // Do not replace the authoritative baseline until every exact-generation local
+                // intent is resolved: the server total may already include any subset of them.
+                if (hasPendingInbox(db, id, uidValidity)) {
+                    putState(db, id, verifiedOwner.copy(sequence = ct.requestSequence + 1))
+                    return@refreshTransaction true
+                }
                 val countValues = ContentValues().apply {
                     put("accountId", id); put("days", scope.days); put("cutoffKey", scope.cutoffKey)
                     put("zoneId", scope.zoneId); put("serverCount", count); put("verifiedAtWallMillis", verifiedAtWallMillis)
@@ -791,6 +812,7 @@ class MailDb internal constructor(context: Context) :
     private fun syncMailboxRow(db: SQLiteDatabase, accountId: String, folder: String, uidValidity: Long) {
         if (mailboxUidValidity(accountId, folder) == uidValidity) return
         db.delete("messages", "accountId=? AND folder=?", arrayOf(accountId, folder))
+        db.delete("pending_seen", "accountId=? AND folder=? AND generation<>?", arrayOf(accountId, folder, uidValidity.toString()))
         db.delete("sent_responses", "accountId=? AND folder=? AND generation<>?", arrayOf(accountId, folder, uidValidity.toString()))
         db.delete("unsubscribe_requests", "accountId=? AND folder=? AND generation<>?", arrayOf(accountId, folder, uidValidity.toString()))
         val row = ContentValues().apply {
@@ -841,6 +863,7 @@ class MailDb internal constructor(context: Context) :
         var changed = generationChanged
         syncMailboxRow(db, accountId, folder, validity)
         for (envelope in page.envelopes) {
+            val effectiveSeen = pendingSeen(db, accountId, folder, validity, envelope.uid)?.seen ?: envelope.seen
             // Merely observing the same cached flags/head cannot dirty a verified
             // count. A new UID beyond the prior head or verified flag/date change
             // can. Older-cache filling below the head is not a new arrival.
@@ -849,7 +872,7 @@ class MailDb internal constructor(context: Context) :
                 if (!old.moveToFirst()) {
                     changed = true
                     if (envelope.uid > previousNewest) dirty = true
-                } else if ((old.getInt(0) != 0) != envelope.seen || (old.getInt(1) != 0) != envelope.flagged ||
+                } else if ((old.getInt(0) != 0) != effectiveSeen || (old.getInt(1) != 0) != envelope.flagged ||
                     old.getLong(2) != envelope.dateMillis) {
                     changed = true
                     dirty = true
@@ -943,7 +966,7 @@ class MailDb internal constructor(context: Context) :
             put("fromEmail", e.fromEmail.takeIf { it.length <= MailboxLimits.ADDRESS }.orEmpty())
             put("subject", MailboxLimits.text(e.subject, MailboxLimits.SUBJECT))
             put("dateMillis", e.dateMillis)
-            put("seen", if (e.seen) 1 else 0)
+            put("seen", if (pendingSeen(db, accountId, folder, e.uidValidity, e.uid)?.seen ?: e.seen) 1 else 0)
             put("flagged", if (e.flagged) 1 else 0)
             put("replied", if (e.replied) 1 else 0)
             put("forwarded", if (e.forwarded) 1 else 0)
@@ -1228,6 +1251,11 @@ class MailDb internal constructor(context: Context) :
     }
 
     /** Exact narrow preview query for the newest pending notice; no cached body is read. */
+    internal fun notificationLocallySeen(accountId: String, validity: Long, uid: Long): Boolean =
+        pendingSeen(readableDatabase, accountId, "INBOX", validity, uid)?.seen == true ||
+            readableDatabase.rawQuery("SELECT 1 FROM messages WHERE accountId=? AND folder='INBOX' AND uidValidity=? AND uid=? AND seen=1",
+                arrayOf(accountId, validity.toString(), uid.toString())).use { it.moveToFirst() }
+
     internal fun notificationPreview(accountId: String, validity: Long, uid: Long): Pair<String, String>? =
         readableDatabase.query("messages", arrayOf("substr(fromName,1,${MailboxLimits.NAME}) AS fromName",
             "substr(subject,1,${MailboxLimits.SUBJECT}) AS subject"),
@@ -1265,6 +1293,133 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
+    internal data class SeenIntent(val accountId: String, val folder: String, val generation: Long,
+        val uid: Long, val mailboxRevision: String, val seen: Boolean, val token: String)
+
+    private fun seenKey(accountId: String, folder: String, generation: Long, uid: Long) =
+        arrayOf(accountId, folder, generation.toString(), uid.toString())
+    private val seenWhere get() = "accountId=? AND folder=? AND generation=? AND uid=?"
+
+    private fun pendingSeen(db: SQLiteDatabase, accountId: String, folder: String, generation: Long, uid: Long): SeenIntent? =
+        db.rawQuery("SELECT mailboxRevision,seen,token FROM pending_seen WHERE $seenWhere",
+            seenKey(accountId, folder, generation, uid)).use { c ->
+            if (c.moveToFirst()) SeenIntent(accountId, folder, generation, uid, c.getString(0), c.getInt(1) != 0, c.getString(2))
+            else null
+        }
+
+    private fun hasPendingInbox(db: SQLiteDatabase, accountId: String, generation: Long): Boolean =
+        db.rawQuery("SELECT 1 FROM pending_seen WHERE accountId=? AND folder='INBOX' AND generation=? LIMIT 1",
+            arrayOf(accountId, generation.toString())).use { it.moveToFirst() }
+
+    /** Atomic local flag, durable provider intent, and immediate count delta. No I/O to mail server here. */
+    @Synchronized
+    internal fun queueSeen(accountId: String, folder: String, generation: Long, uid: Long,
+                           mailboxRevision: String, seen: Boolean, explicit: Boolean): Boolean {
+        requireRefreshWorker()
+        val db = writableDatabase
+        if (accountRemoved(accountId) || route(db, accountId) != mailboxRevision ||
+            generation !in 1..UidPaging.MAX_UID || uid !in 1..UidPaging.MAX_UID ||
+            mailboxUidValidity(accountId, folder) != generation) return false
+        var changed = false
+        val accepted = refreshTransaction { tx ->
+            val old = tx.rawQuery("SELECT seen,dateMillis FROM messages WHERE accountId=? AND folder=? AND uidValidity=? AND uid=?",
+                seenKey(accountId, folder, generation, uid)).use { c ->
+                if (c.moveToFirst()) (c.getInt(0) != 0) to c.getLong(1) else null
+            } ?: return@refreshTransaction false
+            val pending = pendingSeen(tx, accountId, folder, generation, uid)
+            // An automatic open may not supersede a deliberate unread already queued.
+            if (!explicit && (old.first || pending != null)) return@refreshTransaction true
+            if (pending?.seen == seen) return@refreshTransaction true
+            if (pending == null && old.first == seen && !explicit) return@refreshTransaction true
+            val cv = ContentValues().apply {
+                put("accountId", accountId); put("folder", folder); put("generation", generation); put("uid", uid)
+                put("mailboxRevision", mailboxRevision); put("seen", if (seen) 1 else 0)
+                put("token", java.util.UUID.randomUUID().toString())
+            }
+            check(tx.insertWithOnConflict("pending_seen", null, cv, SQLiteDatabase.CONFLICT_REPLACE) >= 0)
+            if (old.first != seen) {
+                tx.update("messages", ContentValues().apply { put("seen", if (seen) 1 else 0) },
+                    "accountId=? AND folder=? AND uidValidity=? AND uid=?", seenKey(accountId, folder, generation, uid))
+                if (folder == "INBOX") adjustUnreadDelta(tx, accountId, generation, old.second, seen)
+            }
+            dirtyUnreadInTransaction(tx, accountId)
+            changed = true
+            true
+        }
+        if (changed) {
+            fenceConfirmedMutation(accountId, folder, generation)
+            unreadSummaryEvents.tryEmit(accountId)
+            metadataCacheEvents.tryEmit(accountId to folder)
+        }
+        return accepted
+    }
+
+    private fun adjustUnreadDelta(db: SQLiteDatabase, accountId: String, generation: Long, date: Long, seen: Boolean) {
+        db.execSQL("UPDATE unread_summaries SET localDelta=localDelta+? WHERE accountId=? AND serverUidValidity=? " +
+            "AND (days=0 OR (? > 0 AND cutoffKey<=?))",
+            arrayOf(if (seen) -1 else 1, accountId, generation, date, date))
+    }
+
+    @Synchronized
+    internal fun seenIntents(limit: Int = 64): List<SeenIntent> =
+        readableDatabase.rawQuery("SELECT accountId,folder,generation,uid,mailboxRevision,seen,token FROM pending_seen ORDER BY rowid LIMIT ?",
+            arrayOf(limit.coerceIn(1, 128).toString())).use { c ->
+            buildList { while (c.moveToNext()) add(SeenIntent(c.getString(0), c.getString(1), c.getLong(2),
+                c.getLong(3), c.getString(4), c.getInt(5) != 0, c.getString(6))) }
+        }
+
+    @Synchronized
+    internal fun ownsSeenIntent(intent: SeenIntent): Boolean =
+        pendingSeen(readableDatabase, intent.accountId, intent.folder, intent.generation, intent.uid) == intent &&
+            route(readableDatabase, intent.accountId) == intent.mailboxRevision &&
+            mailboxUidValidity(intent.accountId, intent.folder) in listOf(0L, intent.generation) && !accountRemoved(intent.accountId)
+
+    /** Never acknowledge a superseding intent. Fence a server snapshot begun before the final STORE. */
+    @Synchronized
+    internal fun finishSeenIntent(intent: SeenIntent, confirmed: Boolean) {
+        val db = writableDatabase
+        val changed = refreshTransaction { tx ->
+            if (tx.delete("pending_seen", "$seenWhere AND token=?",
+                seenKey(intent.accountId, intent.folder, intent.generation, intent.uid) + intent.token) == 0)
+                return@refreshTransaction false
+            if (!confirmed) {
+                // The generation/route may have changed: do not let a stale estimate claim a new mailbox.
+                tx.delete("unread_summaries", "accountId=? AND serverUidValidity=?",
+                    arrayOf(intent.accountId, intent.generation.toString()))
+            }
+            dirtyUnreadInTransaction(tx, intent.accountId)
+            true
+        }
+        if (changed) {
+            fenceConfirmedMutation(intent.accountId, intent.folder, intent.generation)
+            unreadSummaryEvents.tryEmit(intent.accountId)
+            metadataCacheEvents.tryEmit(intent.accountId to intent.folder)
+        }
+    }
+
+    /** Legacy remote bulk writes snapshot the pending-token fence before STORE. An explicit
+     * local decision admitted during that network call wins when the worker later drains. */
+    @Synchronized
+    internal fun seenTokens(accountId: String, folder: String, generation: Long,
+                           uids: Collection<Long>): Map<Long, String?> =
+        uids.associateWith { pendingSeen(readableDatabase, accountId, folder, generation, it)?.token }
+
+    @Synchronized
+    internal fun confirmSeenWithTokens(accountId: String, folder: String, generation: Long,
+                                      tokens: Map<Long, String?>, seen: Boolean) {
+        val unchanged = tokens.keys.filter {
+            pendingSeen(readableDatabase, accountId, folder, generation, it)?.token == tokens[it]
+        }
+        updateConfirmedFlags(accountId, folder, unchanged, "seen", seen, generation)
+    }
+
+    @Synchronized
+    internal fun pendingUnreads(accountId: String, folder: String, generation: Long): List<Long> =
+        readableDatabase.rawQuery("SELECT uid FROM pending_seen WHERE accountId=? AND folder=? AND generation=? AND seen=0 LIMIT 128",
+            arrayOf(accountId, folder, generation.toString())).use { c ->
+            buildList { while (c.moveToNext()) add(c.getLong(0)) }
+        }
+
     fun setSeen(accountId: String, folder: String, uid: Long, seen: Boolean, uidValidity: Long) =
         updateConfirmedFlags(accountId, folder, listOf(uid), "seen", seen, uidValidity)
 
@@ -1289,6 +1444,19 @@ class MailDb internal constructor(context: Context) :
             // or another label of the same Inbox mail. Never infer its count delta.
             dirty = column == "seen" && dirtyUnreadInTransaction(db, accountId)
             if (compatible) uids.distinct().chunked(200).forEach { ids ->
+                if (column == "seen") ids.forEach { uid ->
+                    // A later explicit confirmed server operation supersedes an older pending intent.
+                    // Undo the local projection when its desired value differs, without touching the
+                    // last authoritative server count itself.
+                    val pending = pendingSeen(db, accountId, folder, validity, uid)
+                    if (pending != null && folder == "INBOX" && pending.seen != value) {
+                        db.rawQuery("SELECT dateMillis FROM messages WHERE accountId=? AND folder=? AND uidValidity=? AND uid=?",
+                            seenKey(accountId, folder, validity, uid)).use { c ->
+                            if (c.moveToFirst()) adjustUnreadDelta(db, accountId, validity, c.getLong(0), value)
+                        }
+                    }
+                    db.delete("pending_seen", seenWhere, seenKey(accountId, folder, validity, uid))
+                }
                 val placeholders = ids.joinToString(",") { "?" }
                 if (db.update("messages", cv, "accountId=? AND folder=? AND uidValidity=? AND uid IN ($placeholders)",
                         (listOf(accountId, folder, validity.toString()) + ids.map(Long::toString)).toTypedArray()) > 0)
@@ -1311,6 +1479,7 @@ class MailDb internal constructor(context: Context) :
         db.beginTransaction()
         try {
             dirty = dirtyUnreadInTransaction(db, accountId)
+            if (compatible) db.delete("pending_seen", seenWhere, seenKey(accountId, folder, uidValidity, uid))
             if (compatible) changed = db.delete(
                 "messages", "accountId=? AND folder=? AND uid=? AND uidValidity=?",
                 arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
@@ -1339,6 +1508,7 @@ class MailDb internal constructor(context: Context) :
             if (accountRemoved) db.insertWithOnConflict("removed_mailbox_accounts", null,
                 ContentValues().apply { put("accountId", accountId) }, SQLiteDatabase.CONFLICT_IGNORE)
             db.delete("messages", "accountId=?", onlyAccount)
+            if (accountRemoved) db.delete("pending_seen", "accountId=?", onlyAccount)
             db.delete("mailboxes", "accountId=?", onlyAccount)
             db.delete("sent_responses", "accountId=?", onlyAccount)
             if (accountRemoved) {
@@ -1584,10 +1754,19 @@ class MailDb internal constructor(context: Context) :
         }
     }
 
+    /** Lightweight exact owner of a staged filing; never materialize a message body
+     * just to list accepted copies or inspect a worker's state. */
+    internal data class OutboxFilingOwner(val id: Long, val attempts: Int, val smtpRoute: String)
+    internal fun outboxFilingOwner(id: Long, accountId: String): OutboxFilingOwner? =
+        readableDatabase.query("outbox", arrayOf("id", "attempts", "smtpRoute"),
+            "id=? AND accountId=?", arrayOf(id.toString(), accountId), null, null, null).use { c ->
+            if (c.moveToFirst()) OutboxFilingOwner(c.getLong(0), c.getInt(1), c.getString(2)) else null
+        }
+
     internal data class OutboxSchedule(val id: Long, val attempts: Int, val updatedMillis: Long)
     internal fun schedulableOutbox(accountId: String?, limit: Int,
         before: Pair<Long, Long>?): List<OutboxSchedule> {
-        val where = mutableListOf("attempts BETWEEN -18 AND 7 AND attempts NOT IN(-9,-10) OR attempts IN(-31,-32,-33,-34)")
+        val where = mutableListOf("attempts BETWEEN -18 AND 7 AND attempts NOT IN(-9,-10) OR attempts IN(-31,-32,-33,-34,-35,-36,-37)")
         val args = mutableListOf<String>()
         if (accountId != null) { where += "accountId=?"; args += accountId }
         if (before != null) {
@@ -1796,36 +1975,58 @@ class MailDb internal constructor(context: Context) :
             put("lastError", detail)
         }, "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) == 1
 
-    /** A stale confirmation cannot authorize another send, even if a previous
-     * manual attempt returned to UNCERTAIN. Bump the exact row revision on arm. */
-    internal fun armUncertainRetry(expected: Pending, currentRoute: String): Boolean {
-        if (expected.attempts != OutboxState.UNCERTAIN || expected.tooLarge ||
-            !SmtpRoute.matches(expected.smtpRoute, currentRoute) || expected.smtpRoute.isBlank()) return false
+    /** User actions compare the exact displayed row and invalidate old confirmations,
+     * even if a subsequent worker returns to the same state. */
+    private fun changeOutbox(expected: Pending, next: Int): Boolean {
         val db = writableDatabase
         db.beginTransaction()
         try {
             if (pending("outbox", expected.id) != expected || accountRemoved(expected.accountId)) return false
             val nextRevision = maxOf(System.currentTimeMillis(), expected.updatedMillis + 1)
             if (db.update("outbox", ContentValues().apply {
-                    put("attempts", OutboxState.MANUAL_RETRY)
+                    put("attempts", next)
                     put("lastError", "")
                     put("updatedMillis", nextRevision)
                 }, "id=? AND accountId=? AND attempts=? AND updatedMillis=?",
-                arrayOf(expected.id.toString(), expected.accountId, OutboxState.UNCERTAIN.toString(),
+                arrayOf(expected.id.toString(), expected.accountId, expected.attempts.toString(),
                     expected.updatedMillis.toString())) != 1) return false
             db.setTransactionSuccessful()
             return true
         } finally { db.endTransaction() }
     }
 
+    private fun retryRouteMatches(expected: Pending, currentRoute: String) =
+        !expected.tooLarge && expected.smtpRoute.isNotBlank() &&
+            SmtpRoute.matches(expected.smtpRoute, currentRoute)
+
+    internal fun armUncertainRetry(expected: Pending, currentRoute: String): Boolean =
+        expected.attempts == OutboxState.UNCERTAIN && retryRouteMatches(expected, currentRoute) &&
+            changeOutbox(expected, OutboxState.MANUAL_RETRY)
+
+    internal fun retryUnsent(expected: Pending, currentRoute: String): Boolean =
+        OutboxState.unsent(expected.attempts) && retryRouteMatches(expected, currentRoute) &&
+            changeOutbox(expected, 0)
+
+    internal fun requestSentCheck(expected: Pending): Boolean =
+        expected.attempts == OutboxState.UNCERTAIN &&
+            changeOutbox(expected, OutboxState.VERIFY_PENDING)
+
+    internal fun retryAcceptedFiling(expected: Pending): Boolean =
+        expected.attempts == OutboxState.ACCEPTED && changeOutbox(expected, OutboxState.ACCEPTED_RETRY)
+
+    internal fun cancelOutbox(expected: Pending): Boolean {
+        val desired = OutboxState.canceled(expected.attempts) ?: return false
+        // A queued row may have moved to a connection claim while the user
+        // confirmed cancellation. Same exact revision/payload, same safety
+        // class, but never cross handoff. The final compare is transactional.
+        val current = pending("outbox", expected.id) ?: return false
+        if (current.copy(attempts = expected.attempts, lastError = expected.lastError) != expected ||
+            OutboxState.canceled(current.attempts) != desired) return false
+        return changeOutbox(current, desired)
+    }
+
     internal fun cancelUncertainRetry(expected: Pending): Boolean =
-        expected.attempts == OutboxState.MANUAL_RETRY &&
-            writableDatabase.update("outbox", ContentValues().apply {
-                put("attempts", OutboxState.UNCERTAIN)
-                put("lastError", "")
-            }, "id=? AND accountId=? AND attempts=? AND updatedMillis=?",
-                arrayOf(expected.id.toString(), expected.accountId, OutboxState.MANUAL_RETRY.toString(),
-                    expected.updatedMillis.toString())) == 1
+        expected.attempts in listOf(OutboxState.MANUAL_RETRY, OutboxState.MANUAL_CLAIM) && cancelOutbox(expected)
 
     internal val responseChanges = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
 
@@ -1833,11 +2034,29 @@ class MailDb internal constructor(context: Context) :
     @Synchronized
     internal fun acceptOutbox(p: Pending, expected: Int, account: com.shomer.email.mail.MailAccount): Boolean {
         require(OutboxState.handoffPhase(expected))
+        return confirmOutbox(p, expected, account, OutboxState.ACCEPTED)
+    }
+
+    /** Only the exact frozen MIME's verified Sent copy can take this path.
+     * Persist proof before cleanup so a crash never causes an APPEND or SMTP retry. */
+    @Synchronized
+    internal fun confirmSentOutbox(p: Pending, expected: Int, account: com.shomer.email.mail.MailAccount): Boolean {
+        require(expected == OutboxState.VERIFY_PENDING || expected == OutboxState.MANUAL_CLAIM)
+        return confirmOutbox(p, expected, account, OutboxState.VERIFIED_SENT)
+    }
+
+    private fun confirmOutbox(p: Pending, expected: Int, account: com.shomer.email.mail.MailAccount,
+        next: Int): Boolean {
         val db = writableDatabase
         var changed: Pair<String, String>? = null
         db.beginTransaction()
         try {
-            if (!compareOutbox(p.id, expected, OutboxState.ACCEPTED)) return false
+            if (p.accountId != account.id || accountRemoved(p.accountId)) return false
+            if (next == OutboxState.VERIFIED_SENT) {
+                val current = pending("outbox", p.id) ?: return false
+                if (current.updatedMillis != p.updatedMillis || current.accountId != p.accountId) return false
+            }
+            if (!compareOutbox(p.id, expected, next)) return false
             db.execSQL("UPDATE unsubscribe_requests SET status=1 WHERE outboxId=?", arrayOf(p.id))
             val origin = com.shomer.email.mail.ResponseOrigin.decode(p.responseOrigin)
             if (origin != null && p.accountId == account.id && origin.matches(account) &&

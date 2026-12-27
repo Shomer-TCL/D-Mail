@@ -149,12 +149,21 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   The menu count, rows, sender, and Send all count should refer to A. A tap
   on Send all must not reschedule B. Previously queued jobs for B follow
   their own state; this is not a pause for B's Outbox.
-- With a synthetic uncertain-send row, open it, scroll a long body using
-  the D-pad, copy full text, and export text. Verify original body, recipients
-  and attachments persist. Cancel the duplicate warning (no attempt); confirm
-  it (one attempt only), cancel while offline, and check that a repeated
-  uncertainty or restart after handoff never auto-resends. Use only a
-  controlled test SMTP endpoint; no real recipients.
+- More → Outbox opens a mailbox-sized account-scoped list, not a server
+  folder. Navigate long lists and full native detail using the D-pad.
+  Open an uncertain synthetic row; scroll its long body, copy all text,
+  save text, and inspect allowed attachments. Confirm other accounts' rows
+  are absent. Cancel duplicate-warning (no attempt), then authorize one
+  retry and cancel before handoff if possible. Confirm Sent verification
+  checks the frozen Message-ID and no automatic SMTP retry after uncertainty.
+  An accepted row remains available until Sent filing is confirmed; retrying
+  filing never resubmits SMTP. Legacy staged copies remain recoverable.
+- With exactly one cached unread INBOX message and the server disconnected,
+  open it. Inbox rows and account summary must immediately show read/zero
+  without a full refresh; after reconnect verify the exact flag is synced,
+  and a stale snapshot or changed UIDVALIDITY cannot overwrite a later choice.
+  Use only synthetic fixtures or an isolated controlled SMTP/IMAP test
+  endpoint; no real recipients.
 - Reply to and forward a large, line-heavy synthetic message, including
   Unicode. The composer should open with a small editable reply and a read-only
   expandable quote, preserve exact outgoing text unless deliberately edited,

@@ -4,6 +4,9 @@ import android.app.Application
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.SentCopy
+import com.shomer.email.db.MailDb
+import com.shomer.email.mail.OutboxState
+import com.shomer.email.mail.SmtpRoute
 import java.io.File
 import java.io.IOException
 import org.junit.Assert.*
@@ -46,6 +49,35 @@ class SentCopyRecoveryTest {
         assertEquals(listOf(first.id), retried)
         assertFalse(a.exists())
         assertTrue(b.exists())
+    }
+
+    @Test fun linkedAcceptedCopyRetainsOriginalUntilFilingProofAndNeverRestagesVerified() {
+        val account = account("linked")
+        val db = MailDb.get(ctx)
+        val p = MailDb.Pending(accountId = account.id, to = "person@example.invalid",
+            cc = "", subject = "subject", body = "original", smtpRoute = SmtpRoute.from(account))
+        val id = db.enqueueOutbox(p, null).id
+        assertTrue(db.compareOutbox(id, 0, OutboxState.ACCEPTED))
+        val raw = File(ctx.filesDir, "fixture-$id").apply { writeText("frozen MIME bytes") }
+        assertTrue(SentCopy.stageOutbox(ctx, account.id, id, raw, p.smtpRoute))
+        assertTrue(SentCopy.localCopies(ctx, account.id).isEmpty())
+        repeat(SentCopy.MAX_RUNS) {
+            SentCopy.runOnce(ctx, { false }, { account }) { _, _ -> throw IOException("stand-in") }
+        }
+        val waiting = checkNotNull(db.pending("outbox", id))
+        assertEquals(OutboxState.ACCEPTED, waiting.attempts)
+        assertEquals("original", waiting.body)
+        assertTrue(db.retryAcceptedFiling(waiting))
+        assertEquals(OutboxState.ACCEPTED_RETRY, db.pending("outbox", id)?.attempts)
+        SentCopy.resetOutboxAttempts(ctx, account.id, id)
+        assertTrue(db.compareOutbox(id, OutboxState.ACCEPTED_RETRY, OutboxState.ACCEPTED))
+        assertFalse(SentCopy.runOnce(ctx, { false }, { account }) { _, _ -> ImapService.SentCopy.ALREADY_THERE })
+        assertEquals(OutboxState.VERIFIED_SENT, db.pending("outbox", id)?.attempts)
+        assertTrue(SentCopy.stageOutbox(ctx, account.id, id, raw, p.smtpRoute) {
+            db.pending("outbox", id)?.attempts == OutboxState.ACCEPTED
+        })
+        assertEquals(0, SentCopy.count(ctx, account.id))
+        assertTrue(db.removeOutbox(id, OutboxState.VERIFIED_SENT))
     }
 
     @Test fun noSentFolderParksCopyWithoutReplayingOrDeleting() {

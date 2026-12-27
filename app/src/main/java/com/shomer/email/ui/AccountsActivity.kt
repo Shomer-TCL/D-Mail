@@ -390,9 +390,11 @@ class AccountsActivity : SoftKeyActivity() {
             val label = data.count?.let { resources.getQuantityString(R.plurals.unread_count, it, it) }
                 ?: getString(R.string.unread_count_unknown)
             holder.unread.contentDescription = when {
+                data.summary.localDelta != 0L -> getString(R.string.unread_count_locally_adjusted, label)
                 data.checking -> getString(R.string.unread_count_checking, label)
                 data.failed -> getString(R.string.unread_count_offline, label)
                 fresh -> label
+                data.summary.prefersCached && data.summary.localCachedCount != null -> getString(R.string.unread_count_cached, label)
                 data.summary.serverCount != null -> getString(R.string.unread_count_last_verified, label)
                 data.summary.localCachedCount != null -> getString(R.string.unread_count_cached, label)
                 else -> label

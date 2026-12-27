@@ -216,6 +216,61 @@ class CombinedAccountInboxSyncTest {
         assertNotNull(MailDb.get(ctx).message(account.id, "INBOX", latest, validity))
     }
 
+    @Test fun readingOneUnreadUpdatesAccountAndInboxProjectionBeforeServerRefresh() {
+        val provider = Provider(Mailbox(3, setOf(3L)))
+        provider.fixture().use { fixture ->
+            prepare(fixture)
+            val accounts = openAccounts(fixture)
+            var inbox: ActivityController<MessageListActivity>? = null
+            var reader: ActivityController<com.shomer.email.ui.ReadActivity>? = null
+            try {
+                awaitCount(fixture, accounts.get(), 1, provider)
+                val active = enterInbox(fixture, accounts)
+                inbox = active
+                awaitRows(fixture, active.get(), 3, provider)
+                val route = syncFixtureIo {
+                    val entry = checkNotNull(fixture.engine.prepareEntry(account.id))
+                    MailDb.get(ctx).saveBody(account.id, "INBOX", 3L, "Cached body", null, 0, "[]", validity)
+                    entry.mailboxRevision
+                }
+                // A real cached reader, no synthetic STORE or server refresh available.
+                provider.mailbox.set(Mailbox(3, setOf(3L), offline = true))
+                active.pause()
+                reader = Robolectric.buildActivity(com.shomer.email.ui.ReadActivity::class.java,
+                    Intent(ctx, com.shomer.email.ui.ReadActivity::class.java)
+                        .putExtra(com.shomer.email.ui.ReadActivity.EXTRA_ACCOUNT_ID, account.id)
+                        .putExtra(com.shomer.email.ui.ReadActivity.EXTRA_FOLDER, "INBOX")
+                        .putExtra(com.shomer.email.ui.ReadActivity.EXTRA_UID_VALIDITY, validity)
+                        .putExtra(com.shomer.email.ui.ReadActivity.EXTRA_MAILBOX_REVISION, route)
+                        .putExtra(com.shomer.email.ui.ReadActivity.EXTRA_UIDS, longArrayOf(3L))
+                        .putExtra(com.shomer.email.ui.ReadActivity.EXTRA_INDEX, 0)).setup()
+                awaitReaderSubject(reader.get(), "Fixture message 3")
+                awaitSyncUi("No refresh needed to project count zero") {
+                    fixture.engine.cachedAccounts()?.rows?.singleOrNull()?.count == 0 &&
+                        MailDb.get(ctx).message(account.id, "INBOX", 3L, validity)?.seen == true
+                }
+                assertEquals(1, fixture.engine.cachedAccounts()?.rows?.singleOrNull()?.summary?.serverCount)
+                reader.pause().stop().destroy()
+                reader = null
+                active.resume()
+                awaitSyncUi("Inbox title and row reflect local read") {
+                    active.get().findViewById<android.widget.TextView>(R.id.listTitle).text.toString().contains("0 ~") &&
+                        adapter(active.get()).getItem(0)?.seen == true
+                }
+                active.pause().stop().destroy()
+                inbox = null
+                accounts.resume()
+                awaitSyncUi("Account announces locally adjusted zero") {
+                    accountLabel(accounts.get(), account.email)?.contains(label(accounts.get(), 0)) == true
+                }
+            } finally {
+                reader?.pause()?.stop()?.destroy()
+                inbox?.pause()?.stop()?.destroy()
+                closeAccounts(accounts)
+            }
+        }
+    }
+
     @Test fun accountRefreshCommitsTwoNewHeadersAndEnteringFreshInboxUsesNoSecondSocketManualAndNewNoticeStillRefresh() {
         val provider = Provider(Mailbox(4, setOf(3L, 4L)))
         provider.fixture().use { fixture ->

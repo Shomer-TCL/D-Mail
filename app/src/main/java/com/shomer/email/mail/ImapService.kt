@@ -785,6 +785,21 @@ class ImapService(
             true
         }
 
+    internal enum class QueuedSeen { CONFIRMED, MISSING, UNCONFIRMED }
+
+    /** Distinguish an absent UID from a failed verification. Never retry a STORE on a
+     * replacement message, and never use a bare UID without expected UIDVALIDITY. */
+    internal fun setQueuedSeen(uid: Long, seen: Boolean): QueuedSeen =
+        withFolder(readWrite = true, uidTarget = true) { folder ->
+            if (!allPresent(folder, listOf(uid))) return@withFolder QueuedSeen.MISSING
+            storeFlag(folder, listOf(uid), "\\Seen", seen)
+            val verified = folder.doCommand {
+                ServerSearch.scoped(it, uid.toString(), if (seen) "SEEN" else "UNSEEN", 1)
+            } as ServerSearch.Result
+            if (!verified.truncated && verified.newest.contentEquals(longArrayOf(uid))) QueuedSeen.CONFIRMED
+            else QueuedSeen.UNCONFIRMED
+        }
+
     fun setSeenBulk(uids: Collection<Long>, seen: Boolean): Boolean = setFlags(uids, "\\Seen", seen)
     fun setFlaggedBulk(uids: Collection<Long>, flag: Boolean): Boolean = setFlags(uids, "\\Flagged", flag)
 
@@ -1046,6 +1061,21 @@ class ImapService(
     /** What [appendSent] did. */
     enum class SentCopy { SAVED, ALREADY_THERE, WAIT_FOR_AUTOFILING, NO_SENT_FOLDER }
 
+    /** Read-only lookup of the original frozen MIME Message-ID. A complete
+     * negative is useful for duplicate warnings, never proof that SMTP failed. */
+    internal fun verifySent(raw: java.io.InputStream): SentMessageIdentity.Result = withStore { store ->
+        val mid = SentMessageIdentity.expected(javax.mail.internet.MimeMessage(session(), raw).getHeader("Message-ID"))
+            ?: return@withStore SentMessageIdentity.Result.UNVERIFIED
+        val name = findSentFolder(store) ?: return@withStore SentMessageIdentity.Result.UNVERIFIED
+        val folder = store.getFolder(name) as IMAPFolder
+        folder.open(Folder.READ_ONLY)
+        try {
+            exactSentIdentity(folder, mid)
+        } finally {
+            runCatching { folder.close(false) }
+        }
+    }
+
     /**
      * Verify exact filing, never infer success from IMAP provider alone. For mail actually
      * submitted through Google SMTP, do not auto-append into a Google mailbox if the
@@ -1063,23 +1093,7 @@ class ImapService(
         try {
             val mid = SentMessageIdentity.expected(msg.getHeader("Message-ID"))
                 ?: throw java.io.IOException("Could not identify the staged Sent copy")
-            // UID SEARCH is server-only. HEADER searches by substring, so
-            // resolve exact UIDs and retrieve headers before deciding.
-            val search = folder.doCommand {
-                ServerSearch.run(it, javax.mail.search.HeaderTerm("Message-ID", mid), UidPaging.MAX_SEARCH_HITS)
-            } as ServerSearch.Result
-            val hits = if (search.newest.isEmpty()) emptyArray() else
-                folder.getMessagesByUID(search.newest).filterNotNull().toTypedArray()
-            if (hits.isNotEmpty()) folder.fetch(hits, FetchProfile().apply {
-                add(UIDFolder.FetchProfileItem.UID)
-                add(FetchProfile.Item.FLAGS)
-                add("Message-ID")
-            })
-            val candidates = hits.map {
-                SentMessageIdentity.Candidate(folder.getUID(it), it.getHeader("Message-ID").orEmpty().toList(),
-                    it.isSet(Flags.Flag.DELETED))
-            }
-            when (SentMessageIdentity.check(mid, search.newest, search.truncated, candidates)) {
+            when (exactSentIdentity(folder, mid)) {
                 SentMessageIdentity.Result.PRESENT -> return@withStore SentCopy.ALREADY_THERE
                 SentMessageIdentity.Result.ABSENT -> if (expectedAutoFile) return@withStore SentCopy.WAIT_FOR_AUTOFILING else Unit
                 SentMessageIdentity.Result.UNVERIFIED -> throw java.io.IOException("Could not verify a Sent copy")
@@ -1090,6 +1104,26 @@ class ImapService(
         } finally {
             runCatching { folder.close(false) }
         }
+    }
+
+    private fun exactSentIdentity(folder: IMAPFolder, mid: String): SentMessageIdentity.Result {
+        // UID SEARCH is server-only. HEADER searches by substring, so
+        // resolve exact UIDs and retrieve headers before deciding.
+        val search = folder.doCommand {
+            ServerSearch.run(it, javax.mail.search.HeaderTerm("Message-ID", mid), UidPaging.MAX_SEARCH_HITS)
+        } as ServerSearch.Result
+        val hits = if (search.newest.isEmpty()) emptyArray() else
+            folder.getMessagesByUID(search.newest).filterNotNull().toTypedArray()
+        if (hits.isNotEmpty()) folder.fetch(hits, FetchProfile().apply {
+            add(UIDFolder.FetchProfileItem.UID)
+            add(FetchProfile.Item.FLAGS)
+            add("Message-ID")
+        })
+        val candidates = hits.map {
+            SentMessageIdentity.Candidate(folder.getUID(it), it.getHeader("Message-ID").orEmpty().toList(),
+                it.isSet(Flags.Flag.DELETED))
+        }
+        return SentMessageIdentity.check(mid, search.newest, search.truncated, candidates)
     }
 
     private fun findSentFolder(store: javax.mail.Store): String? {

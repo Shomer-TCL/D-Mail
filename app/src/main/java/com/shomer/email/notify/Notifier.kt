@@ -459,6 +459,7 @@ object Notifier {
         if (showDetails) {
             val headers = verifiedHeaders[account.id].orEmpty()
             val lines = state.previews.asReversed().mapNotNull { uid ->
+                if (db.notificationLocallySeen(account.id, state.validity, uid)) return@mapNotNull null
                 headers[uid]?.let { (from, subject) ->
                     listOf(from, subject).filter { it.isNotBlank() }.joinToString(" — ").takeIf { it.isNotBlank() }
                 }

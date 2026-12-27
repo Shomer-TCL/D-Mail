@@ -352,6 +352,7 @@ class ReadActivity : SoftKeyActivity() {
                 .putExtra(EXTRA_RESULT_UID, uid))
         }
         currentRow = ready.row
+        if (ready.row?.seen == false) markSeen(uid)
         if (ready.row?.bodyFetched == true || ready.row?.bodyTooLarge == true) {
             deliverBody(uid, Result.success(ready.row))
         } else {
@@ -493,7 +494,7 @@ class ReadActivity : SoftKeyActivity() {
             bodyFailure = null
             viewMode = defaultViewMode()
             show(message)
-            if (!message.seen) markSeen(uid)
+            if (!message.seen && openedSeenToken != messageScope.token) markSeen(uid)
         }
         current()?.let(::scheduleUnsubscribeHeader)
     }
@@ -1458,7 +1459,8 @@ class ReadActivity : SoftKeyActivity() {
         picker.setOnDismissListener { if (modeDialog === picker) modeDialog = null }
     }
 
-    private fun seenTarget(uid: Long) = ReaderSeenWrites.Target(account, folder, mailboxUidValidity, uid)
+    private var openedSeenToken: Long? = null
+    private fun seenTarget(uid: Long) = ReaderSeenWrites.Target(checkNotNull(entry), folder, mailboxUidValidity, uid)
 
     private fun stillOwnsSeenAction(target: ReaderSeenWrites.Target, token: Long): Boolean =
         !isFinishing && !isDestroyed && messageScope.isCurrent(token) && uids.getOrNull(index) == target.uid &&
@@ -1473,10 +1475,11 @@ class ReadActivity : SoftKeyActivity() {
         }
         val target = seenTarget(uid)
         val token = messageScope.token
+        openedSeenToken = token
         val owner = WeakReference(this)
         ReaderSeenWrites.offer(applicationContext, target, ReaderSeenQueue.Change(
             seen, explicit,
-            allowImplicit = { owner.get()?.stillOwnsSeenAction(target, token) == true },
+            allowImplicit = { true },
             onFailure = { error ->
                 owner.get()?.takeIf { it.readerInForeground && it.stillOwnsSeenAction(target, token) }
                     ?.reportMailFailure(error)

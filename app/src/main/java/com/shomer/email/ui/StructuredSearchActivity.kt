@@ -1100,10 +1100,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
             if (current !== s || exact(actual) == null) { toast(R.string.mailbox_changed_refresh); return@setItems }
             when (which) {
                 0 -> open(actual)
-                1 -> mutate(actual, { svc -> svc.setSeen(actual.origin.uid, !fresh.seen) }) {
-                    db.setSeen(actual.origin.accountId, actual.origin.folder, actual.origin.uid, !fresh.seen, actual.origin.uidValidity)
-                    if (!fresh.seen) redact(actual)
-                }
+                1 -> queueSeen(actual, !fresh.seen)
                 2 -> mutate(actual, { svc -> svc.setFlagged(actual.origin.uid, !fresh.flagged) }) {
                     db.setFlagged(actual.origin.accountId, actual.origin.folder, actual.origin.uid, !fresh.flagged, actual.origin.uidValidity)
                 }
@@ -1131,6 +1128,28 @@ class StructuredSearchActivity : SoftKeyActivity() {
         redact(row)
     }
 
+    private fun queueSeen(row: ResultRow, seen: Boolean) {
+        if (MailboxMarkRead.running(row.origin.accountId, row.origin.folder)) { toast(R.string.search_bulk_busy); return }
+        if (mutating || bulkBusy || selecting || exact(row) == null) { toast(R.string.mailbox_changed_refresh); return }
+        val session = current
+        session?.bulkSeedValid = false
+        mutating = true
+        actionJob = lifecycleScope.launch {
+            val failure = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val owner = MailSyncEngine.get(applicationContext).prepareEntry(row.origin.accountId)
+                            ?.takeIf { it.account == row.account } ?: throw ImapService.MailboxChanged()
+                        ReaderSeenWrites.write(applicationContext, ReaderSeenWrites.Target(owner,
+                            row.origin.folder, row.origin.uidValidity, row.origin.uid), seen, explicit = true).failure
+                    }.getOrElse { it }
+                }
+            } finally { mutating = false }
+            if (current !== session || isFinishing) return@launch
+            if (failure == null) reconcile(row.origin) else actionError(failure)
+        }
+    }
+
     private fun mutate(row: ResultRow, operation: (ImapService) -> Boolean, commit: () -> Unit) {
         if (MailboxMarkRead.running(row.origin.accountId, row.origin.folder)) { toast(R.string.search_bulk_busy); return }
         if (mutating || bulkBusy || selecting || exact(row) == null) { toast(R.string.mailbox_changed_refresh); return }
@@ -1144,12 +1163,14 @@ class StructuredSearchActivity : SoftKeyActivity() {
                         runCatching {
                             if (MailboxMarkRead.running(row.origin.accountId, row.origin.folder)) throw IllegalStateException("Mailbox busy")
                             if (exact(row) == null) throw ImapService.MailboxChanged()
+                            com.shomer.email.mail.SeenSync.serializeServerMutation {
                             val ok = operation(service(row))
                             MailboxMutationCompletion.finish(ok) {
                                 AccountRemoval.withCurrentAccount(this@StructuredSearchActivity, row.account) {
                                     if (db.mailboxUidValidity(row.origin.accountId, row.origin.folder) != row.origin.uidValidity) false
                                     else { commit(); true }
                                 } == true
+                            }
                             }
                         }
                     }

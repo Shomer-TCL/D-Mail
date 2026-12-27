@@ -59,6 +59,28 @@ class ReaderPagingTest {
             .putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(11L, 12L, 13L))
     }
 
+    @Test fun openingCachedUnreadMessageCommitsLocalFlagAndDurableIntentBeforeAnyServer() {
+        val context = RuntimeEnvironment.getApplication()
+        val id = "reader-unread-offline"
+        shadowOf(context.getSystemService(android.net.ConnectivityManager::class.java)).setDefaultNetworkActive(false)
+        val intent = readerIntent(id)
+        syncFixtureIo {
+            val db = MailDb.get(context)
+            db.setSeen(id, "Archive", 11L, false, 55L)
+            assertEquals(1, db.unreadCount(id, "Archive"))
+        }
+        val activity = Robolectric.buildActivity(ReadActivity::class.java, intent).setup().get()
+        awaitReaderSubject(activity, "Message 11")
+        awaitSyncUi("Opening cached unread message did not commit local seen") {
+            MailDb.get(context).message(id, "Archive", 11L, 55L)?.seen == true
+        }
+        val db = MailDb.get(context)
+        assertEquals(0, db.unreadCount(id, "Archive"))
+        assertTrue(db.seenIntents().any { it.accountId == id && it.folder == "Archive" && it.uid == 11L &&
+            it.generation == 55L && it.seen })
+        activity.finish()
+    }
+
     @Test fun repeatedOkOnTheSameKeypadButtonPagesAndReturnsCurrentIdentity() {
         val activity = Robolectric.buildActivity(ReadActivity::class.java, readerIntent()).setup().get()
         val next = activity.findViewById<Button>(R.id.nextButton)

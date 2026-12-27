@@ -23,8 +23,14 @@ internal data class UnreadSummaryView(
     val dirty: Boolean,
     val serverUidValidity: Long?,
     /** Null means the local mailbox route is not proved/current. */
-    val localCachedCount: Int?
+    val localCachedCount: Int?,
+    val localDelta: Long = 0
 ) {
+    // An old count without a verified generation cannot safely accept a UID-local delta.
+    val prefersCached: Boolean get() = serverCount == null || (dirty && serverUidValidity == null && localCachedCount != null)
+    val displayCount: Int? get() = if (prefersCached) localCachedCount else serverCount?.let {
+        (it.toLong() + localDelta).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    }
     fun fresh(nowWallMillis: Long, maxAgeMillis: Long): Boolean =
         !dirty && serverCount != null && verifiedAtWallMillis != null &&
             maxAgeMillis > 0 && verifiedAtWallMillis >= 0L && nowWallMillis >= verifiedAtWallMillis &&

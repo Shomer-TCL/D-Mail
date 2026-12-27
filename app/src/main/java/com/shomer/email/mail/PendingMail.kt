@@ -159,6 +159,38 @@ object PendingMail {
         return true
     }
 
+    /** Pause only this exact unsent/pre-handoff operation, keeping all original content.
+     * A manual uncertain retry returns to UNCERTAIN, not falsely to undelivered. */
+    internal fun cancel(ctx: Context, expected: MailDb.Pending): Boolean =
+        MailDb.get(ctx).cancelOutbox(expected)
+
+    internal fun retryUnsent(ctx: Context, expected: MailDb.Pending): Boolean {
+        val current = AccountStore.get(ctx, expected.accountId) ?: return false
+        val armed = AccountRemoval.withCurrentAccount(ctx, current) {
+            MailDb.get(ctx).retryUnsent(expected, SmtpRoute.from(current))
+        } == true
+        if (armed) runCatching { scheduleOutboxItem(ctx, expected.id, now = true) }
+        return armed
+    }
+
+    internal fun checkUncertain(ctx: Context, expected: MailDb.Pending): Boolean {
+        val armed = AccountRemoval.withCurrentAccount(ctx, expected.accountId) {
+            MailDb.get(ctx).requestSentCheck(expected)
+        } == true
+        if (armed) runCatching { scheduleOutboxItem(ctx, expected.id, now = true) }
+        return armed
+    }
+
+    internal fun retryAcceptedFiling(ctx: Context, expected: MailDb.Pending): Boolean {
+        val armed = SentCopy.armOutboxRetry {
+            AccountRemoval.withCurrentAccount(ctx, expected.accountId) {
+                MailDb.get(ctx).retryAcceptedFiling(expected)
+            } == true
+        }
+        if (armed) runCatching { scheduleOutboxItem(ctx, expected.id, now = true) }
+        return armed
+    }
+
     fun scheduleOutboxItem(ctx: Context, id: Long, now: Boolean = false): androidx.work.Operation {
         val req = OneTimeWorkRequestBuilder<OutboxWorker>()
             .setConstraints(online)
@@ -372,17 +404,22 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
         val db = MailDb.get(ctx)
         if (isStopped) return Result.retry()
         var p = db.pending(PendingMail.OUTBOX, id) ?: return Result.success()
-        val recovered = OutboxState.restore(p.attempts)
+        val restored = OutboxState.restore(p.attempts)
+        // A process stop after claiming a manual retry or starting SMTP must
+        // not release a fresh SMTP attempt. Recover into a durable read-only check.
+        val recovered = if (restored == OutboxState.UNCERTAIN && restored != p.attempts)
+            OutboxState.VERIFY_PENDING else restored
         if (recovered != p.attempts) {
             if (!db.compareOutbox(id, p.attempts, recovered)) return Result.success()
             p = p.copy(attempts = recovered)
         }
-        if (p.attempts == OutboxState.ACCEPTED) return keepSent(db, p,
+        if (p.attempts in listOf(OutboxState.ACCEPTED, OutboxState.ACCEPTED_RETRY, OutboxState.VERIFIED_SENT)) return keepSent(db, p,
             runCatching { AccountStore.get(ctx, p.accountId) }.getOrNull())
+        if (p.attempts == OutboxState.VERIFY_PENDING) return reconcileUncertain(db, p)
+        if (!OutboxState.ready(p.attempts)) return Result.success()
         val account = try {
             AccountStore.get(ctx, p.accountId)
         } catch (_: AccountStore.Unavailable) { return Result.retry() }
-        if (!OutboxState.ready(p.attempts)) return Result.success()
         val manual = OutboxState.isManual(p.attempts)
         val claim = OutboxState.claim(p.attempts)
         val handoff = OutboxState.handoff(p.attempts)
@@ -400,16 +437,43 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
         }
         checkNotNull(account)
         val raw = try {
-            PendingMail.stageMime(ctx, id, account, p)
+            if (manual) {
+                // Never mint a different Message-ID after an uncertain SMTP attempt.
+                PendingMail.mimeFile(ctx, id).also {
+                    check(it.isFile && it.length() > 0L)
+                    // A missing/malformed identity must never silently turn a
+                    // potentially delivered operation into a fresh message.
+                    javax.mail.util.SharedFileInputStream(it).use { stream ->
+                        val message = javax.mail.internet.MimeMessage(
+                            javax.mail.Session.getInstance(java.util.Properties()), stream)
+                        check(SentMessageIdentity.expected(message.getHeader("Message-ID")) != null)
+                    }
+                }
+            } else PendingMail.stageMime(ctx, id, account, p)
         } catch (_: Exception) {
             db.compareOutbox(id, claim, OutboxState.blocked(p.attempts), ctx.getString(R.string.outbox_error_content))
             return Result.success()
+        }
+        if (manual) {
+            // Do not send again if the original exact Message-ID already exists
+            // in Sent. The explicit duplicate-warning authorization is required
+            // for the remaining (not proven absent from delivery) cases.
+            val evidence = checkSent(account, raw)
+            if (evidence == SentMessageIdentity.Result.PRESENT) {
+                if (commitSentEvidence(db, p, claim, account)) {
+                    return keepSent(db, p.copy(attempts = OutboxState.VERIFIED_SENT), account)
+                }
+                // Cancellation/account changes cannot fall through to SMTP.
+                db.compareOutbox(id, claim, OutboxState.UNCERTAIN)
+                return Result.success()
+            }
         }
         var started = false
         try {
             val sent = SmtpService(account).submit(raw) {
                 val live = AccountStore.get(ctx, p.accountId)
-                (!isStopped && live != null && SmtpRoute.matches(p.smtpRoute, SmtpRoute.from(live)) &&
+                (!isStopped && live != null && (!manual || live == account) &&
+                    SmtpRoute.matches(p.smtpRoute, SmtpRoute.from(live)) &&
                     db.compareOutbox(id, claim, handoff)).also { started = it }
             }
             if (!sent) {
@@ -430,7 +494,10 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
             }
             val rejection = if (started) SmtpService.rejection(error) else null
             if (started && rejection == null) {
-                db.compareOutbox(id, handoff, OutboxState.UNCERTAIN)
+                // Persist a read-only lookup request before making any more
+                // network calls. On interruption it remains repairable.
+                if (db.compareOutbox(id, handoff, OutboxState.VERIFY_PENDING))
+                    return reconcileUncertain(db, p.copy(attempts = OutboxState.VERIFY_PENDING))
                 return Result.success()
             }
             val signIn = error is AuthenticationFailedException
@@ -446,7 +513,39 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
             return if (OutboxState.ready(attempt)) Result.retry() else Result.success()
         }
         if (!db.acceptOutbox(p, handoff, account)) return Result.success()
-        return keepSent(db, p, account)
+        return keepSent(db, p.copy(attempts = OutboxState.ACCEPTED), account)
+    }
+
+    private fun checkSent(account: MailAccount, raw: File): SentMessageIdentity.Result =
+        if (!raw.isFile || raw.length() <= 0L) SentMessageIdentity.Result.UNVERIFIED
+        else runCatching {
+            javax.mail.util.SharedFileInputStream(raw).use { ImapService(account).verifySent(it) }
+        }.getOrDefault(SentMessageIdentity.Result.UNVERIFIED)
+
+    private fun commitSentEvidence(db: MailDb, p: MailDb.Pending, phase: Int, account: MailAccount): Boolean =
+        !isStopped && AccountRemoval.withCurrentAccount(applicationContext, account) {
+            db.confirmSentOutbox(p, phase, account)
+        } == true
+
+    private fun reconcileUncertain(db: MailDb, p: MailDb.Pending): Result {
+        if (isStopped) return Result.retry()
+        val ctx = applicationContext
+        val account = try { AccountStore.get(ctx, p.accountId) }
+        catch (_: AccountStore.Unavailable) { return Result.retry() }
+        val evidence = if (account != null && p.smtpRoute.isNotBlank() &&
+            SmtpRoute.matches(p.smtpRoute, SmtpRoute.from(account)))
+            checkSent(account, PendingMail.mimeFile(ctx, p.id))
+        else SentMessageIdentity.Result.UNVERIFIED
+        if (isStopped) return Result.retry()
+        if (evidence == SentMessageIdentity.Result.PRESENT && account != null &&
+            commitSentEvidence(db, p, OutboxState.VERIFY_PENDING, account)) {
+            return keepSent(db, p.copy(attempts = OutboxState.VERIFIED_SENT), account)
+        }
+        // An absent/missing/ambiguous Sent copy never proves non-delivery.
+        db.compareOutbox(p.id, OutboxState.VERIFY_PENDING, OutboxState.UNCERTAIN,
+            ctx.getString(if (evidence == SentMessageIdentity.Result.ABSENT) R.string.outbox_sent_not_found
+                else R.string.outbox_sent_check_failed))
+        return Result.success()
     }
 
     private fun keepSent(db: MailDb, p: MailDb.Pending, account: MailAccount?): Result {
@@ -461,18 +560,30 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
                 ImapService(current, origin.folder, origin.generation).markResponse(origin.uid, origin.forwarded)
         }
         val raw = PendingMail.mimeFile(ctx, p.id)
+        if (p.attempts == OutboxState.VERIFIED_SENT) {
+            if (!SentCopy.removeVerifiedOutbox(ctx, p.accountId, p.id)) return Result.retry()
+            if (db.removeOutbox(p.id, OutboxState.VERIFIED_SENT)) {
+                raw.delete()
+                runCatching { PendingMail.deleteFiles(ctx, p) }
+            }
+            return Result.success()
+        }
         // Even accepted rows can encounter missing credentials or files after a crash.
         // Never convert this recovery problem to deletion or another SMTP submission.
-        if (!SentCopy.stageOutbox(ctx, p.accountId, p.id, raw, p.smtpRoute)) {
-            db.compareOutbox(p.id, OutboxState.ACCEPTED, OutboxState.ACCEPTED,
+        if (!SentCopy.stageOutbox(ctx, p.accountId, p.id, raw, p.smtpRoute) {
+                db.outboxFilingOwner(p.id, p.accountId)?.attempts in listOf(OutboxState.ACCEPTED, OutboxState.ACCEPTED_RETRY)
+            }) {
+            db.compareOutbox(p.id, p.attempts, p.attempts,
                 ctx.getString(if (account == null) R.string.outbox_error_account else R.string.outbox_error_content))
             return if (runAttemptCount < 3) Result.retry() else Result.success()
         }
-        if (db.removeOutbox(p.id, OutboxState.ACCEPTED)) {
-            raw.delete()
-            runCatching { PendingMail.deleteFiles(ctx, p) }
+        if (p.attempts == OutboxState.ACCEPTED_RETRY) {
+            SentCopy.resetOutboxAttempts(ctx, p.accountId, p.id)
+            db.compareOutbox(p.id, OutboxState.ACCEPTED_RETRY, OutboxState.ACCEPTED)
         }
-        runCatching { SentCopy.kick(ctx) }
+        // Keep the readable, exact original row until SentCopy records filing
+        // proof. A staged durable copy on its own is not filing success.
+        if (SentCopy.hasWaiting(ctx)) runCatching { SentCopy.kick(ctx) }
         return Result.success()
     }
 }

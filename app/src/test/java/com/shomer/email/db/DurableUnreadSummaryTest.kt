@@ -44,6 +44,89 @@ class DurableUnreadSummaryTest {
         assertTrue(db.commitUnreadSummary(checkNotNull(db.beginUnreadSummary(s)), desired, at, validity))
     }
 
+    @Test fun optimisticReadImmediatelyAdjustsVerifiedTotalAndSurvivesRestartAndStalePage() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            seed(db, 3)
+            count(db, 617)
+            val oldTicket = checkNotNull(db.beginUnreadSummary(scope))
+            val staleStamp = ImapService.observationBarrier()
+            assertTrue(db.queueSeen(id, "INBOX", 7, 1, "route-1", seen = true, explicit = false))
+            assertTrue(db.message(id, "INBOX", 1, 7)!!.seen)
+            assertEquals(616, db.readUnreadSummary(scope).displayCount)
+            assertEquals(617, db.readUnreadSummary(scope).serverCount)
+            assertEquals(2, db.unreadCount(id))
+            assertFalse(db.commitUnreadSummary(oldTicket, 617, 10_001, 7))
+            assertFalse(db.cachePage(id, "INBOX", ImapService.Page(listOf(env(1, stamp = staleStamp)), 3, null, 7, staleStamp)))
+            // A snapshot started AFTER the local write still cannot undo an unsynced flag.
+            seed(db, 3)
+            assertTrue(db.message(id, "INBOX", 1, 7)!!.seen)
+            assertFalse(db.commitUnreadSummary(checkNotNull(db.beginUnreadSummary(scope)), 617, 10_002, 7))
+            assertEquals(616, db.readUnreadSummary(scope).displayCount)
+        }
+        MailDb(ctx).use { db ->
+            val work = db.seenIntents().single()
+            assertTrue(db.ownsSeenIntent(work))
+            assertTrue(work.seen)
+            assertEquals(616, db.readUnreadSummary(scope).displayCount)
+            val inFlight = checkNotNull(db.beginUnreadSummary(scope))
+            db.finishSeenIntent(work, true)
+            assertTrue(db.seenIntents().isEmpty())
+            assertEquals(616, db.readUnreadSummary(scope).displayCount)
+            assertFalse(db.commitUnreadSummary(inFlight, 617, 10_003, 7))
+            count(db, 616)
+            assertEquals(616, db.readUnreadSummary(scope).displayCount)
+            assertEquals(0L, db.readUnreadSummary(scope).localDelta)
+        }
+    }
+
+    @Test fun intentionalUnreadSupersedesInFlightReadWithoutSubtractingTwice() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            seed(db, 1)
+            count(db, 1)
+            assertTrue(db.queueSeen(id, "INBOX", 7, 1, "route-1", true, false))
+            val read = db.seenIntents().single()
+            assertEquals(0, db.readUnreadSummary(scope).displayCount)
+            assertTrue(db.queueSeen(id, "INBOX", 7, 1, "route-1", true, false))
+            assertEquals(read, db.seenIntents().single())
+            assertTrue(db.queueSeen(id, "INBOX", 7, 1, "route-1", false, true))
+            val unread = db.seenIntents().single()
+            assertFalse(unread.seen)
+            assertNotEquals(read.token, unread.token)
+            db.finishSeenIntent(read, true)
+            assertEquals(unread, db.seenIntents().single())
+            assertEquals(1, db.readUnreadSummary(scope).displayCount)
+            assertTrue(db.queueSeen(id, "INBOX", 7, 1, "route-1", true, false))
+            assertEquals(unread, db.seenIntents().single())
+            assertFalse(db.message(id, "INBOX", 1, 7)!!.seen)
+            assertTrue(db.observeMailbox(id, "INBOX", 8, ImapService.observationBarrier()))
+            assertTrue(db.seenIntents().isEmpty())
+            assertFalse(db.queueSeen(id, "INBOX", 7, 1, "route-1", true, true))
+            assertFalse(db.ownsSeenIntent(unread))
+        }
+    }
+
+    @Test fun periodFolderAndRouteIsolationForQueuedRead() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            seed(db, 1)
+            seed(db, 1, "Archive")
+            count(db, 80)
+            val recent = scope.copy(days = 7, cutoffMillis = 2_000)
+            count(db, 20, recent)
+            assertTrue(db.queueSeen(id, "Archive", 7, 1, "route-1", true, false))
+            assertEquals(0, db.unreadCount(id, "Archive"))
+            assertEquals(80, db.readUnreadSummary(scope).displayCount)
+            assertTrue(db.queueSeen(id, "INBOX", 7, 1, "route-1", true, false))
+            assertEquals(79, db.readUnreadSummary(scope).displayCount)
+            assertEquals(20, db.readUnreadSummary(recent).displayCount)
+            assertTrue(db.ensureMailboxCacheScope(id, "route-2"))
+            assertTrue(db.seenIntents().isEmpty())
+            assertNull(db.readUnreadSummary(scope.copy(mailboxRevision = "route-2")).displayCount)
+        }
+    }
+
     @Test fun wholeInboxCountSurvivesPartialCacheDirtyAndRestart() = worker {
         MailDb(ctx).use { db ->
             assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
@@ -158,7 +241,7 @@ class DurableUnreadSummaryTest {
             assertTrue(db.ensureMailboxCacheScope(id, "route-2"))
             assertNull(db.readUnreadSummary(scope).serverCount)
             assertNull(db.readUnreadSummary(changed).serverCount)
-            assertEquals(0, db.readUnreadSummary(changed).localCachedCount)
+            assertNull(db.readUnreadSummary(changed).localCachedCount)
             assertNull(db.message(id, "INBOX", 1, 7))
             assertFalse(db.commitUnreadSummary(stale, 1, 12_000, 7))
             assertFalse("Old route must not refill coincident UIDVALIDITY", db.cachePage(id, "INBOX", delayed))
@@ -246,7 +329,7 @@ class DurableUnreadSummaryTest {
             old.version = 9
         }
         MailDb(ctx).use { db ->
-            assertEquals(10, db.readableDatabase.version)
+            assertEquals(11, db.readableDatabase.version)
             assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
             assertEquals(2, db.readUnreadSummary(scope).localCachedCount)
             assertNull(db.readUnreadSummary(scope).serverCount)

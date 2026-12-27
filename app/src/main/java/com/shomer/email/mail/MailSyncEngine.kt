@@ -57,7 +57,7 @@ internal class MailSyncEngine(
     data class AccountRow(val account: AccountDirectory.Summary, val scope: UnreadSummaryScope,
                           val summary: UnreadSummaryView, val head: MetadataHeadCheckpoint?, val checking: Boolean = false,
                           val failed: Boolean = false) {
-        val count: Int? get() = summary.serverCount ?: summary.localCachedCount
+        val count: Int? get() = summary.displayCount
         fun fresh(now: Long): Boolean = coherentFresh(summary, head, now)
         // An evicted window is visibly stale, but must not cause an endless
         // background refresh storm when the global cache cannot hold all heads.
@@ -134,6 +134,14 @@ internal class MailSyncEngine(
     /** Read-only UI cache. Reject a roster/settings/date-scope mismatch cheaply. */
     fun cachedAccounts(): AccountsSnapshot? = state.value?.takeIf {
         it.rosterRevision == AccountStore.revision() && it.period == period()
+    }
+
+    /** A mailbox opened directly (e.g. from a notice) does not require the Accounts
+     * screen to have populated the process snapshot before showing its cached count. */
+    internal fun cachedInboxRow(entry: AccountDirectory.Entry): AccountRow = withCache(entry) { db ->
+        val requested = period()
+        val key = scope(entry, requested)
+        AccountRow(entry.summary, key, db.readUnreadSummary(key), db.readMetadataHead(headScope(entry, requested.pageSize)))
     }
 
     suspend fun loadAccounts(): AccountsSnapshot = withContext(Dispatchers.IO) {

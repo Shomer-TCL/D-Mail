@@ -37,6 +37,7 @@ class DMailApp : Application() {
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
         runCatching { com.shomer.email.mail.PendingMail.startRepair(this) }
+        runCatching { com.shomer.email.mail.SeenSync.repair(this) }
         // The in-app updater is gone (the phone's own updater handles updates);
         // clear any update APK an older version left behind.
         runCatching { java.io.File(getExternalFilesDir(null), "update.apk").delete() }

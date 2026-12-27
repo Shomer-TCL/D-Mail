@@ -158,7 +158,9 @@ internal object StructuredBulkMutation {
             val generation = db.mailboxUidValidity(batch.account.id, batch.folder)
             return generation == 0L || generation == batch.validity
         }
-        return run(plan, object : Transport {
+        return SeenSync.serializeServerMutation { run(plan, object : Transport {
+            private var seenTokens: Map<Long, String?> = emptyMap()
+
             override fun busy(batch: Batch): Boolean =
                 MailboxMarkRead.running(batch.account.id, batch.folder)
 
@@ -166,6 +168,8 @@ internal object StructuredBulkMutation {
                 AccountRemoval.withCurrentAccount(ctx, batch.account) { cacheCompatible(batch) } == true
 
             override fun mutate(batch: Batch, action: Action): Boolean {
+                if (action == Action.MARK_READ || action == Action.MARK_UNREAD)
+                    seenTokens = db.seenTokens(batch.account.id, batch.folder, batch.validity, batch.uids)
                 val service = ImapService(batch.account, batch.folder, batch.validity)
                 return when (action) {
                     Action.MARK_READ -> service.setSeenBulk(batch.uids, true)
@@ -185,8 +189,8 @@ internal object StructuredBulkMutation {
                         val generation = batch.validity
                         val uids = batch.uids
                         when (action) {
-                            Action.MARK_READ -> db.applyConfirmedSeen(accountId, folder, uids, generation)
-                            Action.MARK_UNREAD -> uids.forEach { db.setSeen(accountId, folder, it, false, generation) }
+                            Action.MARK_READ, Action.MARK_UNREAD -> db.confirmSeenWithTokens(accountId, folder, generation,
+                                seenTokens, action == Action.MARK_READ)
                             Action.STAR -> uids.forEach { db.setFlagged(accountId, folder, it, true, generation) }
                             Action.UNSTAR -> uids.forEach { db.setFlagged(accountId, folder, it, false, generation) }
                             Action.MOVE, Action.TRASH -> uids.forEach { db.delete(accountId, folder, it, generation) }
@@ -198,6 +202,6 @@ internal object StructuredBulkMutation {
                         cacheCompatible(batch)
                     }
                 } == true
-        }, shouldContinue, onProgress)
+        }, shouldContinue, onProgress) }
     }
 }

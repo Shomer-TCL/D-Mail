@@ -43,6 +43,25 @@ class OutboxStateTest {
         assertFalse(OutboxState.schedule(OutboxState.UNCERTAIN))
     }
 
+    @Test fun cancelAndReconciliationNeverReleaseUncertainSmtp() {
+        for (value in 0 until OutboxState.LIMIT) {
+            assertEquals(OutboxState.CANCELED, OutboxState.canceled(value))
+            assertEquals(OutboxState.CANCELED, OutboxState.canceled(OutboxState.claim(value)))
+            assertNull(OutboxState.canceled(OutboxState.handoff(value)))
+        }
+        assertEquals(OutboxState.UNCERTAIN, OutboxState.canceled(OutboxState.MANUAL_RETRY))
+        assertEquals(OutboxState.UNCERTAIN, OutboxState.canceled(OutboxState.MANUAL_CLAIM))
+        assertNull(OutboxState.canceled(OutboxState.MANUAL_HANDOFF))
+        assertTrue(OutboxState.unsent(OutboxState.CANCELED))
+        assertFalse(OutboxState.schedule(OutboxState.CANCELED))
+        for (phase in listOf(OutboxState.VERIFY_PENDING, OutboxState.VERIFIED_SENT, OutboxState.ACCEPTED_RETRY)) {
+            assertTrue(OutboxState.schedule(phase))
+            assertFalse(OutboxState.ready(phase))
+            assertFalse(OutboxState.unsent(phase))
+            assertNull(OutboxState.canceled(phase))
+        }
+    }
+
     @Test fun onlyDefiniteSmtpNegativesCanBeRetried() {
         val address = InternetAddress("synthetic@example.invalid")
         assertEquals(451, SmtpService.rejection(SMTPSendFailedException(".", 451, "try later",

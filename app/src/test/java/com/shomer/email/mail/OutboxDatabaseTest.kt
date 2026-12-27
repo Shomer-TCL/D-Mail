@@ -99,6 +99,57 @@ class OutboxDatabaseTest {
         assertFalse(db.armUncertainRetry(current, route))
     }
 
+    @Test fun cancelDuringConnectionIsDurableButCannotCrossCarrierHandoff() {
+        val account = MailAccount("account", "", "me@example.test", "unused",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        val route = SmtpRoute.from(account)
+        val id = db.enqueueOutbox(sample().copy(smtpRoute = route), null).id
+        val before = checkNotNull(db.pending("outbox", id))
+        assertTrue(db.compareOutbox(id, 0, OutboxState.claim(0)))
+        assertTrue(db.cancelOutbox(before))
+        assertFalse(db.compareOutbox(id, OutboxState.claim(0), OutboxState.handoff(0)))
+        val canceled = checkNotNull(db.pending("outbox", id))
+        assertEquals(OutboxState.CANCELED, canceled.attempts)
+        assertEquals(before.body, canceled.body)
+        assertTrue(canceled.updatedMillis > before.updatedMillis)
+        assertTrue(db.schedulableOutbox(account.id, 10, null).isEmpty())
+        assertFalse(db.retryUnsent(canceled, SmtpRoute.from(account.copy(smtpPort = 587))))
+        assertTrue(db.retryUnsent(canceled, route))
+        assertFalse(db.cancelOutbox(before))
+        val renewed = checkNotNull(db.pending("outbox", id))
+        assertTrue(db.compareOutbox(id, 0, OutboxState.claim(0)))
+        assertTrue(db.compareOutbox(id, OutboxState.claim(0), OutboxState.handoff(0)))
+        assertFalse(db.cancelOutbox(renewed))
+    }
+
+    @Test fun sentVerificationIsAnExactDurableNonSendingState() {
+        val account = MailAccount("account", "", "me@example.test", "unused",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        val route = SmtpRoute.from(account)
+        val id = db.enqueueOutbox(sample().copy(smtpRoute = route), null).id
+        assertTrue(db.compareOutbox(id, 0, OutboxState.UNCERTAIN))
+        val uncertain = checkNotNull(db.pending("outbox", id))
+        assertTrue(db.requestSentCheck(uncertain))
+        val pending = checkNotNull(db.pending("outbox", id))
+        assertEquals(OutboxState.VERIFY_PENDING, pending.attempts)
+        assertEquals(listOf(id), db.schedulableOutbox(account.id, 10, null).map { it.id })
+        assertFalse(db.armUncertainRetry(uncertain, route))
+        assertFalse(db.cancelOutbox(pending))
+        assertFalse(db.confirmSentOutbox(uncertain, OutboxState.VERIFY_PENDING, account))
+        assertTrue(db.compareOutbox(id, OutboxState.VERIFY_PENDING, OutboxState.UNCERTAIN))
+        val notFound = checkNotNull(db.pending("outbox", id))
+        assertFalse(OutboxState.unsent(notFound.attempts))
+        assertTrue(db.requestSentCheck(notFound))
+        val next = checkNotNull(db.pending("outbox", id))
+        assertFalse(db.confirmSentOutbox(next, OutboxState.VERIFY_PENDING, account.copy(id = "other")))
+        assertTrue(db.confirmSentOutbox(next, OutboxState.VERIFY_PENDING, account))
+        val filed = checkNotNull(db.pending("outbox", id))
+        assertEquals(OutboxState.VERIFIED_SENT, filed.attempts)
+        assertFalse(db.retryUnsent(filed, route))
+        assertFalse(db.retryAcceptedFiling(filed))
+        assertEquals(sample().body, filed.body)
+    }
+
     @Test fun anotherEditorCannotQueueOrDeleteEvenAnIdenticalDraftThatWasResaved() {
         val id = db.savePending("drafts", sample())
         val before = checkNotNull(db.pending("drafts", id))

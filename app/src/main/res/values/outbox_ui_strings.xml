@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="outbox_back">Back</string>
+    <string name="outbox_previous">Previous</string>
+    <string name="outbox_next">Next</string>
+    <string name="outbox_page_fmt">Page %1$d</string>
+    <string name="outbox_cancel">Cancel sending</string>
+    <string name="outbox_canceled">Canceled; message kept in Outbox</string>
+    <string name="outbox_canceled_notice">Sending canceled; message kept.</string>
+    <string name="outbox_check_sent">Check Sent</string>
+    <string name="outbox_checking_sent">Checking Sent; not resending</string>
+    <string name="outbox_sent_verified">Found in Sent; finishing locally</string>
+    <string name="outbox_retry_filing">Retry Sent filing (do not resend)</string>
+    <string name="outbox_retry_unsent">Try again</string>
+    <string name="outbox_update_failed">Could not refresh the Outbox. Try Refresh.</string>
+    <string name="outbox_action_failed">This action could not be completed. Refresh and check the message state.</string>
+    <string name="outbox_detail_changed">The message state changed. Check the updated Outbox.</string>
+    <string name="outbox_sent_not_found">No exact Sent copy was found. Delivery is still unconfirmed.</string>
+    <string name="outbox_sent_check_failed">The Sent folder could not be checked. Delivery is still unconfirmed.</string>
+    <string name="outbox_filing_failed">Could not save a copy to Sent. The message was accepted.</string>
+    <string name="outbox_filing_missing">No dedicated Sent folder was found. The message was accepted.</string>
+    <string name="outbox_filing_waiting">Waiting for the mail provider to file the accepted message.</string>
+    <string name="outbox_older_sent_copies">Older mail waiting for Sent filing</string>
+    <string name="outbox_legacy_text_unavailable">This older saved message exceeds the reader limit. Its original is kept, and you can retry Sent filing without resending.</string>
+    <string name="outbox_attachment_save_confirm">Save this original attachment to device Downloads?</string>
+    <string name="outbox_failed_fmt">Sending failed: %1$s. Choose Try again to retry.</string>
+</resources>

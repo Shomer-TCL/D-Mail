@@ -47,16 +47,20 @@ CI builds and releases; see [BUILDING.md](BUILDING.md).
   Drafts and Outbox, a recoverable copy of sent mail pending verified filing in IMAP Sent, and (in the
   attachment editions only) hold OK in the message body to record a voice note
 
-**Sending and recovery.** Send puts the message in the Outbox. If D-Mail
-can’t confirm that the mail server accepted a submission, it won’t send it
-again automatically. In More → Outbox, open the message to read or copy its
-original text, or save the complete text to a file. Attachments stay with
-the original queued message. Check Sent first; **Try again anyway** warns
-about duplicates and authorizes one further submission, not an automatic
-retry loop. An offline queued manual retry can be canceled before it starts.
-More → Sent copies retries filing
-without resending the message. The Drafts menu offers unfinished recovered
-edits without replacing the saved draft until you save them.
+**Sending and recovery.** More → Outbox opens a local, account-specific
+mailbox (not an IMAP folder). Open any pending message to read its complete
+text, recipients and permitted attachments. Cancel a not-yet-handed-off
+send, retry a definitely failed send, or explicitly retry an uncertain send
+with a duplicate warning. D-Mail freezes the original Message-ID and MIME,
+checks for an exact Sent copy before an uncertain retry, and never retries
+uncertain SMTP automatically. A missing Sent copy cannot prove non-delivery.
+SMTP-accepted messages stay in Outbox until their Sent filing is confirmed;
+retrying filing never sends again. Older staged Sent copies remain recoverable.
+The Drafts menu offers unfinished recovered edits without replacing the saved
+draft until you save them. Opening an unread message updates the cached
+read flag and locally adjusted unread count immediately; its exact flag
+change is synchronized with IMAP in the background. Unverified counts remain
+marked as such.
 See [Flip 2 acceptance](docs/FLIP2-ACCEPTANCE.md).
 
 ## ROM requirements

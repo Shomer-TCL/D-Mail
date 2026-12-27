@@ -1,4 +1,5 @@
 <resources>
+    <string name="unread_count_locally_adjusted">%1$s · locally adjusted, not yet verified</string>
     <string name="unread_count_unknown">Unread unknown</string>
     <string name="unread_count_checking">%1$s · checking</string>
     <string name="unread_count_offline">%1$s · check failed</string>

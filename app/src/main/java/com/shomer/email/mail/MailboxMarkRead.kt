@@ -90,7 +90,8 @@ internal object MailboxMarkRead {
                 else { block(); true }
             } == true
             fun allowed(): Boolean = stillOwned() && commit {}
-            if (!allowed()) false else {
+            SeenSync.serializeServerMutation {
+              if (!allowed()) false else {
                 val batch = ImapService(account, folder, generation).markAllSeen(
                     shouldContinue = ::allowed,
                     onVerified = { ids ->
@@ -103,7 +104,16 @@ internal object MailboxMarkRead {
                                 Notifier.reconcileKnownMailboxChanges(app, account.id, generation, ids)
                         }) { "Mailbox changed while marking read" }
                     })
-                batch.complete && commit {}
+                batch.complete && commit {
+                    // A queued unread may already be read on the server and therefore absent
+                    // from the server's UNSEEN selection. This newer explicit mark-all wins.
+                    while (true) {
+                        val pending = db.pendingUnreads(account.id, folder, generation)
+                        if (pending.isEmpty()) break
+                        db.applyConfirmedSeen(account.id, folder, pending, generation)
+                    }
+                }
+              }
             }
         }, finished = { final ->
             withContext(Dispatchers.Main.immediate) {

@@ -7,6 +7,7 @@ import com.shomer.email.mail.MailSyncEngine
 internal object MailboxUx {
     enum class CountKind { VERIFIED, STALE, CACHED, UNKNOWN }
     fun countKind(row: MailSyncEngine.AccountRow, fresh: Boolean): CountKind = when {
+        row.summary.prefersCached && row.summary.localCachedCount != null -> CountKind.CACHED
         row.summary.serverCount != null && fresh -> CountKind.VERIFIED
         row.summary.serverCount != null -> CountKind.STALE
         row.summary.localCachedCount != null -> CountKind.CACHED
@@ -16,7 +17,7 @@ internal object MailboxUx {
     fun count(context: android.content.Context, row: MailSyncEngine.AccountRow, fresh: Boolean): String =
         when (countKind(row, fresh)) {
             CountKind.VERIFIED -> row.summary.serverCount.toString()
-            CountKind.STALE -> context.getString(R.string.mailbox_count_stale, row.summary.serverCount)
+            CountKind.STALE -> context.getString(R.string.mailbox_count_stale, row.summary.displayCount)
             CountKind.CACHED -> context.getString(R.string.mailbox_count_cached, row.summary.localCachedCount)
             CountKind.UNKNOWN -> context.getString(R.string.mailbox_count_unavailable)
         }

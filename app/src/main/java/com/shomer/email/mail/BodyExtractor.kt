@@ -42,11 +42,11 @@ object BodyExtractor {
         }
     }
 
-    private class Walk {
+    private class Walk(maxTextBytes: Int = MAX_BODY_BYTES) {
         var visited = 0
         var blocked = 0
-        var remaining = MAX_BODY_BYTES
-        var utf8Remaining = MAX_BODY_BYTES
+        var remaining = maxTextBytes
+        var utf8Remaining = maxTextBytes
 
         fun readText(part: Part): String {
             val encoding = declaredTextEncoding(ContentType(part.contentType).getParameter("charset"))
@@ -97,6 +97,16 @@ object BodyExtractor {
     fun extract(part: Part): Extracted {
         val out = Extracted()
         traverse(part, out, seekIndex = -1, seekCid = null, walk = Walk(), depth = 0)
+        return out
+    }
+
+    /** Local frozen outgoing MIME was bounded at composition. MIME line endings
+     * can expand the original text; keep the larger local budget separate
+     * from network reader limits. No attachment bytes are read. */
+    internal fun extractLocalPending(part: Part): Extracted {
+        val out = Extracted()
+        traverse(part, out, seekIndex = -1, seekCid = null,
+            walk = Walk(PendingTextBudget.MAX_BODY_BYTES * 2), depth = 0)
         return out
     }
 

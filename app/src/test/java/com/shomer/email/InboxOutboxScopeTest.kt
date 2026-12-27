@@ -4,6 +4,9 @@ import android.Manifest
 import android.content.Intent
 import android.widget.Button
 import android.widget.ListView
+import android.widget.TextView
+import android.view.View
+import com.shomer.email.ui.OutboxActivity
 import androidx.appcompat.app.AlertDialog
 import com.shomer.email.db.MailDb
 import com.shomer.email.input.SoftKeys
@@ -40,23 +43,21 @@ class InboxOutboxScopeTest {
         val firstUid = add(first, "Visible first")
         add(first, "Uncertain first", OutboxState.UNCERTAIN)
         val secondUid = add(second, "Must remain queued elsewhere")
-        val controller = inbox(first, second)
-        val menu = more(controller.get())
-        click(menu, ctx.getString(R.string.mailbox_outbox))
-        controller.windowFocusChanged(true)
-        awaitSyncUi("Actual Outbox list opened") {
-            latestItems() !== menu && latestItems().adapter.count == 3
+        val inbox = inbox(first, second)
+        val controller = outbox(inbox)
+        val activity = controller.get()
+        val list = activity.findViewById<ListView>(R.id.outboxList)
+        awaitSyncUi("Native Outbox shows exact-account rows") { list.adapter.count == 2 }
+        assertTrue(activity.findViewById<TextView>(R.id.outboxTitle).text.contains("$first@example.test"))
+        assertTrue((0 until list.adapter.count).map { label(list, it) }.none { it.contains("Must remain") })
+        assertTrue(activity.findViewById<Button>(R.id.outboxMenu).performClick())
+        click(latestItems(), ctx.getString(R.string.outbox_send_all_fmt, 1))
+        awaitSyncUi("Explicit page send queued the first row") {
+            db.pending(PendingMail.OUTBOX, firstUid)?.attempts == 0
         }
-        val outbox = latestItems()
-        assertEquals(3, outbox.adapter.count)
-        assertTrue((0..1).map { outbox.adapter.getItem(it).toString() }.all {
-            it.contains("$first@example.test") && !it.contains("$second@example.test")
-        })
-        click(outbox, ctx.getString(R.string.outbox_send_all_fmt, 1))
-        assertEquals(0, db.pending(PendingMail.OUTBOX, firstUid)?.attempts)
-        assertEquals(ctx.getString(R.string.outbox_queued_offline), ShadowToast.getTextOfLatestToast())
         assertEquals(OutboxState.LIMIT, db.pending(PendingMail.OUTBOX, secondUid)?.attempts)
         controller.pause().stop().destroy()
+        inbox.pause().stop().destroy()
     }
 
     @Test fun uncertainOutboxHasReadableCopyAndOneExplicitRetryWithCancel() {
@@ -64,69 +65,108 @@ class InboxOutboxScopeTest {
         val second = "outbox-retry-second"
         val row = add(first, "Recover this email", OutboxState.UNCERTAIN)
         val other = add(second, "Other account", OutboxState.UNCERTAIN)
-        val controller = inbox(first, second)
-        fun openItem() {
-            val menu = more(controller.get())
-            click(menu, ctx.getString(R.string.mailbox_outbox))
-            controller.windowFocusChanged(true)
-            awaitSyncUi("Outbox contains original") {
-                runCatching { latestItems() !== menu && latestItems().adapter.count == 1 }.getOrDefault(false)
-            }
-            val list = latestItems()
-            val caption = list.adapter.getItem(0).toString()
-            org.junit.Assert.assertTrue(caption.contains("Recover this email"))
-            click(list, caption)
+        val inbox = inbox(first, second)
+        val controller = outbox(inbox)
+        val activity = controller.get()
+        val list = activity.findViewById<ListView>(R.id.outboxList)
+        awaitSyncUi("Outbox contains original") { list.adapter.count == 1 }
+        assertTrue(label(list, 0).contains("Recover this email"))
+        assertTrue(list.performItemClick(list.adapter.getView(0, null, list), 0, list.adapter.getItemId(0)))
+        val body = activity.findViewById<TextView>(R.id.outboxDetail)
+        awaitSyncUi("Original message in full-screen reader") {
+            body.text.contains("Test message") && activity.findViewById<View>(R.id.outboxDetailScroll).visibility == View.VISIBLE
         }
-        openItem()
-        click(latestItems(), ctx.getString(R.string.outbox_view))
-        val viewer = ShadowDialog.getLatestDialog() as AlertDialog
-        fun containsMessage(view: android.view.View): Boolean =
-            (view is android.widget.TextView && view.text.toString().contains("Test message")) ||
-                (view is android.view.ViewGroup && (0 until view.childCount).any { containsMessage(view.getChildAt(it)) })
-        assertTrue(containsMessage(checkNotNull(viewer.window).decorView))
-        assertTrue(viewer.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick())
-        val clipboard = controller.get().getSystemService(android.content.ClipboardManager::class.java)
-        // AlertDialog's positive button posts its listener to the main looper;
-        // observe the completed actual action instead of reading before it fires.
+        fun actions() { assertTrue(activity.findViewById<Button>(R.id.outboxMenu).performClick()) }
+        actions()
+        click(latestItems(), ctx.getString(R.string.outbox_copy_body))
+        val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
         controller.windowFocusChanged(true)
-        awaitSyncUi("Copy button completed and exact body reached the clipboard",
-            diagnostics = { ShadowToast.getTextOfLatestToast().orEmpty() }) {
-            !viewer.isShowing && clipboard.primaryClip?.getItemAt(0)?.text?.toString() == "Test message"
+        awaitSyncUi("Exact original body reached the clipboard", diagnostics = { ShadowToast.getTextOfLatestToast().orEmpty() }) {
+            clipboard.primaryClip?.getItemAt(0)?.text?.toString() == "Test message"
         }
-        assertEquals("Test message", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
         assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, row)?.attempts)
-        controller.windowFocusChanged(true)
-        openItem()
+        awaitSyncUi("Reader action available after copy") { activity.findViewById<Button>(R.id.outboxMenu).isEnabled }
+        actions()
         click(latestItems(), ctx.getString(R.string.outbox_retry_anyway))
         val confirm = ShadowDialog.getLatestDialog() as AlertDialog
         assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, row)?.attempts)
         assertTrue(confirm.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick())
         controller.windowFocusChanged(true)
-        awaitSyncUi("Explicit consent persisted") {
-            db.pending(PendingMail.OUTBOX, row)?.attempts == OutboxState.MANUAL_RETRY
+        awaitSyncUi("Explicit consent persisted and reader refreshed") {
+            db.pending(PendingMail.OUTBOX, row)?.attempts == OutboxState.MANUAL_RETRY &&
+                activity.findViewById<TextView>(R.id.outboxStatus).text.contains(ctx.getString(R.string.outbox_manual_retry_waiting)) &&
+                activity.findViewById<Button>(R.id.outboxMenu).isEnabled
         }
         assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, other)?.attempts)
-        openItem()
+        actions()
         click(latestItems(), ctx.getString(R.string.outbox_cancel_manual_retry))
-        assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, row)?.attempts)
+        controller.windowFocusChanged(true)
+        awaitSyncUi("Canceled only the queued retry") { db.pending(PendingMail.OUTBOX, row)?.attempts == OutboxState.UNCERTAIN }
         assertEquals("Test message", db.pending(PendingMail.OUTBOX, row)?.body)
         controller.pause().stop().destroy()
+        inbox.pause().stop().destroy()
     }
 
     @Test fun otherAccountsDoNotPreventAnEmptyOutbox() {
         val first = "outbox-empty-first"
         val second = "outbox-empty-second"
         val secondUid = add(second, "Only the other account")
-        val controller = inbox(first, second)
-        click(more(controller.get()), ctx.getString(R.string.mailbox_outbox))
-        controller.windowFocusChanged(true)
+        val inbox = inbox(first, second)
+        val controller = outbox(inbox)
+        val activity = controller.get()
         awaitSyncUi("Empty only for this exact account") {
-            ShadowToast.getTextOfLatestToast() == ctx.getString(R.string.outbox_none_fmt, "$first@example.test")
+            activity.findViewById<TextView>(R.id.outboxStatus).text.toString() ==
+                ctx.getString(R.string.outbox_none_fmt, "$first@example.test")
         }
-        assertEquals(ctx.getString(R.string.outbox_none_fmt, "$first@example.test"),
-            ShadowToast.getTextOfLatestToast())
+        assertEquals(0, activity.findViewById<ListView>(R.id.outboxList).adapter.count)
         assertEquals(OutboxState.LIMIT, db.pending(PendingMail.OUTBOX, secondUid)?.attempts)
         controller.pause().stop().destroy()
+        inbox.pause().stop().destroy()
+    }
+
+    @Test fun nativeOutboxPagesEveryRowAndBackReturnsToItsAccount() {
+        val first = "outbox-page-first"
+        val second = "outbox-page-other"
+        repeat(OutboxActivity.PAGE + 3) { add(first, "Page subject $it") }
+        add(second, "Wrong account")
+        val inbox = inbox(first, second)
+        val controller = outbox(inbox)
+        val activity = controller.get()
+        val list = activity.findViewById<ListView>(R.id.outboxList)
+        val next = activity.findViewById<Button>(R.id.outboxNext)
+        awaitSyncUi("First page and next enabled") { list.adapter.count == OutboxActivity.PAGE && next.isEnabled }
+        val firstPage = (0 until list.adapter.count).map { list.adapter.getItemId(it) }.toSet()
+        assertTrue(next.performClick())
+        awaitSyncUi("Last page shows remaining messages") { list.adapter.count == 3 && !next.isEnabled }
+        val lastPage = (0 until list.adapter.count).map { list.adapter.getItemId(it) }.toSet()
+        assertTrue(firstPage.intersect(lastPage).isEmpty())
+        assertEquals(OutboxActivity.PAGE + 3, (firstPage + lastPage).size)
+        assertTrue(list.performItemClick(list.adapter.getView(0, null, list), 0, list.adapter.getItemId(0)))
+        awaitSyncUi("Native message reader") { activity.findViewById<View>(R.id.outboxDetailScroll).visibility == View.VISIBLE }
+        assertTrue(activity.findViewById<Button>(R.id.outboxBack).performClick())
+        awaitSyncUi("Back to same page") { list.visibility == View.VISIBLE && list.adapter.count == 3 }
+        assertTrue(activity.findViewById<Button>(R.id.outboxPrevious).performClick())
+        awaitSyncUi("Previous returns exact first page") { list.adapter.count == OutboxActivity.PAGE }
+        assertEquals(firstPage, (0 until list.adapter.count).map { list.adapter.getItemId(it) }.toSet())
+        controller.pause().stop().destroy()
+        inbox.pause().stop().destroy()
+    }
+
+    private fun label(list: ListView, position: Int): String =
+        (list.adapter.getView(position, null, list) as TextView).text.toString()
+
+    private fun outbox(controller: org.robolectric.android.controller.ActivityController<MessageListActivity>): org.robolectric.android.controller.ActivityController<OutboxActivity> {
+        val inbox = controller.get()
+        click(more(inbox), ctx.getString(R.string.mailbox_outbox))
+        controller.windowFocusChanged(true)
+        var intent: Intent? = null
+        awaitSyncUi("More opened the actual Outbox activity") {
+            intent = shadowOf(inbox).nextStartedActivity ?: intent
+            intent?.component?.className == OutboxActivity::class.java.name
+        }
+        return Robolectric.buildActivity(OutboxActivity::class.java, checkNotNull(intent)).setup().also {
+            it.windowFocusChanged(true)
+        }
     }
 
     private fun add(account: String, subject: String, state: Int = OutboxState.LIMIT): Long =
