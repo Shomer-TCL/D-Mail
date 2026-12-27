@@ -148,9 +148,17 @@ class AccountsActivity : SoftKeyActivity() {
         loadingRoster = lifecycleScope.launch {
             val result = runCatching { engine.loadAccounts() }
             if (revision != reloadVersion || isFinishing) return@launch
-            val snapshot = result.getOrElse {
+            result.getOrElse {
+                if (it is kotlinx.coroutines.CancellationException) throw it
                 // Do not pretend an unavailable account store is empty.
                 showUnavailable()
+                return@launch
+            }
+            // loadAccounts may have returned a checking snapshot, then a
+            // worker completed before this continuation reached Main. Apply
+            // the current view rather than overwrite that finished result.
+            val snapshot = engine.cachedAccounts() ?: run {
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) reload(explicitFocus)
                 return@launch
             }
             if (snapshot.rows.isEmpty()) {
@@ -163,7 +171,13 @@ class AccountsActivity : SoftKeyActivity() {
         }
     }
 
-    private fun render(snapshot: MailSyncEngine.AccountsSnapshot, explicitFocus: String? = null) {
+    private fun render(observed: MailSyncEngine.AccountsSnapshot, explicitFocus: String? = null) {
+        // Both the StateFlow collector and a resumed screen's snapshot loader
+        // can deliver an outdated result. Even if a stale callback runs last,
+        // only render the latest exact period/roster view from the engine.
+        val snapshot = engine.cachedAccounts()?.takeIf {
+            it.rosterRevision == observed.rosterRevision && it.period == observed.period
+        } ?: return
         val recycler = list ?: return
         val focus = currentFocus
         val oldFocused = focus?.let(recycler::findContainingViewHolder)

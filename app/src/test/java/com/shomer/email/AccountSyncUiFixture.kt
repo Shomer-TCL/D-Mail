@@ -64,6 +64,8 @@ internal fun accountUiState(activity: AccountsActivity): String {
         (0 until list.childCount).map { i ->
             val row = list.getChildAt(i)
             "${row.findViewById<TextView>(R.id.accountEmail)?.text}=${row.findViewById<TextView>(R.id.accountUnread)?.text}"
+        } + ", worker=" + activity.syncEngineOverride?.cachedAccounts()?.rows?.map { row ->
+            "${row.account.id}:${row.summary.serverCount}/${row.summary.localCachedCount},checking=${row.checking},failed=${row.failed},dirty=${row.summary.dirty}"
         }
 }
 
