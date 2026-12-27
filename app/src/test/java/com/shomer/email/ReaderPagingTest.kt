@@ -10,6 +10,7 @@ import android.widget.TextView
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.MailSyncEngine
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.ReadActivity
 import org.junit.Assert.assertEquals
@@ -25,23 +26,35 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], qualifiers = "w240dp-h320dp-mdpi", application = TestDMailApp::class)
 class ReaderPagingTest {
-    private fun readerIntent(): Intent {
+    private fun readerIntent(id: String = "reader"): Intent {
         val context = RuntimeEnvironment.getApplication()
-        val account = MailAccount("reader", "Test", "reader@example.test", "x",
+        val account = MailAccount(id, "Test", "reader@example.test", "x",
             "imap.example.test", 993, true, "smtp.example.test", 465, true)
-        AccountStore.save(context, account)
-        val db = MailDb.get(context)
-        for (uid in 11L..13L) {
-            db.upsertEnvelope(account.id, "Archive", ImapService.Envelope(
-                uid, "Test", "sender@example.test", "Message $uid", 0L, true, false, false,
-                uidValidity = 55L, mailboxObservation = 1L, listUnsubscribe = ""
-            ))
-            db.saveBody(account.id, "Archive", uid, "Body $uid", null, 0, null, 55L)
+        // Establish the current credential-store route before seeding remote
+        // cache. A reused test database may correctly retire an older route
+        // upon binding; its identical numeric UIDVALIDITY is not provenance.
+        val route = syncFixtureIo {
+            AccountStore.save(context, account)
+            val engine = MailSyncEngine.get(context)
+            val entry = checkNotNull(engine.prepareEntry(account.id))
+            val db = MailDb.get(context)
+            val stamp = ImapService.observationBarrier()
+            for (uid in 11L..13L) {
+                db.upsertEnvelope(account.id, "Archive", ImapService.Envelope(
+                    uid, "Test", "sender@example.test", "Message $uid", 0L, true, false, false,
+                    uidValidity = 55L, mailboxObservation = stamp, listUnsubscribe = ""
+                ))
+                db.saveBody(account.id, "Archive", uid, "Body $uid", null, 0, null, 55L)
+                assertEquals("Message $uid", db.message(account.id, "Archive", uid, 55L)?.subject)
+            }
+            assertEquals(55L, engine.cachedMailboxValidity(entry, "Archive"))
+            entry.mailboxRevision
         }
         return Intent(context, ReadActivity::class.java)
             .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, account.id)
             .putExtra(ReadActivity.EXTRA_FOLDER, "Archive")
             .putExtra(ReadActivity.EXTRA_UID_VALIDITY, 55L)
+            .putExtra(ReadActivity.EXTRA_MAILBOX_REVISION, route)
             .putExtra(ReadActivity.EXTRA_INDEX, 0)
             .putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(11L, 12L, 13L))
     }
@@ -85,7 +98,7 @@ class ReaderPagingTest {
     }
 
     @Test fun recreationKeepsThePagedMessageAndItsReturnIdentity() {
-        val controller = Robolectric.buildActivity(ReadActivity::class.java, readerIntent()).setup()
+        val controller = Robolectric.buildActivity(ReadActivity::class.java, readerIntent("reader-recreation")).setup()
         val activity = controller.get()
         awaitReaderSubject(activity, "Message 11")
         val next = activity.findViewById<Button>(R.id.nextButton)
@@ -98,6 +111,8 @@ class ReaderPagingTest {
         awaitReaderSubject(recreated, "Message 12")
         assertEquals("Message 12", recreated.findViewById<TextView>(R.id.readSubject).text.toString())
         assertEquals(12L, shadowOf(recreated).resultIntent.getLongExtra(ReadActivity.EXTRA_RESULT_UID, -1L))
+        assertEquals("reader-recreation", shadowOf(recreated).resultIntent.getStringExtra(ReadActivity.EXTRA_ACCOUNT_ID))
+        controller.pause().stop().destroy()
     }
 
     private fun pressOk(focusedButton: View) {
