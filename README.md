@@ -49,7 +49,12 @@ CI builds and releases; see [BUILDING.md](BUILDING.md).
 
 **Sending and recovery.** Send puts the message in the Outbox. If D-Mail
 can’t confirm that the mail server accepted a submission, it won’t send it
-again automatically. Check Sent first. More → Sent copies retries filing
+again automatically. In More → Outbox, open the message to read or copy its
+original text, or save the complete text to a file. Attachments stay with
+the original queued message. Check Sent first; **Try again anyway** warns
+about duplicates and authorizes one further submission, not an automatic
+retry loop. An offline queued manual retry can be canceled before it starts.
+More → Sent copies retries filing
 without resending the message. The Drafts menu offers unfinished recovered
 edits without replacing the saved draft until you save them.
 See [Flip 2 acceptance](docs/FLIP2-ACCEPTANCE.md).

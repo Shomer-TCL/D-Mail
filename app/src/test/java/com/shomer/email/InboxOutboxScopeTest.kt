@@ -59,6 +59,49 @@ class InboxOutboxScopeTest {
         controller.pause().stop().destroy()
     }
 
+    @Test fun uncertainOutboxHasReadableCopyAndOneExplicitRetryWithCancel() {
+        val first = "outbox-retry-first"
+        val second = "outbox-retry-second"
+        val row = add(first, "Recover this email", OutboxState.UNCERTAIN)
+        val other = add(second, "Other account", OutboxState.UNCERTAIN)
+        val controller = inbox(first, second)
+        fun openItem() {
+            val menu = more(controller.get())
+            click(menu, ctx.getString(R.string.mailbox_outbox))
+            controller.windowFocusChanged(true)
+            awaitSyncUi("Outbox contains original") {
+                runCatching { latestItems() !== menu && latestItems().adapter.count == 1 }.getOrDefault(false)
+            }
+            val list = latestItems()
+            val caption = list.adapter.getItem(0).toString()
+            org.junit.Assert.assertTrue(caption.contains("Recover this email"))
+            click(list, caption)
+        }
+        openItem()
+        click(latestItems(), ctx.getString(R.string.outbox_view))
+        val viewer = ShadowDialog.getLatestDialog() as AlertDialog
+        assertTrue(viewer.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick())
+        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+        assertEquals("Test message", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+        assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, row)?.attempts)
+        controller.windowFocusChanged(true)
+        openItem()
+        click(latestItems(), ctx.getString(R.string.outbox_retry_anyway))
+        val confirm = ShadowDialog.getLatestDialog() as AlertDialog
+        assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, row)?.attempts)
+        assertTrue(confirm.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick())
+        controller.windowFocusChanged(true)
+        awaitSyncUi("Explicit consent persisted") {
+            db.pending(PendingMail.OUTBOX, row)?.attempts == OutboxState.MANUAL_RETRY
+        }
+        assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, other)?.attempts)
+        openItem()
+        click(latestItems(), ctx.getString(R.string.outbox_cancel_manual_retry))
+        assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, row)?.attempts)
+        assertEquals("Test message", db.pending(PendingMail.OUTBOX, row)?.body)
+        controller.pause().stop().destroy()
+    }
+
     @Test fun otherAccountsDoNotPreventAnEmptyOutbox() {
         val first = "outbox-empty-first"
         val second = "outbox-empty-second"

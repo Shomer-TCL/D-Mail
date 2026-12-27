@@ -1523,7 +1523,7 @@ class MailDb internal constructor(context: Context) :
 
     /** Export a stable user-selected row as text without materializing its oversized message. */
     internal fun writeLegacyMailText(table: String, accountId: String, id: Long, revision: Long,
-        output: java.io.OutputStream, checkActive: () -> Unit = {}): Boolean {
+        output: java.io.OutputStream, allowNormal: Boolean = false, checkActive: () -> Unit = {}): Boolean {
         require(table == "drafts" || table == "outbox")
         val projection = listOf("toAddr" to "To: ", "cc" to "Cc: ", "subject" to "Subject: ",
             "inReplyTo" to "In-Reply-To: ", "refs" to "References: ", "body" to "")
@@ -1532,7 +1532,7 @@ class MailDb internal constructor(context: Context) :
         val key = arrayOf(id.toString(), accountId, revision.toString())
         source.beginTransactionNonExclusive()
         try {
-            if (!source.rawQuery("SELECT 1 FROM $table WHERE $where AND $oversizedPending", key).use { it.moveToFirst() }) return false
+            if (!source.rawQuery("SELECT 1 FROM $table WHERE $where${if (allowNormal) "" else " AND $oversizedPending"}", key).use { it.moveToFirst() }) return false
             for ((column, prefix) in projection) {
                 checkActive()
                 output.write(prefix.toByteArray(Charsets.UTF_8))
@@ -1587,7 +1587,7 @@ class MailDb internal constructor(context: Context) :
     internal data class OutboxSchedule(val id: Long, val attempts: Int, val updatedMillis: Long)
     internal fun schedulableOutbox(accountId: String?, limit: Int,
         before: Pair<Long, Long>?): List<OutboxSchedule> {
-        val where = mutableListOf("attempts BETWEEN -18 AND 7 AND attempts NOT IN(-9,-10) OR attempts=-31")
+        val where = mutableListOf("attempts BETWEEN -18 AND 7 AND attempts NOT IN(-9,-10) OR attempts IN(-31,-32,-33,-34)")
         val args = mutableListOf<String>()
         if (accountId != null) { where += "accountId=?"; args += accountId }
         if (before != null) {
@@ -1796,12 +1796,43 @@ class MailDb internal constructor(context: Context) :
             put("lastError", detail)
         }, "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) == 1
 
+    /** A stale confirmation cannot authorize another send, even if a previous
+     * manual attempt returned to UNCERTAIN. Bump the exact row revision on arm. */
+    internal fun armUncertainRetry(expected: Pending, currentRoute: String): Boolean {
+        if (expected.attempts != OutboxState.UNCERTAIN || expected.tooLarge ||
+            !SmtpRoute.matches(expected.smtpRoute, currentRoute) || expected.smtpRoute.isBlank()) return false
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (pending("outbox", expected.id) != expected || accountRemoved(expected.accountId)) return false
+            val nextRevision = maxOf(System.currentTimeMillis(), expected.updatedMillis + 1)
+            if (db.update("outbox", ContentValues().apply {
+                    put("attempts", OutboxState.MANUAL_RETRY)
+                    put("lastError", "")
+                    put("updatedMillis", nextRevision)
+                }, "id=? AND accountId=? AND attempts=? AND updatedMillis=?",
+                arrayOf(expected.id.toString(), expected.accountId, OutboxState.UNCERTAIN.toString(),
+                    expected.updatedMillis.toString())) != 1) return false
+            db.setTransactionSuccessful()
+            return true
+        } finally { db.endTransaction() }
+    }
+
+    internal fun cancelUncertainRetry(expected: Pending): Boolean =
+        expected.attempts == OutboxState.MANUAL_RETRY &&
+            writableDatabase.update("outbox", ContentValues().apply {
+                put("attempts", OutboxState.UNCERTAIN)
+                put("lastError", "")
+            }, "id=? AND accountId=? AND attempts=? AND updatedMillis=?",
+                arrayOf(expected.id.toString(), expected.accountId, OutboxState.MANUAL_RETRY.toString(),
+                    expected.updatedMillis.toString())) == 1
+
     internal val responseChanges = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
 
     /** Commit the confirmed SMTP acceptance and local source flag together. */
     @Synchronized
     internal fun acceptOutbox(p: Pending, expected: Int, account: com.shomer.email.mail.MailAccount): Boolean {
-        require(expected in -(com.shomer.email.mail.OutboxState.LIMIT + 10)..-11)
+        require(OutboxState.handoffPhase(expected))
         val db = writableDatabase
         var changed: Pair<String, String>? = null
         db.beginTransaction()
@@ -1823,12 +1854,16 @@ class MailDb internal constructor(context: Context) :
         return true
     }
 
-    fun removeOutbox(id: Long, expected: Int): Boolean {
+    fun removeOutbox(id: Long, expected: Int, expectedRevision: Long? = null, accountId: String? = null): Boolean {
         val db = writableDatabase
         db.beginTransaction()
         try {
             val args = arrayOf(id.toString())
-            if (db.delete("outbox", "id=? AND attempts=?", arrayOf(id.toString(), expected.toString())) != 1)
+            val clauses = mutableListOf("id=?", "attempts=?")
+            val rowArgs = mutableListOf(id.toString(), expected.toString())
+            expectedRevision?.let { clauses += "updatedMillis=?"; rowArgs += it.toString() }
+            accountId?.let { clauses += "accountId=?"; rowArgs += it }
+            if (db.delete("outbox", clauses.joinToString(" AND "), rowArgs.toTypedArray()) != 1)
                 return false
             // A definitely-unsent canceled or manually edited row permits an intentional new
             // request. An accepted or uncertain row keeps its receipt: never claim it was unsent.
@@ -1840,12 +1875,12 @@ class MailDb internal constructor(context: Context) :
         } finally { db.endTransaction() }
     }
 
-    fun editOutbox(id: Long): Long? {
+    fun editOutbox(id: Long, expected: Pending? = null): Long? {
         val db = writableDatabase
         db.beginTransaction()
         try {
             val p = pending("outbox", id) ?: return null
-            if (p.tooLarge || p.attempts < 0 || !removeOutbox(id, p.attempts)) return null
+            if (p.tooLarge || p.attempts < 0 || (expected != null && p != expected) || !removeOutbox(id, p.attempts, p.updatedMillis, p.accountId)) return null
             val draft = db.insertOrThrow("drafts", null, pendingValues(p.copy(id = 0, attempts = 0, lastError = "", smtpRoute = "")))
             db.setTransactionSuccessful()
             return draft

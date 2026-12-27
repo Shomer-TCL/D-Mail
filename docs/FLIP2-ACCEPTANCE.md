@@ -149,6 +149,12 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   The menu count, rows, sender, and Send all count should refer to A. A tap
   on Send all must not reschedule B. Previously queued jobs for B follow
   their own state; this is not a pause for B's Outbox.
+- With a synthetic uncertain-send row, open it, scroll a long body using
+  the D-pad, copy full text, and export text. Verify original body, recipients
+  and attachments persist. Cancel the duplicate warning (no attempt); confirm
+  it (one attempt only), cancel while offline, and check that a repeated
+  uncertainty or restart after handoff never auto-resends. Use only a
+  controlled test SMTP endpoint; no real recipients.
 - Reply to and forward a large, line-heavy synthetic message, including
   Unicode. The composer should open with a small editable reply and a read-only
   expandable quote, preserve exact outgoing text unless deliberately edited,

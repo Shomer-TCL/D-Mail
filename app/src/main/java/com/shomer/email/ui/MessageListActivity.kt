@@ -1271,7 +1271,9 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun outboxState(attempts: Int, lastError: String = "", routeProblem: Int? = null): String = when {
-        attempts == OutboxState.UNCERTAIN -> getString(R.string.outbox_uncertain)
+        attempts == OutboxState.UNCERTAIN -> getString(R.string.outbox_uncertain) +
+            lastError.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+        attempts == OutboxState.MANUAL_RETRY -> getString(R.string.outbox_manual_retry_waiting)
         attempts == OutboxState.ACCEPTED -> getString(R.string.outbox_accepted) +
             lastError.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
         attempts < 0 -> getString(R.string.outbox_sending)
@@ -1347,53 +1349,138 @@ class MessageListActivity : SoftKeyActivity() {
             pendingExport.offer(PendingMail.OUTBOX, account.id, p.id, p.updatedMillis)
             return
         }
-        val current = runCatching { AccountStore.get(this, account.id)?.let(SmtpRoute::from) }.getOrElse {
-            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
-            return
+        val route = runCatching { AccountStore.get(this, account.id)?.let(SmtpRoute::from) }
+        // Account/route failure must not prevent reading local original text.
+        val problem = if (route.isFailure) R.string.account_store_unavailable
+            else routeProblem(p.smtpRoute, route.getOrNull(), p.tooLarge)
+        val entries = ArrayList<Pair<String, () -> Unit>>()
+        entries += getString(R.string.outbox_view) to { viewOutbox(p) }
+        entries += getString(R.string.outbox_export_text) to {
+            if (isCurrentOutboxAccount(p)) pendingExport.offer(PendingMail.OUTBOX, p.accountId, p.id,
+                p.updatedMillis, allowNormal = true) else outboxChanged()
         }
-        val problem = routeProblem(p.smtpRoute, current, p.tooLarge)
-        val dialog = AlertDialog.Builder(this).setTitle(pendingLabel(p))
         when {
-            p.attempts == OutboxState.UNCERTAIN -> dialog
-                .setMessage(R.string.outbox_uncertain_explanation)
-                .setPositiveButton(R.string.outbox_remove_record) { _, _ -> confirmOutboxRemove(id, true) }
-            !OutboxState.unsent(p.attempts) -> dialog.setMessage(outboxState(p.attempts, p.lastError))
-            problem != null -> dialog.setMessage(problem)
-                .setPositiveButton(R.string.outbox_edit) { _, _ -> outboxEdit(id) }
-                .setNeutralButton(R.string.outbox_delete) { _, _ -> confirmOutboxRemove(id, false) }
-            else -> dialog.setItems(
-                arrayOf(getString(R.string.outbox_send_now), getString(R.string.outbox_edit), getString(R.string.outbox_delete))
-            ) { _, w ->
-                when (w) {
-                    0 -> sendOutboxNow(listOf(MailDb.PendingLabel(p.id, p.accountId, "", "", p.attempts,
-                        p.lastError, p.smtpRoute, p.tooLarge, p.updatedMillis)))
-                    1 -> outboxEdit(id)
-                    2 -> confirmOutboxRemove(id, false)
+            p.attempts == OutboxState.UNCERTAIN -> {
+                if (problem == null) entries += getString(R.string.outbox_retry_anyway) to { confirmUncertainRetry(p) }
+                entries += getString(R.string.outbox_remove_record) to { confirmOutboxRemove(p) }
+            }
+            p.attempts == OutboxState.MANUAL_RETRY -> {
+                entries += getString(R.string.outbox_cancel_manual_retry) to {
+                    if (!db.cancelUncertainRetry(p)) outboxChanged()
+                    else Toast.makeText(this, R.string.outbox_manual_retry_canceled, Toast.LENGTH_SHORT).show()
                 }
             }
+            !OutboxState.unsent(p.attempts) -> Unit
+            problem != null -> {
+                entries += getString(R.string.outbox_edit) to { outboxEdit(p) }
+                entries += getString(R.string.outbox_delete) to { confirmOutboxRemove(p) }
+            }
+            else -> {
+                entries += getString(R.string.outbox_send_now) to {
+                    sendOutboxNow(listOf(MailDb.PendingLabel(p.id, p.accountId, "", "", p.attempts,
+                        p.lastError, p.smtpRoute, p.tooLarge, p.updatedMillis)))
+                }
+                entries += getString(R.string.outbox_edit) to { outboxEdit(p) }
+                entries += getString(R.string.outbox_delete) to { confirmOutboxRemove(p) }
+            }
         }
-        dialog.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+        val state = outboxState(p.attempts, p.lastError, problem)
+        val status = if (p.attempts == OutboxState.UNCERTAIN && problem != null)
+            "$state\n${getString(problem)}" else state
+        AlertDialog.Builder(this).setTitle(pendingLabel(p) + "\n" + status)
+            .setItems(entries.map { it.first }.toTypedArray()) { _, w ->
+                if (isCurrentOutboxAccount(p)) entries[w].second() else outboxChanged()
+            }.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
-    private fun outboxEdit(id: Long) {
-        val draftId = runCatching { db.editOutbox(id) }.getOrNull()
+    private fun isCurrentOutboxAccount(p: MailDb.Pending) =
+        ::account.isInitialized && ::syncEntry.isInitialized && account.id == p.accountId &&
+            engine.isCurrent(syncEntry) && !isFinishing
+
+    private fun viewOutbox(expected: MailDb.Pending) {
+        val live = db.pending(PendingMail.OUTBOX, expected.id)
+        if (!isCurrentOutboxAccount(expected) || live == null || live.accountId != expected.accountId ||
+            live.updatedMillis != expected.updatedMillis || live.tooLarge) { outboxChanged(); return }
+        val content = buildString {
+            append(getString(R.string.outbox_view_to, live.to)).append('\n')
+            if (live.cc.isNotBlank()) append(getString(R.string.outbox_view_cc, live.cc)).append('\n')
+            append(getString(R.string.outbox_view_subject, live.subject)).append("\n\n")
+            append(live.body)
+            if (live.files.isNotEmpty()) {
+                append("\n\n").append(getString(R.string.outbox_view_attachments))
+                live.files.forEach { append('\n').append(it.name) }
+            }
+        }
+        val body = TextView(this).apply {
+            text = content
+            textSize = 15f
+            setPadding(12, 8, 12, 8)
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            addView(body)
+        }
+        val viewer = AlertDialog.Builder(this).setTitle(R.string.outbox_view).setView(scroll)
+            .setPositiveButton(R.string.outbox_copy_body) { _, _ ->
+                if (!isCurrentOutboxAccount(expected)) { outboxChanged(); return@setPositiveButton }
+                val copied = runCatching {
+                    val clipboard = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("D-Mail", live.body))
+                }.isSuccess
+                Toast.makeText(this, if (copied) R.string.outbox_body_copied else R.string.outbox_copy_failed,
+                    Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+        viewer.window?.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+        scroll.requestFocus()
+    }
+
+    private fun confirmUncertainRetry(expected: MailDb.Pending) {
+        val confirm = AlertDialog.Builder(this).setTitle(R.string.outbox_retry_anyway)
+            .setMessage(R.string.outbox_retry_anyway_confirm)
+            .setPositiveButton(R.string.outbox_retry_anyway) { _, _ ->
+                if (!isCurrentOutboxAccount(expected)) { outboxChanged(); return@setPositiveButton }
+                lifecycleScope.launch {
+                    val armed = withContext(Dispatchers.IO) {
+                        runCatching { PendingMail.retryUncertain(this@MessageListActivity, expected) }.getOrDefault(false)
+                    }
+                    if (!isCurrentOutboxAccount(expected)) return@launch
+                    if (!armed) { outboxChanged(); return@launch }
+                    Toast.makeText(this@MessageListActivity, R.string.outbox_manual_retry_waiting,
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+        // The explicitly destructive/duplicate-risk button is never the default.
+        confirm.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).apply {
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
+    }
+
+    private fun outboxEdit(expected: MailDb.Pending) {
+        if (!isCurrentOutboxAccount(expected)) { outboxChanged(); return }
+        val draftId = runCatching { db.editOutbox(expected.id, expected) }.getOrNull()
         if (draftId == null) outboxChanged()
         else {
-            PendingMail.mimeFile(this, id).delete()
+            PendingMail.mimeFile(this, expected.id).delete()
             openDraft(draftId)
         }
     }
 
-    private fun confirmOutboxRemove(id: Long, uncertain: Boolean) {
+    private fun confirmOutboxRemove(expected: MailDb.Pending) {
+        val uncertain = expected.attempts == OutboxState.UNCERTAIN
         AlertDialog.Builder(this)
             .setMessage(if (uncertain) R.string.outbox_remove_uncertain_confirm else R.string.outbox_delete_confirm)
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                val p = db.pending(PendingMail.OUTBOX, id)?.takeIf { it.accountId == account.id }
+                val p = db.pending(PendingMail.OUTBOX, expected.id)
                 val allowed = if (uncertain) p?.attempts == OutboxState.UNCERTAIN
                     else p != null && OutboxState.unsent(p.attempts)
-                if (p == null || p.tooLarge || !allowed || !db.removeOutbox(id, p.attempts)) outboxChanged()
+                if (!isCurrentOutboxAccount(expected) || p == null || p != expected || p.tooLarge || !allowed ||
+                    !db.removeOutbox(p.id, p.attempts, p.updatedMillis, p.accountId)) outboxChanged()
                 else {
-                    PendingMail.mimeFile(this, id).delete()
+                    PendingMail.mimeFile(this, p.id).delete()
                     runCatching { PendingMail.deleteFiles(this, p) }
                 }
             }

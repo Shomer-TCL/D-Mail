@@ -149,6 +149,16 @@ object PendingMail {
         return queued
     }
 
+    internal fun retryUncertain(ctx: Context, expected: MailDb.Pending): Boolean {
+        val account = AccountStore.get(ctx, expected.accountId) ?: return false
+        val armed = AccountRemoval.withCurrentAccount(ctx, account) {
+            MailDb.get(ctx).armUncertainRetry(expected, SmtpRoute.from(account))
+        } == true
+        if (!armed) return false
+        runCatching { scheduleOutboxItem(ctx, expected.id, now = true) }
+        return true
+    }
+
     fun scheduleOutboxItem(ctx: Context, id: Long, now: Boolean = false): androidx.work.Operation {
         val req = OneTimeWorkRequestBuilder<OutboxWorker>()
             .setConstraints(online)
@@ -373,6 +383,7 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
             AccountStore.get(ctx, p.accountId)
         } catch (_: AccountStore.Unavailable) { return Result.retry() }
         if (!OutboxState.ready(p.attempts)) return Result.success()
+        val manual = OutboxState.isManual(p.attempts)
         val claim = OutboxState.claim(p.attempts)
         val handoff = OutboxState.handoff(p.attempts)
         if (!db.compareOutbox(id, p.attempts, claim)) return Result.success()
@@ -384,14 +395,14 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
             else -> null
         }
         if (blocked != null) {
-            db.compareOutbox(id, claim, OutboxState.LIMIT, ctx.getString(blocked))
+            db.compareOutbox(id, claim, OutboxState.blocked(p.attempts), ctx.getString(blocked))
             return Result.success()
         }
         checkNotNull(account)
         val raw = try {
             PendingMail.stageMime(ctx, id, account, p)
         } catch (_: Exception) {
-            db.compareOutbox(id, claim, OutboxState.LIMIT, ctx.getString(R.string.outbox_error_content))
+            db.compareOutbox(id, claim, OutboxState.blocked(p.attempts), ctx.getString(R.string.outbox_error_content))
             return Result.success()
         }
         var started = false
@@ -405,14 +416,17 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
                 val changed = AccountStore.get(ctx, p.accountId)?.let {
                     !SmtpRoute.matches(p.smtpRoute, SmtpRoute.from(it))
                 } ?: true
-                db.compareOutbox(id, claim, if (changed) OutboxState.LIMIT else p.attempts,
-                    if (changed) ctx.getString(R.string.outbox_error_route_changed) else "")
-                return if (changed) Result.success() else Result.retry()
+                db.compareOutbox(id, claim, when {
+                    manual -> OutboxState.UNCERTAIN
+                    changed -> OutboxState.LIMIT
+                    else -> p.attempts
+                }, if (changed) ctx.getString(R.string.outbox_error_route_changed) else "")
+                return if (changed || manual) Result.success() else Result.retry()
             }
         } catch (error: Exception) {
             if (!started && error is AccountStore.Unavailable) {
-                db.compareOutbox(id, claim, p.attempts, p.lastError)
-                return Result.retry()
+                db.compareOutbox(id, claim, if (manual) OutboxState.UNCERTAIN else p.attempts, p.lastError)
+                return if (manual) Result.success() else Result.retry()
             }
             val rejection = if (started) SmtpService.rejection(error) else null
             if (started && rejection == null) {
@@ -427,7 +441,7 @@ class OutboxWorker(context: Context, params: WorkerParameters) : Worker(context,
                 rejection != null -> R.string.outbox_error_try_later
                 else -> R.string.outbox_error_connect
             }
-            val attempt = if (signIn || permanent) OutboxState.LIMIT else p.attempts + 1
+            val attempt = OutboxState.failed(p.attempts, signIn || permanent)
             db.compareOutbox(id, if (started) handoff else claim, attempt, ctx.getString(detail))
             return if (OutboxState.ready(attempt)) Result.retry() else Result.success()
         }

@@ -23,6 +23,26 @@ class OutboxStateTest {
         assertFalse(OutboxState.schedule(OutboxState.LIMIT))
     }
 
+    @Test fun manualRetryAuthorizesOnlyOneFurtherAttempt() {
+        val queued = OutboxState.MANUAL_RETRY
+        assertTrue(OutboxState.ready(queued))
+        assertTrue(OutboxState.schedule(queued))
+        assertFalse(OutboxState.unsent(queued))
+        assertEquals(OutboxState.MANUAL_CLAIM, OutboxState.claim(queued))
+        assertEquals(OutboxState.MANUAL_HANDOFF, OutboxState.handoff(queued))
+        assertTrue(OutboxState.handoffPhase(OutboxState.MANUAL_HANDOFF))
+        for (phase in listOf(OutboxState.MANUAL_CLAIM, OutboxState.MANUAL_HANDOFF)) {
+            assertTrue(OutboxState.schedule(phase))
+            assertEquals(OutboxState.UNCERTAIN, OutboxState.restore(phase))
+            assertFalse(OutboxState.ready(OutboxState.restore(phase)))
+            assertFalse(OutboxState.unsent(phase))
+        }
+        assertEquals(OutboxState.UNCERTAIN, OutboxState.blocked(queued))
+        assertEquals(OutboxState.UNCERTAIN, OutboxState.failed(queued, false))
+        assertEquals(OutboxState.UNCERTAIN, OutboxState.failed(queued, true))
+        assertFalse(OutboxState.schedule(OutboxState.UNCERTAIN))
+    }
+
     @Test fun onlyDefiniteSmtpNegativesCanBeRetried() {
         val address = InternetAddress("synthetic@example.invalid")
         assertEquals(451, SmtpService.rejection(SMTPSendFailedException(".", 451, "try later",

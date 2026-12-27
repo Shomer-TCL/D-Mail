@@ -67,13 +67,13 @@ internal class PendingMailExport(
         }
     }
 
-    fun offer(table: String, accountId: String, id: Long, revision: Long) {
-        AlertDialog.Builder(activity).setMessage(R.string.pending_export_explanation)
-            .setPositiveButton(R.string.pending_export_action) { _, _ -> prepare(table, accountId, id, revision) }
+    fun offer(table: String, accountId: String, id: Long, revision: Long, allowNormal: Boolean = false) {
+        AlertDialog.Builder(activity).setMessage(if (allowNormal) R.string.outbox_export_explanation else R.string.pending_export_explanation)
+            .setPositiveButton(R.string.pending_export_action) { _, _ -> prepare(table, accountId, id, revision, allowNormal) }
             .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
-    private fun prepare(table: String, accountId: String, id: Long, revision: Long) {
+    private fun prepare(table: String, accountId: String, id: Long, revision: Long, allowNormal: Boolean) {
         if (preparing || pickerSnapshot != null || currentAccount() != accountId) return
         preparing = true
         activity.lifecycleScope.launch {
@@ -89,7 +89,7 @@ internal class PendingMailExport(
                     temp = stage
                     val scope = coroutineContext
                     val complete = stage.outputStream().buffered().use {
-                        MailDb.get(app).writeLegacyMailText(table, accountId, id, revision, it) { scope.ensureActive() }
+                        MailDb.get(app).writeLegacyMailText(table, accountId, id, revision, it, allowNormal) { scope.ensureActive() }
                     }
                     check(complete)
                 }

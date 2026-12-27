@@ -54,6 +54,51 @@ class OutboxDatabaseTest {
         assertEquals("mail", db.pending("outbox", id)?.body)
     }
 
+    @Test fun explicitManualRetryPreservesPayloadAndRejectsStaleConsent() {
+        val account = MailAccount("account", "", "me@example.test", "unused",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        val route = SmtpRoute.from(account)
+        val original = sample().copy(body = "Long original text\n" + "body ".repeat(2400),
+            smtpRoute = route, files = listOf(MailDb.PendingFile("/synthetic/file", "original.txt", "text/plain")))
+        val id = db.enqueueOutbox(original, null).id
+        assertTrue(db.compareOutbox(id, 0, OutboxState.UNCERTAIN))
+        val before = checkNotNull(db.pending("outbox", id))
+        assertFalse(db.armUncertainRetry(before, SmtpRoute.from(account.copy(smtpHost = "other.example.test"))))
+        assertTrue(db.armUncertainRetry(before, route))
+        val queued = checkNotNull(db.pending("outbox", id))
+        assertEquals(before.body, queued.body)
+        assertEquals(before.files, queued.files)
+        assertEquals(before.to, queued.to)
+        assertEquals(OutboxState.MANUAL_RETRY, queued.attempts)
+        assertTrue(queued.updatedMillis > before.updatedMillis)
+        assertFalse(db.armUncertainRetry(before, route))
+        assertFalse(db.cancelUncertainRetry(before))
+        assertNull(db.editOutbox(id))
+        assertFalse(db.removeOutbox(id, OutboxState.UNCERTAIN, before.updatedMillis, before.accountId))
+        assertEquals(listOf(id), db.schedulableOutbox(account.id, 10, null).map { it.id })
+        assertTrue(db.cancelUncertainRetry(queued))
+        assertFalse(db.cancelUncertainRetry(queued))
+        val canceled = checkNotNull(db.pending("outbox", id))
+        assertEquals(OutboxState.UNCERTAIN, canceled.attempts)
+        assertTrue(db.armUncertainRetry(canceled, route))
+        val requeued = checkNotNull(db.pending("outbox", id))
+        assertFalse(db.cancelUncertainRetry(queued))
+        assertTrue(db.compareOutbox(id, requeued.attempts, OutboxState.MANUAL_CLAIM))
+        assertTrue(db.compareOutbox(id, OutboxState.MANUAL_CLAIM, OutboxState.MANUAL_HANDOFF))
+        assertTrue(db.compareOutbox(id, OutboxState.MANUAL_HANDOFF, OutboxState.UNCERTAIN))
+        assertFalse(db.armUncertainRetry(before, route))
+        assertTrue(db.schedulableOutbox(account.id, 10, null).isEmpty())
+        val current = checkNotNull(db.pending("outbox", id))
+        val output = java.io.ByteArrayOutputStream()
+        assertTrue(db.writeLegacyMailText("outbox", account.id, id, current.updatedMillis, output, allowNormal = true))
+        assertTrue(output.toString("UTF-8").endsWith(before.body))
+        assertTrue(db.armUncertainRetry(current, route))
+        assertTrue(db.compareOutbox(id, OutboxState.MANUAL_RETRY, OutboxState.MANUAL_CLAIM))
+        assertTrue(db.compareOutbox(id, OutboxState.MANUAL_CLAIM, OutboxState.MANUAL_HANDOFF))
+        assertTrue(db.acceptOutbox(current, OutboxState.MANUAL_HANDOFF, account))
+        assertFalse(db.armUncertainRetry(current, route))
+    }
+
     @Test fun anotherEditorCannotQueueOrDeleteEvenAnIdenticalDraftThatWasResaved() {
         val id = db.savePending("drafts", sample())
         val before = checkNotNull(db.pending("drafts", id))
