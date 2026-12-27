@@ -3,6 +3,7 @@ package com.shomer.email
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -44,7 +45,30 @@ class StructuredSearchDeviceTest {
         repeat(80) { if (predicate()) return; Thread.sleep(150) }
         fail("Timed out: $label")
     }
-    private fun key(code: Int) { inst.sendKeyDownUpSync(code); inst.waitForIdleSync(); Thread.sleep(100) }
+    private fun key(code: Int) {
+        // Instrumentation.sendKeyDownUpSync builds two independent KeyEvents;
+        // sendKeySync can assign a different downTime to each. A real hardware
+        // release carries the original press's downTime. Keep the exact press
+        // identity so OkHold's production stale-release guard remains tested.
+        val down = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(down, down, KeyEvent.ACTION_DOWN, code, 0))
+        Thread.sleep(40)
+        inst.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0))
+        inst.waitForIdleSync()
+        Thread.sleep(100)
+    }
+    private fun orphanCenterRelease() {
+        val now = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0))
+        inst.waitForIdleSync()
+    }
+    private fun screenshot(name: String) {
+        val image = inst.uiAutomation.takeScreenshot() ?: return
+        try {
+            val dir = File(ctx.filesDir, "shots").apply { mkdirs() }
+            File(dir, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        } finally { image.recycle() }
+    }
     private fun views(root: View): Sequence<View> = sequence {
         yield(root)
         if (root is ViewGroup) for (i in 0 until root.childCount) yieldAll(views(root.getChildAt(i)))
@@ -157,9 +181,14 @@ class StructuredSearchDeviceTest {
                 ui { activity.findViewById<TextView>(R.id.structuredStatus).text.toString()
                     .contains(ctx.getString(R.string.structured_partial_fmt, 2, 2)) }
             }
-            ui { activity.findViewById<Button>(R.id.structuredSelect).performClick() }
+            assertTrue(ui { activity.findViewById<Button>(R.id.structuredSelect).performClick() })
+            waitFor("Select mode's native controls and settled adapter") {
+                ui { activity.hasWindowFocus() && !list.hasPendingAdapterUpdates() &&
+                    activity.findViewById<Button>(R.id.structuredSelect).text.toString() == ctx.getString(R.string.search_bulk_done) &&
+                    list.findViewHolderForAdapterPosition(0)?.itemView?.findViewById<CheckBox>(R.id.structuredRowCheck)?.visibility == View.VISIBLE }
+            }
             fun checked(position: Int): Boolean {
-                ui { list.scrollToPosition(position) }
+                if (ui { list.findViewHolderForAdapterPosition(position) == null }) ui { list.scrollToPosition(position) }
                 waitFor("native checkbox row $position") { ui { list.findViewHolderForAdapterPosition(position) != null } }
                 return ui {
                     val check = list.findViewHolderForAdapterPosition(position)!!.itemView.findViewById<CheckBox>(R.id.structuredRowCheck)
@@ -170,11 +199,35 @@ class StructuredSearchDeviceTest {
                 ui { list.scrollToPosition(position) }
                 waitFor("row $position laid out") { ui { list.findViewHolderForAdapterPosition(position) != null } }
                 ui { list.findViewHolderForAdapterPosition(position)!!.itemView.requestFocus() }
-                waitFor("row $position owns keypad focus") { ui { list.findViewHolderForAdapterPosition(position)?.itemView?.hasFocus() == true } }
+                waitFor("row $position owns exact native keypad focus") {
+                    ui {
+                        val holder = list.findViewHolderForAdapterPosition(position)
+                        holder != null && activity.hasWindowFocus() && activity.currentFocus === holder.itemView &&
+                            !list.hasPendingAdapterUpdates() && holder.bindingAdapterPosition == position &&
+                            holder.itemView.findViewById<CheckBox>(R.id.structuredRowCheck).isShown
+                    }
+                }
                 key(KeyEvent.KEYCODE_DPAD_CENTER)
             }
+            ui { list.findViewHolderForAdapterPosition(0)!!.itemView.requestFocus() }
+            waitFor("first selectable row owns focus") { ui {
+                activity.currentFocus === list.findViewHolderForAdapterPosition(0)?.itemView &&
+                    activity.hasWindowFocus() && !list.hasPendingAdapterUpdates()
+            } }
+            orphanCenterRelease()
+            assertFalse("An orphan release cannot toggle a row", checked(0))
             focusedCenter(0)
-            waitFor("first exact origin checked") { checked(0) }
+            try { waitFor("first exact origin checked") { checked(0) } }
+            catch (failure: AssertionError) {
+                val diagnostic = ui {
+                    val h = list.findViewHolderForAdapterPosition(0)
+                    "window=${activity.hasWindowFocus()}, focus=${activity.currentFocus?.javaClass?.simpleName}, " +
+                        "rowFocus=${h?.itemView?.hasFocus()}, pending=${list.hasPendingAdapterUpdates()}, " +
+                        "checkbox=${h?.itemView?.findViewById<CheckBox>(R.id.structuredRowCheck)?.isChecked}, " +
+                        "status=${activity.findViewById<TextView>(R.id.structuredStatus).text}"
+                }
+                throw AssertionError("Physical Center failed: $diagnostic", failure)
+            }
             assertFalse("same UID in another folder/account is not selected", checked(1))
             focusedCenter(1)
             waitFor("both exact origins checked") { checked(1) }
@@ -243,6 +296,9 @@ class StructuredSearchDeviceTest {
             key(KeyEvent.KEYCODE_BACK)
             waitFor("Back returns to unchanged originating Inbox") { ui { inbox.hasWindowFocus() &&
                 inbox.findViewById<TextView>(R.id.listTitle).text.toString() == inboxTitle } }
+        } catch (failure: Throwable) {
+            runCatching { screenshot("structured-bulk-failure") }
+            throw failure
         } finally {
             inst.removeMonitor(monitor)
             ui { search?.finish(); inbox.finish() }

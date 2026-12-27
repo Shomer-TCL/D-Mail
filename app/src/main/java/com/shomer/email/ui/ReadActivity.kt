@@ -1174,6 +1174,10 @@ class ReadActivity : SoftKeyActivity() {
             event.keyCode in setOf(android.view.KeyEvent.KEYCODE_BACK, android.view.KeyEvent.KEYCODE_DPAD_UP,
                 android.view.KeyEvent.KEYCODE_DPAD_DOWN, android.view.KeyEvent.KEYCODE_DPAD_LEFT,
                 android.view.KeyEvent.KEYCODE_DPAD_RIGHT)) cancelCompose()
+        // The focused reader body owns vertical reading and complete OK presses.
+        // Route before Window/WebView dispatch: Chromium can otherwise consume or
+        // reroute the release independently of the native Down event.
+        if (::web.isInitialized && web.handleReaderKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 

@@ -27,6 +27,8 @@ import com.shomer.email.R
 import com.shomer.email.db.MailDb
 import com.shomer.email.db.SearchCacheCursor
 import com.shomer.email.dpad.stepRow
+import com.shomer.email.dpad.OkHold
+import com.shomer.email.dpad.isOk
 import com.shomer.email.mail.*
 import com.shomer.email.notify.Notifier
 import com.shomer.email.security.AccountStore
@@ -74,6 +76,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
     private var lastControlsMode: Boolean? = null
     private var selectionKind = SelectionKind.INDIVIDUAL
     private var selectionRevision = 0L
+    private val selectionHold = OkHold()
+    private var selectionKeyDown = false
     private var bulkBusy = false
     private var bulkJob: Job? = null
     private var bulkStop: AtomicBoolean? = null
@@ -136,7 +140,28 @@ class StructuredSearchActivity : SoftKeyActivity() {
                 ?.let { holder.itemId }
         }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN) ++navigation
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            ++navigation
+            if (!isOk(event.keyCode)) {
+                cancelOkActivation()
+                selectionHold.reset()
+            }
+        }
+        if (::list.isInitialized && selecting && isOk(event.keyCode)) {
+            // A checkbox or other descendant can own native input focus; the
+            // selectable object is always the exact bound RecyclerView row.
+            val holder = list.findFocus()?.let(list::findContainingViewHolder) as? ResultsAdapter.Holder
+            if (holder != null || selectionKeyDown) {
+                val row = holder?.let { adapter.rowAt(it.bindingAdapterPosition) }
+                val allowed = !bulkBusy && !mutating && holder != null && row != null &&
+                    holder.bound == row.origin && holder.itemId != RecyclerView.NO_ID &&
+                    !list.hasPendingAdapterUpdates() && holder.itemView.isAttachedToWindow
+                if (event.action == KeyEvent.ACTION_DOWN) selectionKeyDown = true
+                selectionHold.handle(event, holder?.itemView, holder?.itemId, allowed)
+                if (event.action == KeyEvent.ACTION_UP) selectionKeyDown = false
+                return true // an orphan/recycled release must not activate a different row or button
+            }
+        }
         val stamp = navigation
         if (::list.isInitialized && list.stepRow(event) { stamp == navigation }) return true
         return super.dispatchKeyEvent(event)
@@ -159,7 +184,14 @@ class StructuredSearchActivity : SoftKeyActivity() {
         loadMore = findViewById(R.id.structuredMore)
         list = findViewById(R.id.structuredResults)
         list.layoutManager = LinearLayoutManager(this)
-        list.viewTreeObserver.addOnGlobalFocusChangeListener { _, _ -> cancelOkActivation() }
+        list.viewTreeObserver.addOnGlobalFocusChangeListener { before, after ->
+            if (before !== after) {
+                cancelOkActivation()
+                val old = before?.let(list::findContainingViewHolder)
+                val fresh = after?.let(list::findContainingViewHolder)
+                if (old !== fresh) selectionHold.reset()
+            }
+        }
         adapter = ResultsAdapter()
         list.adapter = adapter
         edit.setOnClickListener { if (selecting) bulkMenu() else editSearch() }
@@ -629,6 +661,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
         selectionKind = SelectionKind.INDIVIDUAL
         ++selectionRevision
         cancelOkActivation()
+        selectionHold.reset()
+        selectionKeyDown = false
         updateSelectionControls()
     }
     private fun toggleSelectMode() {
@@ -1129,6 +1163,17 @@ class StructuredSearchActivity : SoftKeyActivity() {
         if (::db.isInitialized) (readerOrigin ?: requestedFocus)?.let(::reconcile)
     }
 
+    override fun onPause() {
+        selectionHold.reset()
+        selectionKeyDown = false
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) selectionHold.reset()
+    }
+
     override fun onBackPressed() {
         if (bulkBusy) { bulkStop?.set(true); return }
         if (selecting) { resetSelection(false); current?.let(::render); return }
@@ -1156,6 +1201,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
         private var rows = emptyList<ResultRow>()
         private var selectionMode = false
         private var checkedRows = emptySet<SearchOrigin>()
+        private val selectionPayload = Any()
         private val ids = mutableMapOf<SearchOrigin, Long>()
         private var nextId = 0L
         init { setHasStableIds(true) }
@@ -1163,8 +1209,20 @@ class StructuredSearchActivity : SoftKeyActivity() {
         fun positionOf(origin: SearchOrigin) = rows.indexOfFirst { it.origin == origin }
         fun submit(next: List<ResultRow>, mode: Boolean = false, checked: Set<SearchOrigin> = emptySet()): Boolean {
             val visibleChecked = if (mode) next.mapNotNull { it.origin.takeIf(checked::contains) }.toSet() else emptySet()
-            if (rows == next && selectionMode == mode && checkedRows == visibleChecked) return false
+            if (rows == next && selectionMode == mode) {
+                if (checkedRows != visibleChecked) {
+                    val toggled = (checkedRows - visibleChecked) + (visibleChecked - checkedRows)
+                    checkedRows = visibleChecked
+                    // Update only the checkbox/state description. A row selection
+                    // must not recreate/re-focus the whole list during a key release.
+                    rows.forEachIndexed { index, row ->
+                        if (row.origin in toggled) notifyItemChanged(index, selectionPayload)
+                    }
+                }
+                return false
+            }
             cancelOkActivation()
+            selectionHold.reset()
             rows = next
             selectionMode = mode
             checkedRows = visibleChecked
@@ -1183,11 +1241,25 @@ class StructuredSearchActivity : SoftKeyActivity() {
         }
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder =
             Holder(layoutInflater.inflate(R.layout.item_structured_search, parent, false))
+        override fun onBindViewHolder(holder: Holder, position: Int, payloads: MutableList<Any>) {
+            val row = rowAt(position)
+            if (row != null && holder.bound == row.origin && payloads.isNotEmpty() &&
+                payloads.all { it === selectionPayload }) bindSelection(holder, row)
+            else onBindViewHolder(holder, position)
+        }
+        private fun bindSelection(holder: Holder, row: ResultRow) {
+            holder.check.isFocusable = false
+            holder.check.isFocusableInTouchMode = false
+            holder.check.isClickable = false
+            holder.check.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            holder.check.isChecked = row.origin in checkedRows
+            holder.itemView.contentDescription = listOfNotNull(
+                if (selectionMode) getString(if (holder.check.isChecked) R.string.search_bulk_checked else R.string.search_bulk_unchecked) else null,
+                holder.who.text, holder.subject.text, holder.origin.text).joinToString(". ")
+        }
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val row = rows[position]
             holder.bound = row.origin
-            holder.check.visibility = if (selectionMode) View.VISIBLE else View.GONE
-            holder.check.isChecked = row.origin in checkedRows
             val msg = row.message
             holder.who.text = (if (msg.seen) "" else "● ") + msg.fromName.ifBlank { msg.fromEmail } + if (msg.flagged) " ★" else ""
             holder.subject.text = msg.subject + if (msg.attachmentState == AttachmentState.PRESENT)
@@ -1196,9 +1268,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
                 if (row.verified) "" else getString(R.string.structured_cached_suffix)) + " · " +
                 MessageDateLabel.inbox(msg.dateMillis, System.currentTimeMillis(),
                     use24Hour = { android.text.format.DateFormat.is24HourFormat(this@StructuredSearchActivity) })
-            holder.itemView.contentDescription = listOfNotNull(
-                if (selectionMode) getString(if (holder.check.isChecked) R.string.search_bulk_checked else R.string.search_bulk_unchecked) else null,
-                holder.who.text, holder.subject.text, holder.origin.text).joinToString(". ")
+            bindSelection(holder, row)
             fun boundRow() = rowAt(holder.bindingAdapterPosition)?.takeIf { it.origin == holder.bound }
             holder.itemView.setOnClickListener { boundRow()?.let { if (selecting) toggleRow(it) else open(it) } }
             holder.itemView.setOnLongClickListener { boundRow()?.let { if (selecting) bulkMenu() else actions(it) }; true }

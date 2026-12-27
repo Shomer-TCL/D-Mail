@@ -63,8 +63,14 @@ class SafeWebView @JvmOverloads constructor(
     /** Vertical keypad movement reads the page, rather than Chromium's spatial
      * link focus navigation (which can jump between very tall side-by-side links).
      * At the top, Up still permits normal movement to the reader controls. */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!hasFocus() || !hasWindowFocus()) return super.dispatchKeyEvent(event)
+    // ReadActivity routes these keys here before Chromium or the framework can
+    // consume either half of a physical press. The fallback is useful if this
+    // local reader view is ever embedded elsewhere.
+    internal fun handleReaderKey(event: KeyEvent): Boolean {
+        if (!hasFocus() || !hasWindowFocus()) {
+            centerPress = null
+            return false
+        }
         val code = event.keyCode
         if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
             centerPress = null
@@ -89,7 +95,7 @@ class SafeWebView @JvmOverloads constructor(
             return true
         }
         if (code in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)) {
-            if (actions.isEmpty() && centerPress == null) return super.dispatchKeyEvent(event)
+            if (actions.isEmpty() && centerPress == null) return false
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 centerPress = CenterPress(code, event.deviceId, event.downTime, actions)
             } else if (event.action == KeyEvent.ACTION_UP) {
@@ -109,8 +115,11 @@ class SafeWebView @JvmOverloads constructor(
         }
         // A different key invalidates an unfinished physical OK press.
         if (event.action == KeyEvent.ACTION_DOWN) centerPress = null
-        return super.dispatchKeyEvent(event)
+        return false
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        handleReaderKey(event) || super.dispatchKeyEvent(event)
 
     internal fun currentPageActions(): List<PageAction> =
         actions.map { (id, action) -> PageAction(id, action, actionLabels[id]) }

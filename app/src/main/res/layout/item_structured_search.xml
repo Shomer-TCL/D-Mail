@@ -2,7 +2,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical"
     android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="5dp" android:paddingBottom="5dp"
-    android:focusable="true" android:clickable="true" android:longClickable="true" android:background="@drawable/card_bg">
+    android:descendantFocusability="blocksDescendants" android:focusable="true" android:clickable="true" android:longClickable="true" android:background="@drawable/card_bg">
     <CheckBox android:id="@+id/structuredRowCheck" android:layout_width="wrap_content"
         android:layout_height="wrap_content" android:visibility="gone" android:focusable="false"
         android:clickable="false" android:importantForAccessibility="no" />

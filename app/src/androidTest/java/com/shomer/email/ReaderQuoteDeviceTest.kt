@@ -5,6 +5,9 @@ import android.graphics.Bitmap
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import android.view.KeyEvent
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -36,7 +39,13 @@ class ReaderQuoteDeviceTest {
         inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text).orEmpty()
 
     private fun key(code: Int) {
-        inst.sendKeyDownUpSync(code)
+        // sendKeyDownUpSync may construct each event separately, giving them
+        // different downTime values. Inject a real matching physical press pair.
+        val downTime = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(downTime, downTime, KeyEvent.ACTION_DOWN, code, 0, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+        inst.sendKeySync(KeyEvent(downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
         inst.waitForIdleSync()
         // WebView's compositor may finish a direction-key scroll after the UI queue is idle.
         Thread.sleep(100)

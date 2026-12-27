@@ -3,6 +3,9 @@ package com.shomer.email
 import android.content.Intent
 import android.graphics.Bitmap
 import android.view.KeyEvent
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -34,7 +37,13 @@ class ReaderMarkup018DeviceTest {
     }
 
     private fun key(code: Int) {
-        inst.sendKeyDownUpSync(code)
+        // sendKeyDownUpSync may construct each event separately, giving them
+        // different downTime values. Inject a real matching physical press pair.
+        val downTime = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(downTime, downTime, KeyEvent.ACTION_DOWN, code, 0, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+        inst.sendKeySync(KeyEvent(downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
         inst.waitForIdleSync()
         Thread.sleep(100)
     }
@@ -142,8 +151,15 @@ class ReaderMarkup018DeviceTest {
             fun selectAction(index: Int) {
                 focusBody()
                 key(KeyEvent.KEYCODE_DPAD_CENTER)
-                waitFor("native deliberate link/image chooser") {
-                    sees(ctx.getString(R.string.read_key_actions)) &&
+                // Capture the exact window even if accessibility doesn't expose
+                // the title at 240x320. Native ListView input focus is the same
+                // independent signal used by the existing real Actions menu test.
+                shot("chooser-open-${index}")
+                waitFor("native deliberate link/image chooser; focused " +
+                    inst.uiAutomation.rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.className) {
+                    var readerHasWindow = false
+                    inst.runOnMainSync { readerHasWindow = activity.hasWindowFocus() }
+                    !readerHasWindow &&
                         inst.uiAutomation.rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                             ?.className?.toString() == "android.widget.ListView"
                 }
