@@ -97,6 +97,9 @@ class ComposeActivity : SoftKeyActivity() {
     private var changingQuoteEditor = false
     private var headerExpanded = true
     private var restoreFocusGeneration = 0L
+    // Framework can clear window focus when pausing or recreating. Retain the
+    // most recent actual focused editor control rather than resetting to default.
+    private var lastEditorFocusId = View.NO_ID
     private var quoteEditDirty = false
     private var initialized = false
     internal val composerReady get() = initialized
@@ -534,8 +537,10 @@ class ComposeActivity : SoftKeyActivity() {
         }
 
         window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
+            if (new != null && new.id != View.NO_ID && new.isShown) lastEditorFocusId = new.id
             if (old !== new) cancelContactLookup()
         }
+        currentFocus?.takeIf { it.id != View.NO_ID && it.isShown }?.let { lastEditorFocusId = it.id }
         findViewById<Button>(R.id.contactsToButton).setOnClickListener {
             pickContact(to, getString(R.string.contacts_add_to))
         }
@@ -745,6 +750,7 @@ class ComposeActivity : SoftKeyActivity() {
 
     override fun onPause() {
         ++restoreFocusGeneration
+        currentFocus?.takeIf { it.id != View.NO_ID && it.isShown }?.let { lastEditorFocusId = it.id }
         cancelContactLookup()
         contactDialog?.dismiss()
         contactDialog = null
@@ -791,7 +797,7 @@ class ComposeActivity : SoftKeyActivity() {
                 writeRecovery(strict = true, force = true)
             }
             putComposeRecoveryState(outState, recoveryId, resumeCheckpoint, needsRecovery)
-            outState.putInt("focus", currentFocus?.id ?: View.NO_ID)
+            outState.putInt("focus", currentFocus?.id?.takeUnless { it == View.NO_ID } ?: lastEditorFocusId)
             outState.putBoolean("replyQuoteEditing", editingQuote)
             outState.putBoolean("composeHeaderExpanded", headerExpanded)
             outState.putInt("replyQuotePage", quotePage)
@@ -824,7 +830,7 @@ class ComposeActivity : SoftKeyActivity() {
         if (id == View.NO_ID) return
         val target = findViewById<View>(id) ?: return
         if (target.visibility != View.VISIBLE || !target.isEnabled) return
-        target.requestFocus()
+        if (target.requestFocus()) lastEditorFocusId = id
         val generation = ++restoreFocusGeneration
         // Async content replacement can receive framework default focus during
         // its first traversal, after the first request. Reassert once on the

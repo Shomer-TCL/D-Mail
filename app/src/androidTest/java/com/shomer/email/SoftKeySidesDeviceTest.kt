@@ -520,7 +520,49 @@ class SoftKeySidesDeviceTest {
             body.setSelection(0)
         }
         shot("8-reply")
-        inst.runOnMainSync { reply.finish() }
+        // Real Android traversal, rather than only a simulated ViewRoot:
+        // prove the old screen's focused subject and both carets survive
+        // replacing the async composer content on the 240x320 device.
+        val sampleBody = "Draft focus check"
+        inst.runOnMainSync {
+            reply.findViewById<View>(R.id.replyRecipientSummary).performClick()
+            val body = reply.findViewById<EditText>(R.id.composeBody)
+            body.setText(sampleBody)
+            body.setSelection(4)
+        }
+        inst.waitForIdleSync()
+        inst.runOnMainSync {
+            val subject = reply.findViewById<EditText>(R.id.composeSubject)
+            assertTrue("Expanded recipient header remains visible", subject.isShown)
+            assertTrue(subject.requestFocus())
+            subject.setSelection(2)
+        }
+        waitFor("Subject and carets in the actual visible reply") {
+            var ready = false
+            inst.runOnMainSync {
+                val subject = reply.findViewById<EditText>(R.id.composeSubject)
+                val body = reply.findViewById<EditText>(R.id.composeBody)
+                ready = reply.hasWindowFocus() && reply.currentFocus === subject &&
+                    subject.selectionStart == 2 && body.selectionStart == 4
+            }
+            ready
+        }
+        inst.runOnMainSync { reply.recreate() }
+        waitFor("Restored reply on the new Android window") {
+            val current = resumed() as? ComposeActivity
+            var ready = false
+            inst.runOnMainSync {
+                if (current != null && current !== reply && current.composerReady) {
+                    val subject = current.findViewById<EditText>(R.id.composeSubject)
+                    val body = current.findViewById<EditText>(R.id.composeBody)
+                    ready = current.hasWindowFocus() && current.currentFocus === subject &&
+                        subject.selectionStart == 2 && body.selectionStart == 4 && body.text.toString() == sampleBody
+                }
+            }
+            ready
+        }
+        val restoredReply = on(ComposeActivity::class.java)
+        inst.runOnMainSync { restoredReply.finish() }
         on(ReadActivity::class.java)
 
         chooseReaderAction(read, R.string.action_reply_all)
