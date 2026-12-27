@@ -1,4 +1,4 @@
-name: D-Mail Max Debug review
+name: D-Mail Max Store trial review
 
 on:
   workflow_dispatch:
@@ -79,7 +79,7 @@ jobs:
       - name: Run this edition's privacy/unit suites and build debug and instrumentation APKs
         run: |
           python3 tools/ci/maven-retry.py --test-results "app/build/test-results/test${EDITION}DebugUnitTest" -- \
-            gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g -PmaxDebugTrial=true \
+            gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g -PmaxDebugTrial=true -PmaxStoreTrial=true \
             "-PmaxDebugTrialKeystore=$RUNNER_TEMP/dmail-max-debug.keystore" \
             ":app:test${EDITION}DebugUnitTest" ":app:assemble${EDITION}Debug" \
             ":app:assemble${EDITION}DebugAndroidTest"
@@ -107,7 +107,7 @@ jobs:
           badging = (report / "badging.txt").read_text()
           assert re.search(r"^package: name='" + re.escape(pkg) + r"'", badging, re.M)
           assert "application-label:'D-Mail Max Debug'" in badging
-          assert re.search(r"^application-debuggable", badging, re.M)
+          assert not re.search(r"^application-debuggable", badging, re.M), "Store trial must not be debuggable"
           assert "versionName='0.2.0-debug'" in badging and "versionCode='14'" in badging
           manifest = (report / "manifest.txt").read_text()
           authorities = re.findall(r'android:authorities[^=]*="([^"]+)"', manifest)
@@ -126,7 +126,7 @@ jobs:
               assert "Verified using v2 scheme (APK Signature Scheme v2): true" in sig, name
               digest = re.search(r"Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+)", sig).group(1).lower()
               assert digest == expected, (name, digest, expected)
-          print("Verified trial package, label, debuggable flag, provider namespace, instrumentation and runner debug certificate")
+          print("Verified trial package, label, non-debuggable flag, provider namespace, instrumentation and runner debug certificate")
           PYVERIFY
           sha256sum "${apks[0]}" > max-debug-review/apk-sha256.txt
       - name: Exercise this edition's setup validation and soft keys offline
@@ -135,7 +135,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dmail-max-debug-report-attempt-${{ github.run_attempt }}
+          name: dmail-max-store-trial-report-attempt-${{ github.run_attempt }}
           path: |
             shots/gefilte/
             max-debug-review/
@@ -145,6 +145,6 @@ jobs:
       - name: Archive verified Max Debug APK only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dmail-max-debug-apk
+          name: dmail-max-store-trial-apk
           path: app/build/outputs/apk/gefilte/debug/*.apk
           if-no-files-found: error

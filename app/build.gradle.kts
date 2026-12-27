@@ -6,6 +6,8 @@ plugins {
 // Explicit opt-in for the isolated Max UI review package; ordinary builds use
 // their original IDs. The trial never enables a production variant.
 val maxDebugTrial = providers.gradleProperty("maxDebugTrial").map { it == "true" }.orElse(false).get()
+val maxStoreTrial = providers.gradleProperty("maxStoreTrial").map { it == "true" }.orElse(false).get()
+require(!maxStoreTrial || maxDebugTrial) { "Store trial must use the isolated Max package" }
 
 android {
     namespace = "com.shomer.email"
@@ -76,6 +78,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // The approved temporary Store trial must never be debuggable
+            // when signed with the regular Shomer certificate.
+            if (maxStoreTrial) isDebuggable = false
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
