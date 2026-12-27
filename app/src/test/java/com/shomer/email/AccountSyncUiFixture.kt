@@ -11,6 +11,8 @@ import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.MailSyncCoordinator
 import com.shomer.email.mail.MailSyncEngine
 import com.shomer.email.ui.AccountsActivity
+import com.shomer.email.ui.MessageListActivity
+import com.shomer.email.ui.MessageAdapter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.fail
@@ -63,6 +65,25 @@ internal fun accountUiState(activity: AccountsActivity): String {
             val row = list.getChildAt(i)
             "${row.findViewById<TextView>(R.id.accountEmail)?.text}=${row.findViewById<TextView>(R.id.accountUnread)?.text}"
         }
+}
+
+/** Fail at the actual entry phase rather than spending the entire UI wait on a
+ * finished/stale screen; no exception messages or credentials are exposed. */
+internal fun awaitInboxBound(activity: MessageListActivity, reason: String) {
+    fun detail(): String =
+        "phaseFailure=${activity.entryLoadFailure}, finishing=${activity.isFinishing}, " +
+            "title=${activity.findViewById<TextView>(R.id.listTitle)?.text}, " +
+            "status=${activity.findViewById<TextView>(R.id.listStatus)?.text}, " +
+            "rows=${activity.findViewById<RecyclerView>(R.id.messageList)?.adapter?.itemCount}, " +
+            "compose=${activity.findViewById<View>(R.id.composeButton)?.isEnabled}"
+    awaitSyncUi(reason, ::detail) {
+        if (activity.isFinishing || activity.entryLoadFailure != null)
+            fail("$reason: ${detail()}")
+        activity.findViewById<RecyclerView>(R.id.messageList)?.adapter is MessageAdapter &&
+            listOf(R.id.composeButton, R.id.foldersButton, R.id.moreButton).all { id ->
+                activity.findViewById<View>(id)?.isEnabled == true
+            }
+    }
 }
 
 internal fun <T> syncFixtureIo(block: suspend () -> T): T = runBlocking(Dispatchers.IO) { block() }

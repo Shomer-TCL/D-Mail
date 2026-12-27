@@ -34,13 +34,17 @@ class InboxSearchRecoveryTest {
         Settings.setLastRefresh(ctx, id, folder)
         Settings.setThreaded(ctx, false)
         com.shomer.email.input.SoftKeys.setMode(ctx, "off")
-        AccountStore.save(ctx, MailAccount(id, "Fixture", "fixture@example.test", "fixture",
-            "imap.example.test", 993, true, "smtp.example.test", 465, true))
-        val db = MailDb.get(ctx)
-        for (uid in 1..latest) db.upsertEnvelope(id, folder, ImapService.Envelope(uid,
-            "Sender", "sender@example.test", if (uid == latest) "queryonly" else "Old mail",
-            uid, true, false, false, uidValidity = validity, mailboxObservation = 1L
-        ))
+        shadowOf(ctx.getSystemService(android.net.ConnectivityManager::class.java)).setDefaultNetworkActive(false)
+        syncFixtureIo {
+            AccountStore.save(ctx, MailAccount(id, "Fixture", "fixture@example.test", "fixture",
+                "127.0.0.1", 993, true, "127.0.0.1", 465, true))
+            val db = MailDb.get(ctx)
+            val observation = ImapService.observationBarrier()
+            for (uid in 1..latest) db.upsertEnvelope(id, folder, ImapService.Envelope(uid,
+                "Sender", "sender@example.test", if (uid == latest) "queryonly" else "Old mail",
+                uid, true, false, false, uidValidity = validity, mailboxObservation = observation
+            ))
+        }
         val saved = Bundle().apply {
             putString(MessageListActivity.EXTRA_FOLDER, folder)
             putString("savedAccount", id)
@@ -50,14 +54,14 @@ class InboxSearchRecoveryTest {
             putInt("searchReturnOffset", MessageListActivity.DISPLAY_WINDOW)
             putLong("searchReturnUid", 1L)
         }
+        val fixture = AccountSyncUiFixture(ctx)
         val controller = Robolectric.buildActivity(MessageListActivity::class.java,
             Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id))
-            .setup(saved)
+        controller.get().syncEngineOverride = fixture.engine
+        controller.setup(saved)
         try {
             val activity = controller.get()
-            awaitSyncUi("Restored inbox exact account did not bind") {
-                activity.findViewById<RecyclerView>(R.id.messageList)?.adapter is MessageAdapter
-            }
+            awaitInboxBound(activity, "Restored inbox exact account did not bind")
             val adapter = activity.findViewById<RecyclerView>(R.id.messageList).adapter as MessageAdapter
             awaitFirst(adapter, latest)
             @Suppress("DEPRECATION")
@@ -66,6 +70,7 @@ class InboxSearchRecoveryTest {
             assertEquals(1, adapter.itemCount)
         } finally {
             controller.pause().stop().destroy()
+            fixture.close()
         }
     }
 

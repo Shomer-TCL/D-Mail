@@ -70,7 +70,10 @@ class MessageListActivity : SoftKeyActivity() {
 
     private lateinit var account: MailAccount
     private lateinit var syncEntry: AccountDirectory.Entry
-    private val engine get() = MailSyncEngine.get(applicationContext)
+    internal var syncEngineOverride: MailSyncEngine? = null
+    private val engine get() = syncEngineOverride ?: MailSyncEngine.get(applicationContext)
+    internal var entryLoadFailure: String? = null
+        private set
     private var entryJob: Job? = null
     private var manualRefreshVisit: Long? = null
     private var forcedRefreshVisit: Long? = null
@@ -197,7 +200,9 @@ class MessageListActivity : SoftKeyActivity() {
                 }
                 throw ImapService.MailboxChanged()
             }.getOrElse {
-                if (!isFinishing) {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                entryLoadFailure = it.javaClass.simpleName
+                if (!isFinishing && !isDestroyed) {
                     Toast.makeText(this@MessageListActivity, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
                     finish()
                 }
@@ -205,6 +210,7 @@ class MessageListActivity : SoftKeyActivity() {
             }
             if (isFinishing || isDestroyed) return@launch
             if (loaded == null) {
+                entryLoadFailure = "MissingAccount"
                 if (hasExplicit) {
                     Toast.makeText(this@MessageListActivity, R.string.inbox_account_removed, Toast.LENGTH_LONG).show()
                     explicitAccount?.let { id -> launch(Dispatchers.IO) { runCatching { Notifier.cancelAccount(applicationContext, id) } } }
@@ -213,6 +219,7 @@ class MessageListActivity : SoftKeyActivity() {
                 return@launch
             }
             if (!engine.isCurrent(loaded.first)) {
+                entryLoadFailure = "StaleAccount"
                 Toast.makeText(this@MessageListActivity, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
                 finish()
                 return@launch

@@ -34,7 +34,7 @@ class ReaderPagingTest {
         for (uid in 11L..13L) {
             db.upsertEnvelope(account.id, "Archive", ImapService.Envelope(
                 uid, "Test", "sender@example.test", "Message $uid", 0L, true, false, false,
-                uidValidity = 55L, mailboxObservation = 1L
+                uidValidity = 55L, mailboxObservation = 1L, listUnsubscribe = ""
             ))
             db.saveBody(account.id, "Archive", uid, "Body $uid", null, 0, null, 55L)
         }
@@ -51,6 +51,7 @@ class ReaderPagingTest {
         val next = activity.findViewById<Button>(R.id.nextButton)
         val previous = activity.findViewById<Button>(R.id.prevButton)
         val subject = activity.findViewById<TextView>(R.id.readSubject)
+        awaitReaderSubject(activity, "Message 11")
 
         // Robolectric starts this fixture in touch mode. Give these two controls
         // the same focusability as the physical keypad puts them in.
@@ -58,9 +59,11 @@ class ReaderPagingTest {
         previous.isFocusableInTouchMode = true
         assertTrue(next.requestFocus())
         pressOk(next)
+        awaitReaderSubject(activity, "Message 12")
         assertEquals("Message 12", subject.text.toString())
         assertTrue(next.isFocused)
         pressOk(next)
+        awaitReaderSubject(activity, "Message 13")
         assertEquals("Message 13", subject.text.toString())
         assertTrue(next.isFocused)
         pressOk(next)
@@ -69,6 +72,7 @@ class ReaderPagingTest {
 
         assertTrue(previous.requestFocus())
         pressOk(previous)
+        awaitReaderSubject(activity, "Message 12")
         assertEquals("Message 12", subject.text.toString())
         assertTrue(previous.isFocused)
         activity.onBackPressed()
@@ -83,12 +87,15 @@ class ReaderPagingTest {
     @Test fun recreationKeepsThePagedMessageAndItsReturnIdentity() {
         val controller = Robolectric.buildActivity(ReadActivity::class.java, readerIntent()).setup()
         val activity = controller.get()
+        awaitReaderSubject(activity, "Message 11")
         val next = activity.findViewById<Button>(R.id.nextButton)
         next.isFocusableInTouchMode = true
         assertTrue(next.requestFocus())
         pressOk(next)
+        // Recreate immediately, while the newly selected message may still be loading.
         controller.recreate()
         val recreated = controller.get()
+        awaitReaderSubject(recreated, "Message 12")
         assertEquals("Message 12", recreated.findViewById<TextView>(R.id.readSubject).text.toString())
         assertEquals(12L, shadowOf(recreated).resultIntent.getLongExtra(ReadActivity.EXTRA_RESULT_UID, -1L))
     }

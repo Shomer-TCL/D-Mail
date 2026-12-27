@@ -43,21 +43,26 @@ class ReaderUnsubscribeTest {
             .putExtra(ReadActivity.EXTRA_FOLDER, "INBOX")
             .putExtra(ReadActivity.EXTRA_UID_VALIDITY, 7L)
             .putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(1L, 2L, 3L))
-        val controller = Robolectric.buildActivity(ReadActivity::class.java, intent).setup()
+        val controller = Robolectric.buildActivity(ReadActivity::class.java, intent)
+            .setup().windowFocusChanged(true)
         val activity = controller.get()
         val label = activity.getString(R.string.action_unsubscribe)
-        fun menu(): AlertDialog {
+        fun menu(subject: String): AlertDialog {
+            awaitReaderSubject(activity, subject)
+            // The previous dialog has relinquished the simulated keypad window.
+            controller.windowFocusChanged(true)
+            val prior = ShadowDialog.getLatestDialog()
             activity.findViewById<Button>(R.id.deleteButton).performClick()
-            return ShadowDialog.getLatestDialog() as AlertDialog
+            return awaitNewReaderMenu(prior)
         }
         fun position(dialog: AlertDialog) = (0 until dialog.listView.adapter.count)
             .firstOrNull { dialog.listView.adapter.getItem(it) == label }
         try {
-            val webOnly = menu()
+            val webOnly = menu("Fixture 1")
             assertNull(position(webOnly))
             webOnly.dismiss()
             activity.findViewById<Button>(R.id.nextButton).performClick()
-            val supported = menu()
+            val supported = menu("Fixture 2")
             val item = checkNotNull(position(supported))
             assertTrue(supported.listView.performItemClick(null, item, supported.listView.adapter.getItemId(item)))
             val confirm = ShadowDialog.getLatestDialog() as AlertDialog
@@ -70,7 +75,7 @@ class ReaderUnsubscribeTest {
             confirm.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
             assertEquals(0, db.unsentCounts(account.id).second)
             activity.findViewById<Button>(R.id.nextButton).performClick()
-            val hidden = menu()
+            val hidden = menu("Fixture 3")
             assertNull(position(hidden))
             hidden.dismiss()
         } finally {

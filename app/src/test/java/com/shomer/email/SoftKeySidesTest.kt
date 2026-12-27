@@ -60,8 +60,8 @@ class SoftKeySidesTest {
         Settings.setAutoRefreshMinutes(ctx, -1)
         SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
         SoftKeys.setMode(ctx, "custom")
-        AccountStore.save(ctx, MailAccount(id, "Test", "me@example.test", "x",
-            "127.0.0.1", 993, true, "127.0.0.1", 465, true))
+        syncFixtureIo { AccountStore.save(ctx, MailAccount(id, "Test", "me@example.test", "x",
+            "127.0.0.1", 993, true, "127.0.0.1", 465, true)) }
         Settings.setLastRefresh(ctx, id, "INBOX")
     }
 
@@ -73,6 +73,10 @@ class SoftKeySidesTest {
             val fixture = AccountSyncUiFixture(ctx)
             accountFixtures.add(fixture)
             initial.syncEngineOverride = fixture.engine
+        } else if (initial is MessageListActivity) {
+            val fixture = AccountSyncUiFixture(ctx)
+            accountFixtures.add(fixture)
+            initial.syncEngineOverride = fixture.engine
         }
         val activity = controller.setup().get()
         if (activity is AccountsActivity) {
@@ -80,9 +84,7 @@ class SoftKeySidesTest {
                 accountList(activity).adapter?.itemCount == 1 && accountRow(activity, "me@example.test") != null
             }
         } else if (activity is MessageListActivity) {
-            awaitSyncUi("Inbox action controls did not bind after async entry") {
-                activity.findViewById<View>(R.id.composeButton)?.isEnabled == true
-            }
+            awaitInboxBound(activity, "Inbox action controls did not bind after async entry")
         }
         return activity
     }

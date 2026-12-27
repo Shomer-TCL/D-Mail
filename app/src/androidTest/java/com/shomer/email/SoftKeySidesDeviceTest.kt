@@ -376,9 +376,17 @@ class SoftKeySidesDeviceTest {
         )))
         val accounts = open(AccountsActivity::class.java)
         try {
+            val position = AccountStore.list(ctx).indexOfFirst { it.id == fixture.id }
+            assertTrue(position >= 0)
+            waitFor("account roster bound before scrolling to the offline fixture") {
+                var ready = false
+                inst.runOnMainSync {
+                    ready = (accounts.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.accountList)
+                        .adapter?.itemCount ?: 0) > position
+                }
+                ready
+            }
             inst.runOnMainSync {
-                val position = AccountStore.list(ctx).indexOfFirst { it.id == fixture.id }
-                assertTrue(position >= 0)
                 accounts.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.accountList)
                     .scrollToPosition(position)
             }
@@ -472,6 +480,14 @@ class SoftKeySidesDeviceTest {
             putExtra(ReadActivity.EXTRA_UID_VALIDITY, 7L)
             putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(11L))
             putExtra(ReadActivity.EXTRA_INDEX, 0)
+        }
+        waitFor("exact cached reader subject and ready reply") {
+            var ready = false
+            inst.runOnMainSync {
+                ready = read.findViewById<TextView>(R.id.readSubject).text.toString() == "Lunch on Sunday" &&
+                    read.findViewById<TextView>(R.id.softRightLabel).text.toString() == ctx.getString(R.string.read_reply)
+            }
+            ready
         }
         check(read, "6-read", R.string.select_actions, R.string.read_reply)
         left()

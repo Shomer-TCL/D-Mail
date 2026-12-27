@@ -15,7 +15,7 @@ class AccountMenuActionsTest {
         assertEquals(listOf(AccountMenuAction.MOVE_UP, AccountMenuAction.REFRESH, AccountMenuAction.EDIT, AccountMenuAction.REMOVE),
             accountMenuActions(rows, "last"))
         assertEquals(listOf(AccountMenuAction.REFRESH, AccountMenuAction.EDIT, AccountMenuAction.REMOVE), accountMenuActions(listOf("one"), "one"))
-        assertEquals(listOf(R.string.account_edit, R.string.account_remove),
+        assertEquals(listOf(R.string.list_refresh, R.string.account_edit, R.string.account_remove),
             accountMenuActions(listOf("one"), "one").map { it.label })
         assertTrue(accountMenuActions(rows, "old-id").isEmpty())
     }

@@ -16,6 +16,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.After
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -27,6 +28,12 @@ import org.robolectric.shadows.ShadowDialog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], qualifiers = "w240dp-h320dp-mdpi", application = TestDMailApp::class)
 class InboxRoundTwoTest {
+    private val fixtures = mutableListOf<AccountSyncUiFixture>()
+    private val controllers = mutableListOf<org.robolectric.android.controller.ActivityController<MessageListActivity>>()
+    @After fun closeFixtures() {
+        controllers.forEach { it.pause().stop().destroy() }
+        fixtures.forEach { it.close() }
+    }
     @Test fun holdingAConversationExposesOnlyExplicitlyScopedActions() {
         val activity = inbox("group-inbox")
         val list = activity.findViewById<RecyclerView>(R.id.messageList)
@@ -95,7 +102,7 @@ class InboxRoundTwoTest {
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         val list = checkNotNull(dialog.listView)
         val capturedAccount = checkNotNull(AccountStore.get(activity, id))
-        AccountStore.save(activity, capturedAccount.copy(displayName = "Replaced account snapshot"))
+        syncFixtureIo { AccountStore.save(activity.applicationContext, capturedAccount.copy(displayName = "Replaced account snapshot")) }
         assertTrue(list.performItemClick(list.adapter.getView(0, null, list), 0, list.adapter.getItemId(0)))
         assertEquals(before, title.text.toString())
     }
@@ -107,23 +114,26 @@ class InboxRoundTwoTest {
         Settings.setLastRefresh(ctx, id, "INBOX")
         Settings.setThreaded(ctx, true)
         com.shomer.email.input.SoftKeys.setMode(ctx, "off")
-        AccountStore.save(ctx, MailAccount(id, "Test", "$id@example.test", "x",
-            "imap.example.test", 993, true, "smtp.example.test", 465, true))
-        val db = MailDb.get(ctx)
-        for (uid in 1L..2L) db.upsertEnvelope(id, "INBOX", ImapService.Envelope(
-            uid, "Sender", "sender@example.test", "Report", uid, uid == 2L, false, false,
-            messageId = "<report-$uid@example.test>",
-            inReplyTo = if (uid == 2L && linkMessages) "<report-1@example.test>" else "",
-            uidValidity = 55L, mailboxObservation = 1L
-        ))
-        return Robolectric.buildActivity(MessageListActivity::class.java,
+        shadowOf(ctx.getSystemService(android.net.ConnectivityManager::class.java)).setDefaultNetworkActive(false)
+        syncFixtureIo {
+            AccountStore.save(ctx, MailAccount(id, "Test", "$id@example.test", "x",
+                "127.0.0.1", 993, true, "127.0.0.1", 465, true))
+            val db = MailDb.get(ctx)
+            val observation = ImapService.observationBarrier()
+            for (uid in 1L..2L) db.upsertEnvelope(id, "INBOX", ImapService.Envelope(
+                uid, "Sender", "sender@example.test", "Report", uid, uid == 2L, false, false,
+                messageId = "<report-$uid@example.test>",
+                inReplyTo = if (uid == 2L && linkMessages) "<report-1@example.test>" else "",
+                uidValidity = 55L, mailboxObservation = observation
+            ))
+        }
+        val fixture = AccountSyncUiFixture(ctx).also { fixtures.add(it) }
+        val controller = Robolectric.buildActivity(MessageListActivity::class.java,
             Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id))
-            .setup().get().also { activity ->
-                awaitSyncUi("Inbox exact route and toolbar did not bind") {
-                    activity.findViewById<Button>(R.id.foldersButton)?.isEnabled == true &&
-                        activity.findViewById<RecyclerView>(R.id.messageList)?.adapter != null
-                }
-            }
+        controllers.add(controller)
+        controller.get().syncEngineOverride = fixture.engine
+        controller.setup()
+        return controller.get().also { awaitInboxBound(it, "Inbox exact route and toolbar did not bind") }
     }
 
     private fun awaitRows(list: RecyclerView, expected: Int = 1) {

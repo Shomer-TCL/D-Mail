@@ -69,6 +69,7 @@ class ReaderDetailsTest {
     }
 
     private fun openActions(activity: ReadActivity): AlertDialog {
+        val prior = ShadowDialog.getLatestDialog()
         val actions = activity.findViewById<Button>(R.id.deleteButton)
         // Robolectric starts in touch mode; make the control focusable as it is on a keypad.
         actions.isFocusableInTouchMode = true
@@ -76,7 +77,7 @@ class ReaderDetailsTest {
         val time = SystemClock.uptimeMillis()
         actions.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0))
         actions.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0))
-        return ShadowDialog.getLatestDialog() as AlertDialog
+        return awaitNewReaderMenu(prior)
     }
 
     private fun choose(menu: AlertDialog, label: String) {
@@ -95,13 +96,17 @@ class ReaderDetailsTest {
         val db = MailDb.get(ctx)
         db.upsertEnvelope(id, "INBOX", ImapService.Envelope(1L, "Display name", from, "Subject",
             0L, true, false, false, uidValidity = 8L, mailboxObservation = 1L,
-            replyToAddresses = replyTo, originalToAddresses = to, originalCcAddresses = cc))
+            replyToAddresses = replyTo, originalToAddresses = to, originalCcAddresses = cc,
+            listUnsubscribe = ""))
         db.saveBody(id, "INBOX", 1L, "Cached body", null, 0, null, 8L)
         val intent = Intent(ctx, ReadActivity::class.java)
             .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, id)
             .putExtra(ReadActivity.EXTRA_FOLDER, "INBOX")
             .putExtra(ReadActivity.EXTRA_UID_VALIDITY, 8L)
             .putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(1L))
-        return Robolectric.buildActivity(ReadActivity::class.java, intent).setup().get()
+        val activity = Robolectric.buildActivity(ReadActivity::class.java, intent)
+            .setup().windowFocusChanged(true).get()
+        awaitReaderSubject(activity, "Subject")
+        return activity
     }
 }

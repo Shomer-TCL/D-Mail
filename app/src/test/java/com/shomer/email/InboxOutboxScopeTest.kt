@@ -16,6 +16,7 @@ import com.shomer.email.ui.MessageListActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.After
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -30,6 +31,8 @@ import org.robolectric.shadows.ShadowToast
 class InboxOutboxScopeTest {
     private val ctx get() = RuntimeEnvironment.getApplication()
     private val db get() = MailDb.get(ctx)
+    private val fixtures = mutableListOf<AccountSyncUiFixture>()
+    @After fun closeFixtures() { fixtures.forEach { it.close() } }
 
     @Test fun moreMenuAndSendAllOnlyApplyToTheOpenAccount() {
         val first = "outbox-scope-first"
@@ -93,16 +96,16 @@ class InboxOutboxScopeTest {
         shadowOf(cm).setDefaultNetworkActive(false)
         Settings.setAutoRefreshMinutes(ctx, -1)
         SoftKeys.setMode(ctx, "off")
-        for (id in listOf(first, second)) {
-            AccountStore.save(ctx, testAccount(id))
-            Settings.setLastRefresh(ctx, id, "INBOX")
+        syncFixtureIo {
+            for (id in listOf(first, second)) AccountStore.save(ctx, testAccount(id))
         }
+        for (id in listOf(first, second)) Settings.setLastRefresh(ctx, id, "INBOX")
+        val fixture = AccountSyncUiFixture(ctx).also { fixtures.add(it) }
         return Robolectric.buildActivity(MessageListActivity::class.java,
-            Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, first)).setup().also { c ->
-            awaitSyncUi("Inbox account route and toolbar did not bind") {
-                c.get().findViewById<Button>(R.id.moreButton)?.isEnabled == true &&
-                    c.get().findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.messageList)?.adapter != null
-            }
+            Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, first)).also { c ->
+            c.get().syncEngineOverride = fixture.engine
+            c.setup()
+            awaitInboxBound(c.get(), "Inbox account route and toolbar did not bind")
         }
     }
 }

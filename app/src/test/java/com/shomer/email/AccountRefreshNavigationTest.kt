@@ -129,7 +129,7 @@ class AccountRefreshNavigationTest {
                 blocked.count == 0L && accountLabel(a, slow.email) == checking(a, 617) &&
                     accountLabel(a, healthy.email) == liveLabel(a, 42)
             }
-            assertEquals(1, calls[healthy.id]?.get())
+            assertEquals("Healthy account must have exactly one initial transport call before Back visits; calls=$calls", 1, calls[healthy.id]?.get())
             repeat(3) {
                 enterAccount(a, healthy)
                 initial.pause().resume() // actual Accounts lifecycle after returning from its destination
@@ -333,7 +333,10 @@ class AccountRefreshNavigationTest {
                 assertEquals(1, calls.get())
                 fixture.elapsed.addAndGet(15_001L)
                 controller.pause().resume()
-                waitFor(a, "Automatic retry after elapsed cooldown must update the visible count") {
+                awaitSyncUi("Automatic retry after elapsed cooldown must update the visible count",
+                    { accountUiState(a) + "; transportCalls=" + calls.get() +
+                        "; checking=" + fixture.engine.cachedAccounts()?.rows?.singleOrNull()?.checking +
+                        "; failed=" + fixture.engine.cachedAccounts()?.rows?.singleOrNull()?.failed }) {
                     calls.get() == 2 && accountLabel(a, slow.email) == liveLabel(a, 42)
                 }
                 assertEquals(2, calls.get())

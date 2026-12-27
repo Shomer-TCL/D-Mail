@@ -29,7 +29,7 @@ import java.util.concurrent.ConcurrentHashMap
  * not the Activity that awaits it. */
 internal class MailSyncEngine(
     private val context: Context,
-    private val coordinator: MailSyncCoordinator = MailSyncCoordinator.application,
+    private val coordinator: MailSyncCoordinator = MailSyncCoordinator(),
     private val transport: Transport = RealTransport,
     private val wallNow: () -> Long = System::currentTimeMillis,
     private val elapsedNow: () -> Long = SystemClock::elapsedRealtime
@@ -96,11 +96,14 @@ internal class MailSyncEngine(
         MailSyncCoordinator.Identity(entry.account.id, entry.revision)
 
     suspend fun loadRoster(): AccountDirectory.Roster {
-        val roster = directory.load()
-        check(coordinator.replaceRoster(roster.storeRevision, roster.entries.map(::identity))) {
-            "Account roster changed"
+        repeat(4) {
+            val roster = directory.load()
+            // An overlapping account edit may publish a newer roster before
+            // this caller reaches the coordinator. Retry only that stale snapshot.
+            if (coordinator.replaceRoster(roster.storeRevision, roster.entries.map(::identity)) &&
+                directory.current()?.storeRevision == roster.storeRevision) return roster
         }
-        return roster
+        throw ImapService.MailboxChanged()
     }
 
     fun cachedRoster(): AccountDirectory.Roster? = directory.current()
@@ -205,8 +208,15 @@ internal class MailSyncEngine(
             // The scheduler deduplicates exact work. This display-side set also
             // prevents accumulating one waiter for every repeated Back visit.
             val admitted = synchronized(scheduledCounts) {
+                val latest = state.value?.takeIf {
+                    it.rosterRevision == snapshot.rosterRevision && it.period == snapshot.period
+                }?.rows?.firstOrNull { it.scope == row.scope }
                 val n = scheduledCounts[row.scope] ?: 0
-                if (!manual && n > 0) false
+                // A queued UI collector may hold a pre-commit snapshot after
+                // the worker has completed. Recheck the authoritative row while
+                // serializing admission; it cannot schedule a duplicate count.
+                if (latest == null || (!manual && (n > 0 || latest.fresh(wallNow()) ||
+                        retry[row.scope]?.nextAt?.let { elapsedNow() < it } == true))) false
                 else { scheduledCounts[row.scope] = n + 1; true }
             }
             if (!admitted) continue
@@ -238,9 +248,15 @@ internal class MailSyncEngine(
                         retry[row.scope] = Retry(elapsedNow() + 15_000L * (1L shl (n-1)), n)
                     }
                 } finally {
-                    synchronized(scheduledCounts) {
-                        val n = (scheduledCounts[row.scope] ?: 1) - 1
-                        if (n <= 0) scheduledCounts.remove(row.scope) else scheduledCounts[row.scope] = n
+                    // Publish the durable count (or failure/backoff) before
+                    // opening admission again. A stale Back visit or StateFlow
+                    // emission can otherwise start an unnecessary second poll.
+                    try { updateOne(row.account.id) }
+                    finally {
+                        synchronized(scheduledCounts) {
+                            val n = (scheduledCounts[row.scope] ?: 1) - 1
+                            if (n <= 0) scheduledCounts.remove(row.scope) else scheduledCounts[row.scope] = n
+                        }
                     }
                     updateOne(row.account.id)
                 }
@@ -394,8 +410,15 @@ internal class MailSyncEngine(
             val app = context.applicationContext
             instance?.takeIf { it.first === app }?.let { return it.second }
             return synchronized(this) {
-                instance?.takeIf { it.first === app }?.second ?: MailSyncEngine(app).also {
-                    instance = app to it
+                instance?.takeIf { it.first === app }?.second ?: run {
+                    // A replacement application context (e.g. an isolated
+                    // test process lifecycle) must not keep an older roster
+                    // or background job alive in the new owner.
+                    instance?.second?.let { old ->
+                        old.applicationScope.cancel()
+                        old.coordinator.shutdown()
+                    }
+                    MailSyncEngine(app).also { instance = app to it }
                 }
             }
         }
