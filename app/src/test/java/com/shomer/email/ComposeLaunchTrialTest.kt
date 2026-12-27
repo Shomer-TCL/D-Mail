@@ -116,18 +116,27 @@ class ComposeLaunchTrialTest {
         com.shomer.email.input.SoftKeys.setMode(ctx, "custom")
         com.shomer.email.input.SoftKeys.setCustomCodes(ctx, android.view.KeyEvent.KEYCODE_SOFT_LEFT,
             android.view.KeyEvent.KEYCODE_SOFT_RIGHT)
-        val owner = Robolectric.buildActivity(Activity::class.java).setup()
+        val owner = Robolectric.buildActivity(Activity::class.java).setup().windowFocusChanged(true)
         try {
             fun show() = runBlocking {
                 checkNotNull(MessageComposeActions.reply(owner.get(), account,
                     source("unused").copy(bodyFetched = false, bodyPlain = null), false))
             }
             fun focus(dialog: androidx.appcompat.app.AlertDialog) {
-                val root = org.robolectric.util.ReflectionHelpers.callInstanceMethod<Any>(
-                    dialog.window!!.decorView, "getViewRootImpl")
+                val decor = checkNotNull(dialog.window).decorView
+                // Dialog.show() can return before Robolectric lays out and attaches
+                // the window. Deliver focus only to the actual attached root.
+                fun viewRoot(): Any? = org.robolectric.util.ReflectionHelpers.callInstanceMethod<Any?>(
+                    decor, "getViewRootImpl")
+                awaitComposeCondition("Omission dialog window did not attach") {
+                    dialog.isShowing && decor.isAttachedToWindow && viewRoot() != null
+                }
+                val root = checkNotNull(viewRoot())
                 org.robolectric.shadow.api.Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root)
                     .callWindowFocusChanged(true)
-                shadowOf(android.os.Looper.getMainLooper()).idle()
+                awaitComposeCondition("Omission dialog did not acquire window focus") {
+                    dialog.isShowing && decor.hasWindowFocus()
+                }
             }
             fun key(dialog: androidx.appcompat.app.AlertDialog, code: Int, action: Int, time: Long, repeat: Int = 0) {
                 dialog.dispatchKeyEvent(android.view.KeyEvent(time, time + action + repeat, action, code, repeat))
@@ -138,7 +147,7 @@ class ComposeLaunchTrialTest {
             assertEquals("Continue", cancel.getButton(android.content.DialogInterface.BUTTON_POSITIVE).text.toString())
             key(cancel, android.view.KeyEvent.KEYCODE_SOFT_LEFT, android.view.KeyEvent.ACTION_DOWN, 1)
             key(cancel, android.view.KeyEvent.KEYCODE_SOFT_LEFT, android.view.KeyEvent.ACTION_UP, 1)
-            shadowOf(android.os.Looper.getMainLooper()).idle()
+            awaitComposeCondition("Cancel did not dismiss omission dialog") { !cancel.isShowing }
             assertFalse(cancel.isShowing)
             assertNull(shadowOf(owner.get()).nextStartedActivity)
             val proceed = show()
