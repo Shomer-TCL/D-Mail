@@ -33,7 +33,7 @@ class ReaderMarkup018Test {
             assertEquals(expectedImages.map { ReaderMarkup.Action.Image(it) },
                 prepared.actions.values.filterIsInstance<ReaderMarkup.Action.Image>())
             assertTrue(prepared.resources.isEmpty())
-            if (mode != SafeWebView.RenderMode.HTML) assertTrue(prepared.body.contains("• First item"))
+            if (!mode.formatted) assertTrue(prepared.body.contains("• First item"))
         }
     }
 
@@ -62,7 +62,7 @@ class ReaderMarkup018Test {
 
     @Test fun genuinePlainStillWinsButMisclassifiedDocumentUsesRealHtmlAlternative() {
         val alternative = "<p>Authoritative HTML alternative</p><img src=\"https://example.com/alternate.png\">"
-        val plain = ReaderMarkup.prepare("Genuine plain text", alternative, SafeWebView.RenderMode.TEXT_IMG,
+        val plain = ReaderMarkup.prepare("Genuine plain text", alternative, SafeWebView.RenderMode.TEXT,
             false, false, emptyMap())
         assertTrue(plain.body.contains("Genuine plain text"))
         assertFalse(plain.body.contains("Authoritative HTML alternative"))
@@ -89,7 +89,7 @@ class ReaderMarkup018Test {
         assertFalse(p.body.contains("secret hidden label"))
         assertTrue(p.actionLabels.values.none { it.contains("secret hidden label") })
         for ((id, action) in p.actions) if (action is ReaderMarkup.Action.Image) {
-            assertTrue(p.body.contains("<a href=\"$id\">[image]</a>"))
+            assertTrue(p.body.contains("<a class=\"dmail-image-action\" href=\"$id\">External image · OK to load</a>"))
         }
         // An image-only destination is still offered by the deliberate typed picker;
         // blocked images must not generate a nested hyperlink around their own action.
@@ -99,7 +99,7 @@ class ReaderMarkup018Test {
         val text = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.TEXT, false, false, emptyMap())
         assertTrue(text.actions.isEmpty())
         assertTrue(text.sources.urls.isEmpty())
-        assertFalse(text.body.contains("[image]"))
+        assertFalse(text.body.contains("External image"))
         assertTrue(text.body.contains("Long middle"))
         val blockedLinks = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.HTML, false, false, emptyMap())
         assertEquals(2, blockedLinks.actions.size)

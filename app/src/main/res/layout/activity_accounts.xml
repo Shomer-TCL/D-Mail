@@ -7,9 +7,14 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:paddingStart="12dp" android:paddingEnd="12dp" android:paddingTop="8dp" android:paddingBottom="4dp"
-        android:text="@string/accounts_title"
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="4dp" android:paddingBottom="2dp"
+        android:text="@string/mailbox_app_title"
         android:textAppearance="?attr/textAppearanceTitleMedium" />
+
+    <TextView android:id="@+id/accountStatus"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:textSize="11sp"
+        android:singleLine="true" android:ellipsize="end" />
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/accountList"
@@ -18,14 +23,14 @@
         android:layout_weight="1"
         android:scrollbars="vertical" />
 
-    <LinearLayout
+    <LinearLayout android:id="@+id/accountTouchBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal">
 
         <Button android:id="@+id/settingsButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-            android:text="@string/settings" />
+            android:text="@string/list_soft_menu" />
         <Button android:id="@+id/addAccountButton" style="@style/DMail.BarButton"
             android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
             android:text="@string/add_account" />

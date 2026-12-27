@@ -6,13 +6,20 @@
     android:orientation="horizontal"
     android:background="?attr/colorSurfaceVariant"
     android:paddingStart="8dp" android:paddingEnd="8dp"
-    android:paddingTop="2dp" android:paddingBottom="2dp">
+    android:paddingTop="3dp" android:paddingBottom="3dp"
+    android:minHeight="25dp" android:gravity="center_vertical">
 
     <TextView android:id="@+id/softLeftLabel"
         android:layout_width="0dp" android:layout_height="wrap_content"
         android:layout_weight="1" android:gravity="start"
         android:textSize="11sp" android:textStyle="bold"
         android:singleLine="true" android:ellipsize="end" />
+
+    <TextView android:id="@+id/softCenterLabel"
+        android:layout_width="0dp" android:layout_height="wrap_content"
+        android:layout_weight="1" android:gravity="center"
+        android:textSize="10sp" android:textColor="?attr/colorOnSurfaceVariant"
+        android:singleLine="true" android:ellipsize="end" android:visibility="gone" />
 
     <TextView android:id="@+id/softRightLabel"
         android:layout_width="0dp" android:layout_height="wrap_content"

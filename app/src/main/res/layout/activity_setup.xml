@@ -1,114 +1,64 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent">
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="12dp">
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="@string/setup_title"
-            android:textAppearance="?attr/textAppearanceTitleMedium"
-            android:paddingBottom="8dp" />
-
-        <TextView
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/setup_provider" android:textStyle="bold" />
-
-        <Spinner android:id="@+id/providerSpinner"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:focusable="true" android:background="@drawable/focus_bg"
-            android:minHeight="48dp" />
-
-        <TextView android:id="@+id/providerHint"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:textSize="12sp" android:alpha="0.75"
-            android:paddingTop="4dp" android:paddingBottom="4dp"
-            android:visibility="gone" />
-
-        <EditText android:id="@+id/displayName"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:hint="@string/hint_display_name" android:inputType="textPersonName" />
-
-        <EditText android:id="@+id/senderName"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:hint="@string/hint_sender_name" android:inputType="textPersonName"
-            android:singleLine="true" />
-
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/sender_name_note" android:textSize="12sp"
-            android:paddingBottom="4dp" />
-
-        <EditText android:id="@+id/email"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:hint="@string/hint_email" android:inputType="textEmailAddress" />
-
-        <EditText android:id="@+id/password"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:hint="@string/hint_password" android:inputType="textPassword"
-            android:saveEnabled="false" android:importantForAutofill="no"
-            android:importantForContentCapture="no" />
-
-        <LinearLayout android:id="@+id/serverSection"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical">
-
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="@string/setup_custom_auth_note" android:textSize="12sp" />
-
-            <EditText android:id="@+id/imapUsername"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:hint="@string/hint_imap_username" android:inputType="textNoSuggestions" />
-
-            <EditText android:id="@+id/imapHost"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:hint="@string/hint_imap_host" android:inputType="textUri" />
-
-            <EditText android:id="@+id/imapPort"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:hint="@string/hint_imap_port" android:inputType="number" android:text="993" />
-
-            <Spinner android:id="@+id/imapSecurity"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:focusable="true" android:background="@drawable/focus_bg"
-                android:minHeight="48dp" />
-
-            <EditText android:id="@+id/smtpUsername"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:hint="@string/hint_smtp_username" android:inputType="textNoSuggestions" />
-
-            <EditText android:id="@+id/smtpHost"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:hint="@string/hint_smtp_host" android:inputType="textUri" />
-
-            <EditText android:id="@+id/smtpPort"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:hint="@string/hint_smtp_port" android:inputType="number" android:text="465" />
-
-            <Spinner android:id="@+id/smtpSecurity"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:focusable="true" android:background="@drawable/focus_bg"
-                android:minHeight="48dp" />
-        </LinearLayout>
-
-        <Button android:id="@+id/saveButton" style="@style/DMail.Button"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="@string/setup_save" />
-
-        <TextView android:id="@+id/setupStatus"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:visibility="gone" android:paddingTop="8dp" />
-
-        <TextView android:id="@+id/setupNote"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/setup_note"
-            android:textSize="12sp" android:paddingTop="12dp" android:alpha="0.7" />
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:paddingStart="8dp" android:paddingEnd="8dp">
+    <TextView android:id="@+id/setupTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:textAppearance="?attr/textAppearanceTitleMedium" android:textStyle="bold" />
+    <TextView android:id="@+id/setupSubtitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="13sp" android:textColor="?android:attr/textColorSecondary" android:paddingBottom="6dp" />
+    <LinearLayout android:id="@+id/setupProviderPage" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="vertical">
+        <Spinner android:id="@+id/providerSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" />
+        <ListView android:id="@+id/setupProviderList" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:choiceMode="singleChoice" android:focusable="true" />
+        <TextView android:id="@+id/providerHint" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary" android:paddingTop="4dp" />
     </LinearLayout>
-</ScrollView>
+    <ScrollView android:id="@+id/setupFormScroll" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:fillViewport="true" android:visibility="gone">
+      <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+        <LinearLayout android:id="@+id/setupBasicPage" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/displayName" android:text="@string/setup_ux_label" android:textSize="12sp" />
+<EditText android:id="@id/displayName" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textPersonName" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_display_name"  />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/senderName" android:text="@string/setup_ux_sender" android:textSize="12sp" />
+<EditText android:id="@id/senderName" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textPersonName" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_sender_name"  />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/email" android:text="@string/setup_ux_email" android:textSize="12sp" />
+<EditText android:id="@id/email" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textEmailAddress" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_email"  />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/password" android:text="@string/setup_ux_password" android:textSize="12sp" />
+<EditText android:id="@id/password" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textPassword" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_password" android:saveEnabled="false" android:importantForAutofill="no" android:importantForContentCapture="no" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/sender_name_note" android:paddingTop="5dp" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary" />
+<TextView android:id="@+id/setupNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/setup_note" android:textColor="?android:attr/textColorSecondary" android:textSize="12sp" android:paddingTop="8dp" />
+</LinearLayout>
+        <LinearLayout android:id="@+id/serverSection" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<LinearLayout android:id="@+id/setupIncomingPage" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/imapHost" android:text="@string/setup_ux_host" android:textSize="12sp" />
+<EditText android:id="@id/imapHost" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textUri" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_imap_host"  />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/imapPort" android:text="@string/setup_ux_port" android:textSize="12sp" />
+<EditText android:id="@id/imapPort" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="number" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_imap_port" android:text="993" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/imapSecurity" android:text="@string/setup_ux_security" android:textSize="12sp" />
+<Spinner android:id="@id/imapSecurity" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="36dp" android:focusable="true" android:background="@drawable/focus_bg" android:contentDescription="@string/setup_ux_security" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/imapUsername" android:text="@string/setup_ux_login" android:textSize="12sp" />
+<EditText android:id="@id/imapUsername" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textNoSuggestions" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_imap_username"  />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/setup_custom_auth_note" android:paddingTop="5dp" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/setup_ux_incoming_note" android:paddingTop="5dp" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary" />
+</LinearLayout><LinearLayout android:id="@+id/setupOutgoingPage" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/smtpHost" android:text="@string/setup_ux_host" android:textSize="12sp" />
+<EditText android:id="@id/smtpHost" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textUri" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_smtp_host"  />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/smtpPort" android:text="@string/setup_ux_port" android:textSize="12sp" />
+<EditText android:id="@id/smtpPort" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="number" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_smtp_port" android:text="465" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/smtpSecurity" android:text="@string/setup_ux_security" android:textSize="12sp" />
+<Spinner android:id="@id/smtpSecurity" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="36dp" android:focusable="true" android:background="@drawable/focus_bg" android:contentDescription="@string/setup_ux_security" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:labelFor="@+id/smtpUsername" android:text="@string/setup_ux_login" android:textSize="12sp" />
+<EditText android:id="@id/smtpUsername" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="textNoSuggestions" android:singleLine="true" android:minHeight="36dp" android:textSize="14sp" android:hint="@string/hint_smtp_username"  />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/setup_custom_auth_note" android:paddingTop="5dp" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/setup_ux_outgoing_note" android:paddingTop="5dp" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary" />
+</LinearLayout>
+</LinearLayout>
+        <LinearLayout android:id="@+id/setupReviewPage" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/setup_ux_incoming" android:textStyle="bold" android:paddingTop="6dp" />
+<TextView android:id="@+id/setupIncomingResult" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="15sp" android:paddingBottom="16dp" />
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/setup_ux_outgoing" android:textStyle="bold" />
+<TextView android:id="@+id/setupOutgoingResult" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="15sp" android:paddingBottom="16dp" />
+</LinearLayout>
+      </LinearLayout>
+    </ScrollView>
+    <TextView android:id="@+id/setupStatus" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="13sp" android:textColor="?android:attr/textColorSecondary" android:visibility="gone" android:paddingTop="4dp" android:paddingBottom="4dp" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+        <Button android:id="@+id/setupBackButton" style="@style/DMail.Button" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="@string/soft_back" />
+        <Button android:id="@+id/saveButton" style="@style/DMail.Button" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="@string/setup_ux_next" />
+    </LinearLayout>
+</LinearLayout>

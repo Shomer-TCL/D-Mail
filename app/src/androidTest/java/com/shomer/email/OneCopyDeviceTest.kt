@@ -122,7 +122,14 @@ class OneCopyDeviceTest {
     }
 
     private fun <T : Activity> on(type: Class<T>): T {
-        waitFor(type.simpleName) { resumed().let { type.isInstance(it) && focused(it) } }
+        waitFor(type.simpleName) {
+            val activity = resumed()
+            var ready = true
+            if (activity is ComposeActivity) inst.runOnMainSync {
+                ready = activity.composerReady && activity.findViewById<EditText>(R.id.composeBody) != null
+            }
+            type.isInstance(activity) && focused(activity) && ready
+        }
         return type.cast(resumed())!!
     }
 
@@ -199,6 +206,8 @@ class OneCopyDeviceTest {
         }
         tap(ctx.getString(if (find(ctx.getString(R.string.draft_discard)) != null) R.string.draft_discard
             else R.string.draft_discard_changes))
+        waitFor("explicit discard confirmation") { find(ctx.getString(R.string.compose_discard_confirmation)) != null }
+        tap(ctx.getString(R.string.draft_discard))
         waitFor("the mail closed") { compose.isDestroyed }
     }
 
@@ -244,11 +253,12 @@ class OneCopyDeviceTest {
     private fun choose(first: String, text: String) {
         waitFor("the menu") { find(first) != null }
         repeat(30) {
-            if (find(text) == null) {
+            if (find(text)?.isVisibleToUser != true) {
                 shell("input keyevent KEYCODE_DPAD_DOWN")
                 Thread.sleep(150)
             }
         }
+        assertTrue("Requested menu row is visible", find(text)?.isVisibleToUser == true)
         tap(text)
     }
 
@@ -478,7 +488,7 @@ class OneCopyDeviceTest {
         shot("21-inbox-after-notification")
         val again = on(MessageListActivity::class.java)
         inst.runOnMainSync { again.findViewById<View>(R.id.moreButton).performClick() }
-        tap(ctx.getString(R.string.drafts_title))
+        choose(ctx.getString(R.string.list_refresh), ctx.getString(R.string.drafts_title))
         waitFor("the kept mail") { find("Half a subject") != null }
         shot("22-kept-in-drafts")
         tap("Half a subject")
@@ -530,7 +540,7 @@ class OneCopyDeviceTest {
         repeat(2) { round ->
             val inbox = on(MessageListActivity::class.java)
             inst.runOnMainSync { inbox.findViewById<View>(R.id.moreButton).performClick() }
-            choose(ctx.getString(R.string.drafts_title), ctx.getString(R.string.menu_accounts))
+            choose(ctx.getString(R.string.list_refresh), ctx.getString(R.string.menu_accounts))
             on(AccountsActivity::class.java)
             tap(if (round == 0) "other@example.test" else "me@example.test")
             waitFor("another inbox") { resumed().let { it is MessageListActivity && it !== inbox && focused(it) } }

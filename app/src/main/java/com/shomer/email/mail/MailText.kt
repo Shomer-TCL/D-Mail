@@ -10,8 +10,9 @@ import org.jsoup.parser.Parser
 object MailText {
     private val breaks = setOf("p", "div", "pre", "blockquote", "li", "tr", "br", "hr", "h1", "h2", "h3", "h4")
     private val hidden = setOf("script", "style", "template", "form", "iframe", "object", "embed", "svg", "math", "head")
-    internal fun parsedBody(html: String): Element =
-        Jsoup.parse(html.take(BodyExtractor.MAX_BODY_BYTES), "", Parser.htmlParser().setMaxDepth(64)).body()
+    internal fun parsedBody(html: String, maxDepth: Int = 64): Element =
+        Jsoup.parse(html.take(BodyExtractor.MAX_BODY_BYTES), "",
+            Parser.htmlParser().setMaxDepth(maxDepth.coerceIn(64, 256))).body()
 
     data class PlainCopy(val text: String, val truncated: Boolean)
 

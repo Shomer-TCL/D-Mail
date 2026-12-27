@@ -3,10 +3,12 @@ package com.shomer.email
 import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import com.shomer.email.db.MailDb
+import com.shomer.email.input.SoftKeys
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.security.AccountStore
@@ -56,10 +58,63 @@ class ReaderDetailsTest {
         val activity = reader("mode", "from@example.test", "", "mode@example.test", "")
         val menu = openActions(activity)
         choose(menu, activity.getString(R.string.read_view_mode))
-        val modes = ShadowDialog.getLatestDialog() as AlertDialog
-        choose(modes, activity.getString(R.string.view_html))
+        val modes = awaitNewReaderMenu(menu)
+        choose(modes, activity.getString(R.string.reader_mode_embedded))
         val meta = activity.findViewById<TextView>(R.id.readMeta)
-        assertTrue(meta.text.toString().contains(activity.getString(R.string.view_html)))
+        assertTrue(meta.text.toString().contains(activity.getString(R.string.reader_mode_embedded)))
+    }
+
+    @Test fun fourthModeRequiresCurrentMessageConfirmationAndDoesNotRewriteDefault() {
+        assumeTrue(FlavorConfig.IMAGES)
+        val activity = reader("auto-mode", "from@example.test", "", "auto-mode@example.test", "")
+        val prior = Settings.viewMode(activity)
+        val meta = activity.findViewById<TextView>(R.id.readMeta)
+        val previous = meta.text.toString()
+        fun openWarning(): AlertDialog {
+            val priorDialog = ShadowDialog.getLatestDialog()
+            assertTrue(meta.performClick())
+            val menu = awaitNewReaderMenu(priorDialog)
+            choose(menu, activity.getString(R.string.reader_mode_auto))
+            awaitSyncUi("Explicit auto-image tracking warning opened") {
+                val dialog = ShadowDialog.getLatestDialog()
+                dialog !== menu && dialog is AlertDialog && dialog.isShowing &&
+                    dialog.findViewById<TextView>(android.R.id.message) != null
+            }
+            return ShadowDialog.getLatestDialog() as AlertDialog
+        }
+        val warning = openWarning()
+        assertTrue(checkNotNull(warning.findViewById<TextView>(android.R.id.message)).text.toString().contains("IP address"))
+        warning.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick()
+        awaitSyncUi("Cancelled warning actually dismissed") { !warning.isShowing }
+        assertEquals(previous, meta.text.toString())
+        assertEquals(prior, Settings.viewMode(activity))
+        val approved = openWarning()
+        assertTrue(approved !== warning)
+        approved.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        awaitSyncUi("Fourth mode selected only after confirmation") {
+            !approved.isShowing && meta.text.toString() == activity.getString(R.string.reader_mode_auto)
+        }
+        assertEquals(activity.getString(R.string.reader_mode_auto), meta.text.toString())
+        assertEquals(prior, Settings.viewMode(activity))
+    }
+
+    @Test fun configuredSoftKeyOpensActionsWhenRedundantNativeButtonIsHidden() {
+        val activity = reader("physical-softkey", "real@example.test", "", "physical-softkey@example.test", "",
+            physicalSoftKeys = true)
+        assertEquals(View.GONE, activity.findViewById<Button>(R.id.deleteButton).visibility)
+        assertEquals(activity.getString(R.string.select_actions),
+            activity.findViewById<TextView>(R.id.softLeftLabel).text.toString())
+        assertEquals(activity.getString(R.string.read_reply),
+            activity.findViewById<TextView>(R.id.softRightLabel).text.toString())
+        val prior = ShadowDialog.getLatestDialog()
+        val time = SystemClock.uptimeMillis()
+        activity.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SOFT_LEFT, 0))
+        activity.dispatchKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SOFT_LEFT, 0))
+        val actions = awaitNewReaderMenu(prior)
+        choose(actions, activity.getString(R.string.read_details_title))
+        val details = ShadowDialog.getLatestDialog() as AlertDialog
+        assertTrue(checkNotNull(details.findViewById<TextView>(android.R.id.message)).text.toString()
+            .contains("From\nreal@example.test"))
     }
 
     private fun openDetails(activity: ReadActivity): String {
@@ -71,7 +126,9 @@ class ReaderDetailsTest {
     private fun openActions(activity: ReadActivity): AlertDialog {
         val prior = ShadowDialog.getLatestDialog()
         val actions = activity.findViewById<Button>(R.id.deleteButton)
+        // This fixture explicitly uses the no-softkey fallback toolbar.
         // Robolectric starts in touch mode; make the control focusable as it is on a keypad.
+        assertEquals(View.VISIBLE, actions.visibility)
         actions.isFocusableInTouchMode = true
         assertTrue(actions.requestFocus())
         val time = SystemClock.uptimeMillis()
@@ -87,8 +144,14 @@ class ReaderDetailsTest {
         assertTrue(items.performItemClick(null, position, items.adapter.getItemId(position)))
     }
 
-    private fun reader(id: String, from: String, replyTo: String?, to: String?, cc: String?): ReadActivity {
+    private fun reader(id: String, from: String, replyTo: String?, to: String?, cc: String?,
+                       physicalSoftKeys: Boolean = false): ReadActivity {
         val ctx = RuntimeEnvironment.getApplication()
+        // The emulator's auto detection can resolve feature-phone keys. Pick
+        // the relevant fixture configuration instead of focusing a GONE control.
+        SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
+        SoftKeys.setMode(ctx, if (physicalSoftKeys) "custom" else "off")
+        Settings.setViewMode(ctx, "textimg")
         AccountStore.save(ctx, MailAccount("unselected", "Wrong account", "unselected@example.test", "x",
             "imap.example.test", 993, true, "smtp.example.test", 465, true))
         AccountStore.save(ctx, MailAccount(id, "Test", "$id@example.test", "x",

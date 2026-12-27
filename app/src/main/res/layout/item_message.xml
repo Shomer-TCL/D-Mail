@@ -3,8 +3,8 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
-    android:paddingStart="10dp" android:paddingEnd="10dp"
-    android:paddingTop="8dp" android:paddingBottom="8dp"
+    android:paddingStart="6dp" android:paddingEnd="6dp"
+    android:paddingTop="4dp" android:paddingBottom="4dp" android:minHeight="42dp"
     android:gravity="center_vertical"
     android:focusable="true"
     android:clickable="true"
@@ -18,16 +18,16 @@
         android:background="@drawable/unread_dot" />
 
     <FrameLayout
-        android:layout_width="34dp"
-        android:layout_height="34dp"
-        android:layout_marginEnd="8dp">
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:layout_marginEnd="5dp">
 
         <TextView android:id="@+id/monogram"
             android:layout_width="match_parent" android:layout_height="match_parent"
             android:background="@drawable/avatar_bg"
             android:gravity="center"
             android:textColor="#FFFFFF"
-            android:textSize="15sp"
+            android:textSize="12sp"
             android:textStyle="bold" />
 
         <ImageView android:id="@+id/avatar"
@@ -54,13 +54,13 @@
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginStart="4dp"
+        android:layout_marginStart="3dp"
         android:orientation="vertical"
         android:gravity="end">
 
         <TextView android:id="@+id/dateText"
             android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:textSize="10sp" />
+            android:textSize="11sp" />
 
         <LinearLayout
             android:layout_width="wrap_content"

@@ -74,6 +74,7 @@ class NotificationDeliverySettingsTest {
         val controller = Robolectric.buildActivity(SettingsActivity::class.java).setup()
         try {
             val activity = controller.get()
+            assertTrue(activity.findViewById<View>(R.id.settingsCatNotifications).performClick())
             val mode = activity.findViewById<Spinner>(R.id.notifyDeliverySpinner)
             val interval = activity.findViewById<Spinner>(R.id.notifyPollSpinner)
             assertTrue(mode.isFocusable && interval.isFocusable)
@@ -97,7 +98,12 @@ class NotificationDeliverySettingsTest {
             val restored = controller.get()
             assertEquals(1, restored.findViewById<Spinner>(R.id.notifyDeliverySpinner).selectedItemPosition)
             assertEquals(2, restored.findViewById<Spinner>(R.id.notifyPollSpinner).selectedItemPosition)
+            assertTrue(restored.findViewById<View>(R.id.settingsNotifications).isShown)
+            val before = ShadowDialog.getLatestDialog()
             restored.findViewById<View>(R.id.notifyStatusButton).performClick()
+            awaitSyncUi("Notification status loads account summaries") {
+                ShadowDialog.getLatestDialog() !== before && ShadowDialog.getLatestDialog()?.isShowing == true
+            }
             val status = ShadowDialog.getLatestDialog() as AlertDialog
             val list = checkNotNull(status.listView)
             val summary = list.adapter.getItem(0).toString()

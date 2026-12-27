@@ -181,6 +181,7 @@ class MessageListActivity : SoftKeyActivity() {
 
         // Paint the static screen immediately; no credential or database lock on UI.
         setContentView(R.layout.activity_message_list)
+        updateTouchBar()
         findViewById<RecyclerView>(R.id.messageList).isFocusable = false
         findViewById<TextView>(R.id.listStatus).apply {
             text = getString(R.string.list_loading)
@@ -282,15 +283,15 @@ class MessageListActivity : SoftKeyActivity() {
             }
         }
         updateTitle()
-
-        findViewById<Button>(R.id.composeButton).setOnClickListener { compose() }
-        findViewById<Button>(R.id.refreshButton).setOnClickListener {
-            val q = searchQuery
-            if (q != null) runSearch(q) else {
-                cancelOwnedRequests()
-                refresh(silent = false)
+        lifecycleScope.launch {
+            engine.accounts.collect {
+                if (engine.isCurrent(syncEntry) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                    updateTitle()
             }
         }
+
+        findViewById<Button>(R.id.composeButton).setOnClickListener { compose() }
+        findViewById<Button>(R.id.refreshButton).setOnClickListener { refreshFromMenu() }
         findViewById<Button>(R.id.foldersButton).setOnClickListener { pickFolder() }
         findViewById<Button>(R.id.moreButton).setOnClickListener { moreMenu() }
         loadOlder.setOnClickListener { loadOlderPage() }
@@ -340,6 +341,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateTouchBar()
         if (!::account.isInitialized || isFinishing) return
         if (engine.isCurrent(syncEntry)) {
             resumeBound()
@@ -397,6 +399,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun resumeBound() {
         if (!::syncEntry.isInitialized || !engine.isCurrent(syncEntry) || isFinishing) return
+        updateTitle()
         renderCache(focusFirst = false)
         inboxOnScreen()
         scheduleAutoRefresh()
@@ -478,15 +481,39 @@ class MessageListActivity : SoftKeyActivity() {
         }
     }
 
+    private fun updateTouchBar() {
+        findViewById<View>(R.id.mailTouchBar)?.visibility =
+            if (com.shomer.email.input.SoftKeys.resolve(this) != null) View.GONE else View.VISIBLE
+    }
+
+    private fun refreshFromMenu() {
+        val q = searchQuery
+        if (q != null) runSearch(q) else {
+            cancelOwnedRequests()
+            refresh(silent = false)
+        }
+    }
+
     private fun updateTitle() {
-        val who = account.displayName.ifBlank { account.email.substringBefore("@") }
+        val who = account.displayName.ifBlank { account.email }
         val q = searchQuery
         val th = openThread
         val sel = selected
+        val count = if (folder.equals("INBOX", true) && q == null && th == null && sel == null) {
+            engine.cachedAccounts()?.rows?.firstOrNull {
+                it.account.id == account.id && it.scope.configurationRevision == syncEntry.revision &&
+                    it.scope.mailboxRevision == syncEntry.mailboxRevision && it.summary.serverCount != null
+            }?.let { MailboxUx.count(this, it, engine.isFresh(it)) }
+        } else null
         titleView.text = if (sel != null) getString(R.string.select_title_fmt, sel.size)
         else if (th != null) getString(R.string.thread_title_fmt, th.size, folder)
         else if (q != null) getString(R.string.search_title_fmt, q, folder)
-        else getString(R.string.list_title_fmt, who, folder)
+        else if (count != null) getString(R.string.mailbox_scope_inbox_count, getString(R.string.mailbox_inbox), count)
+        else if (folder.equals("INBOX", true)) getString(R.string.mailbox_inbox) else folder
+        val accountLabel = if (who == account.email) who else "$who · ${account.email}"
+        val period = engine.cachedAccounts()?.period?.days?.takeIf { it > 0 && count != null }
+        findViewById<TextView>(R.id.mailboxSubtitle).text = if (period == null) accountLabel
+            else getString(R.string.mailbox_count_period, accountLabel, period)
     }
 
     // ---- Search all mail (server IMAP SEARCH + offline cache) ----
@@ -1188,6 +1215,7 @@ class MessageListActivity : SoftKeyActivity() {
             AlertDialog.Builder(this@MessageListActivity).setTitle(R.string.drafts_title)
                 .setItems(entries.map { it.first }.toTypedArray()) { _, chosen -> entries[chosen].second() }
                 .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+                .window?.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
         }
     }
 
@@ -1262,40 +1290,55 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     private fun outboxList(before: Pair<Long, Long>? = null) {
-        val page = db.pendingLabels(PendingMail.OUTBOX, account.id, pendingPageSize + 1, before)
-        if (page.isEmpty()) {
-            Toast.makeText(this, getString(R.string.outbox_none_fmt, account.email), Toast.LENGTH_LONG).show()
-            return
+        val owner = syncEntry
+        val visit = folderVisit
+        val request = ++pendingDraftRequest
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { db.pendingLabels(PendingMail.OUTBOX, owner.account.id, pendingPageSize + 1, before) to
+                    AccountStore.get(applicationContext, owner.account.id) }
+            }
+            fun stillCurrent() = request == pendingDraftRequest && visit == folderVisit &&
+                owner == syncEntry && engine.isCurrent(owner) && !isFinishing &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            repeat(8) { if (stillCurrent() && !hasWindowFocus()) delay(25) }
+            if (!stillCurrent() || !hasWindowFocus()) return@launch
+            val (page, live) = result.getOrElse {
+                Toast.makeText(this@MessageListActivity, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            if (page.isEmpty()) {
+                Toast.makeText(this@MessageListActivity, getString(R.string.outbox_none_fmt, account.email), Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val out = page.take(pendingPageSize)
+            val current = live?.let(SmtpRoute::from)
+            val sender = live?.email ?: account.email
+            val entries = ArrayList<Pair<String, () -> Unit>>()
+            val sendable = out.filter {
+                OutboxState.unsent(it.attempts) && routeProblem(it.smtpRoute, current, it.tooLarge) == null
+            }
+            for (item in out) {
+                entries += (pendingLabel(item.subject, item.to) + "\n" +
+                    getString(R.string.outbox_from_fmt, sender) + "\n" +
+                    outboxState(item.attempts, item.lastError, routeProblem(item.smtpRoute, current, item.tooLarge))) to
+                    { openOutboxItem(item.id) }
+            }
+            if (sendable.isNotEmpty()) {
+                val label = if (before == null && page.size <= pendingPageSize)
+                    R.string.outbox_send_all_fmt else R.string.outbox_send_page_fmt
+                entries += getString(label, sendable.size) to { sendOutboxNow(sendable) }
+            }
+            if (page.size > pendingPageSize) entries += getString(R.string.pending_more) to {
+                out.last().let { outboxList(it.updatedMillis to it.id) }
+            }
+            AlertDialog.Builder(this@MessageListActivity).setTitle(getString(R.string.outbox_title_fmt, sender))
+                .setItems(entries.map { it.first }.toTypedArray()) { _, chosen -> if (stillCurrent()) entries[chosen].second() }
+                .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+                .window?.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        val out = page.take(pendingPageSize)
-        val live = runCatching { AccountStore.get(this, account.id) }.getOrElse {
-            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
-            return
-        }
-        val current = live?.let(SmtpRoute::from)
-        val sender = live?.email ?: account.email
-        val entries = ArrayList<Pair<String, () -> Unit>>()
-        val sendable = out.filter {
-            OutboxState.unsent(it.attempts) && routeProblem(it.smtpRoute, current, it.tooLarge) == null
-        }
-        for (item in out) {
-            entries += (pendingLabel(item.subject, item.to) + "\n" +
-                getString(R.string.outbox_from_fmt, sender) + "\n" +
-                outboxState(item.attempts, item.lastError, routeProblem(item.smtpRoute, current, item.tooLarge))) to
-                { openOutboxItem(item.id) }
-        }
-        if (sendable.isNotEmpty()) {
-            val label = if (before == null && page.size <= pendingPageSize)
-                R.string.outbox_send_all_fmt else R.string.outbox_send_page_fmt
-            entries += getString(label, sendable.size) to { sendOutboxNow(sendable) }
-        }
-        if (page.size > pendingPageSize) entries += getString(R.string.pending_more) to {
-            out.last().let { outboxList(it.updatedMillis to it.id) }
-        }
-        AlertDialog.Builder(this).setTitle(getString(R.string.outbox_title_fmt, sender))
-            .setItems(entries.map { it.first }.toTypedArray()) { _, chosen -> entries[chosen].second() }
-            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
+
 
     private fun openOutboxItem(id: Long) {
         val p = db.pending(PendingMail.OUTBOX, id)?.takeIf { it.accountId == account.id }
@@ -1462,12 +1505,18 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun showFolderChoices(owner: FolderChoiceOwner, choices: FolderChoiceCache.Snapshot, cachedOnly: Boolean) {
         if (!ownsFolderChoices(owner)) return
-        val folders = choices.names
+        val folders = choices.names.sortedWith(compareBy<String> {
+            when (it.lowercase(java.util.Locale.ROOT)) {
+                "inbox" -> 0; "sent", "sent mail", "sent items" -> 1; "drafts", "draft" -> 2
+                "archive", "all mail" -> 3; "trash", "deleted items" -> 4
+                else -> 5
+            }
+        }.thenBy { it.lowercase(java.util.Locale.ROOT) })
         val selectedFolder = folders.indexOf(folder)
         val dialog = AlertDialog.Builder(this)
             .setTitle(when {
-                choices.limited -> R.string.folders_limited_title
-                cachedOnly -> R.string.folders_cached_title
+                choices.limited -> R.string.mailbox_folders_limited
+                cachedOnly -> R.string.mailbox_folders_cached
                 else -> R.string.folders_title
             })
             .setSingleChoiceItems(folders.toTypedArray(), selectedFolder) { d, which ->
@@ -1517,6 +1566,8 @@ class MessageListActivity : SoftKeyActivity() {
             list.post { if (ownsFolderChoices(owner)) pickFolder(forceRefresh = true) }
         }
         val shown = dialog.showWithSoftKeys()
+        shown.window?.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+        shown.listView?.requestFocus()
         if (selectedFolder >= 0) shown.listView?.setSelection(selectedFolder)
     }
 
@@ -1563,7 +1614,60 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun moreMenu() {
         cancelOwnedRequests()
+        if (selected != null) { bulkActions(); return }
+        val owner = syncEntry
+        val visit = folderVisit
+        val target = currentTarget()
+        val key = list.findFocus()?.let(list::findContainingViewHolder)?.bindingAdapterPosition?.let(adapter::keyAt)
+        fun focusedPosition(): Int? = key?.let { wanted ->
+            (0 until adapter.itemCount).firstOrNull { adapter.keyAt(it) == wanted }
+        }
         val entries = ArrayList<Pair<String, () -> Unit>>()
+        entries += getString(R.string.list_refresh) to { refreshFromMenu() }
+        entries += getString(R.string.list_folders) to { pickFolder() }
+        entries += getString(R.string.menu_search) to { searchDialog() }
+        if (selected == null && key != null) {
+            entries += getString(R.string.mailbox_row_actions) to {
+                focusedPosition()?.let(::showActions) ?: actionError(ImapService.MailboxChanged())
+            }
+            entries += getString(R.string.action_select) to {
+                val msg = focusedPosition()?.let(adapter::getItem)
+                if (msg != null) startSelect(msg, membersOf(msg)) else actionError(ImapService.MailboxChanged())
+            }
+        }
+        val markProgress = MailboxMarkRead.status(account.id, folder)
+        if (markProgress?.running == true) {
+            entries.add(getString(R.string.mark_read_background_running, markProgress.verified) to { showMarkReadProgress() })
+        } else {
+            entries.add(getString(R.string.menu_mark_all_read) to { markAllRead() })
+            if (markProgress != null) entries.add(getString(R.string.mark_read_background_result) to { showMarkReadProgress() })
+        }
+        entries.add(getString(R.string.drafts_title) to { draftsList() })
+        entries.add(getString(R.string.mailbox_outbox) to { outboxList() })
+        entries.add(getString(R.string.menu_accounts) to {
+            startActivity(Intent(this, AccountsActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        })
+        entries.add(getString(R.string.menu_settings) to {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        })
+        if (inOlderMailboxView() && loadOlder.visibility == View.VISIBLE)
+            entries += getString(R.string.list_load_older) to { loadOlderPage() }
+        if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
+        if (cachedOffset > 0 && searchQuery == null) entries.add(getString(R.string.mailbox_newest_window) to {
+            cachedOffset = 0
+            renderCache(focusFirst = true)
+        })
+        entries.add(getString(R.string.sent_copy_menu) to { showSentCopyStatus() })
+        entries.add(getString(R.string.draft_sync_menu) to { PendingMail.showDraftSyncStatus(this, account.id) })
+        entries.add(
+            getString(if (Settings.threaded(this)) R.string.menu_threads_off else R.string.menu_threads_on) to {
+                Settings.setThreaded(this, !Settings.threaded(this))
+                openThread = null
+                updateTitle()
+                renderCache(focusFirst = true)
+            }
+        )
         if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.READ_CONTACTS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED) {
             entries.add(getString(R.string.contacts_photos_permission) to {
@@ -1573,43 +1677,23 @@ class MessageListActivity : SoftKeyActivity() {
                     .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
             })
         }
-        entries.add(getString(R.string.menu_search) to { searchDialog() })
-        if (searchQuery != null) entries.add(getString(R.string.menu_search_exit) to { exitSearch() })
-        if (cachedOffset > 0 && searchQuery == null) entries.add(getString(R.string.mailbox_newest_window) to {
-            cachedOffset = 0
-            renderCache(focusFirst = true)
-        })
-        val nOut = db.pendingCount(PendingMail.OUTBOX, account.id)
-        entries.add(getString(R.string.drafts_title) to { draftsList() })
-        entries.add(getString(R.string.menu_outbox_fmt, nOut) to { outboxList() })
-        entries.add(getString(R.string.sent_copy_menu) to { showSentCopyStatus() })
-        entries.add(getString(R.string.draft_sync_menu) to { PendingMail.showDraftSyncStatus(this, account.id) })
-        val markProgress = MailboxMarkRead.status(account.id, folder)
-        if (markProgress?.running == true) {
-            entries.add(getString(R.string.mark_read_background_running, markProgress.verified) to { showMarkReadProgress() })
-        } else {
-            entries.add(getString(R.string.menu_mark_all_read) to { markAllRead() })
-            if (markProgress != null) entries.add(getString(R.string.mark_read_background_result) to { showMarkReadProgress() })
-        }
-        entries.add(
-            getString(if (Settings.threaded(this)) R.string.menu_threads_off else R.string.menu_threads_on) to {
-                Settings.setThreaded(this, !Settings.threaded(this))
-                openThread = null
-                updateTitle()
-                renderCache(focusFirst = true)
+        var chosen: Int? = null
+        val dialog = AlertDialog.Builder(this).setTitle(R.string.list_soft_menu)
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which -> chosen = which }
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+        dialog.window?.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+        dialog.listView?.apply { requestFocus(); setSelection(0) }
+        dialog.setOnDismissListener {
+            val action = chosen?.let(entries::getOrNull)?.second ?: return@setOnDismissListener
+            val revision = navigationRevision
+            lifecycleScope.launch {
+                fun current() = visit == folderVisit && revision == navigationRevision && target == currentTarget() &&
+                    engine.isCurrent(owner) && owner == syncEntry &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
+                repeat(8) { if (current() && !hasWindowFocus()) delay(25) }
+                if (current() && hasWindowFocus()) action()
             }
-        )
-        entries.add(getString(R.string.menu_accounts) to {
-            // Back to the account list already underneath, if there is one.
-            startActivity(Intent(this, AccountsActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-        })
-        entries.add(getString(R.string.menu_settings) to {
-            startActivity(Intent(this, SettingsActivity::class.java))
-        })
-        AlertDialog.Builder(this)
-            .setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second() }
-            .showWithSoftKeys()
+        }
     }
 
     // ---- Long-press message actions ----
@@ -1678,41 +1762,30 @@ class MessageListActivity : SoftKeyActivity() {
         selectionSoftKeys()
     }
 
-    private fun selectionSoftKeys() = setSoftKeys(
-        getString(R.string.select_soft_done), { endSelect() },
-        getString(R.string.select_actions), { bulkActions() }
-    )
+    private fun selectionSoftKeys() {
+        setCenterHint(getString(R.string.mailbox_toggle))
+        findViewById<Button>(R.id.composeButton).apply {
+            setText(R.string.select_soft_done)
+            setOnClickListener { endSelect() }
+        }
+        findViewById<Button>(R.id.moreButton).setText(R.string.select_actions)
+        setSoftKeys(getString(R.string.select_soft_done), { endSelect() },
+            getString(R.string.select_actions), { bulkActions() })
+    }
 
     /** Soft keys (when enabled): most-used actions for this screen. */
-    private fun normalSoftKeys() = setSoftKeys(
-        getString(R.string.list_soft_menu), { listSoftMenu() },
-        getString(R.string.list_compose), { compose() }
-    )
-
-    private fun listSoftMenu() {
-        val owner = account
-        val visit = folderVisit
-        var chosen: Int? = null
-        val dialog = AlertDialog.Builder(this)
-            .setItems(arrayOf(getString(R.string.list_refresh), getString(R.string.list_folders),
-                getString(R.string.list_more))) { _, choice -> chosen = choice }
-            .showWithSoftKeys()
-        dialog.listView?.apply {
-            requestFocus()
-            setSelection(0)
+    private fun normalSoftKeys() {
+        setCenterHint(getString(R.string.structured_open))
+        findViewById<Button>(R.id.composeButton).apply {
+            setText(R.string.list_compose)
+            setOnClickListener { compose() }
         }
-        dialog.setOnDismissListener {
-            val choice = chosen ?: return@setOnDismissListener
-            val id = listOf(R.id.refreshButton, R.id.foldersButton, R.id.moreButton)[choice]
-            val revision = navigationRevision
-            lifecycleScope.launch {
-                fun current() = account == owner && visit == folderVisit && revision == navigationRevision &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
-                repeat(8) { if (current() && !hasWindowFocus()) delay(25) }
-                if (current() && hasWindowFocus()) findViewById<Button>(id).performClick()
-            }
-        }
+        findViewById<Button>(R.id.moreButton).setText(R.string.list_soft_menu)
+        setSoftKeys(getString(R.string.list_soft_menu), { listSoftMenu() },
+            getString(R.string.list_compose), { compose() })
     }
+
+    private fun listSoftMenu() = moreMenu()
 
     private fun endSelect() {
         selectionTarget = null
@@ -1902,7 +1975,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun withBody(
         source: MailDb.CachedMessage, replying: Boolean,
-        block: (MessageComposeActions.PreparedSource, () -> Boolean) -> AlertDialog?
+        block: suspend (MessageComposeActions.PreparedSource, () -> Boolean) -> AlertDialog?
     ) {
         if (source.folder != folder) return
         cancelOwnedRequests()

@@ -7,7 +7,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="12dp">
+        android:padding="6dp">
 
         <TextView android:id="@+id/composeTitle"
             android:layout_width="match_parent"
@@ -16,6 +16,11 @@
             android:singleLine="true" android:ellipsize="end"
             android:paddingBottom="6dp" />
 
+        <TextView android:id="@+id/replyRecipientSummary"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:visibility="gone" android:clickable="true" android:focusable="true"
+            android:background="@drawable/focus_bg" android:padding="4dp"
+            android:maxLines="3" android:ellipsize="end" />
         <EditText android:id="@+id/composeTo"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="@string/hint_to" android:inputType="textEmailAddress" />
@@ -24,7 +29,7 @@
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="@string/hint_cc" android:inputType="textEmailAddress" />
 
-        <LinearLayout
+        <LinearLayout android:id="@+id/composeContactButtons"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:orientation="horizontal">
             <Button android:id="@+id/contactsToButton" style="@style/DMail.Button"
@@ -46,7 +51,7 @@
             android:hint="@string/hint_body"
             android:inputType="textMultiLine|textCapSentences"
             android:gravity="top"
-            android:minLines="8" />
+            android:minLines="5" />
 
         <LinearLayout android:id="@+id/replyQuotePanel"
             android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -59,18 +64,27 @@
                 android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:padding="6dp" android:textSize="14sp"
                 android:focusable="false" android:textIsSelectable="false" />
+            <Button android:id="@+id/replyQuotePrevious" style="@style/DMail.Button"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/compose_quote_previous_page" android:visibility="gone" />
             <Button android:id="@+id/replyQuoteMore" style="@style/DMail.Button"
                 android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:text="@string/reply_quote_more" android:visibility="gone" />
             <Button android:id="@+id/replyQuoteEdit" style="@style/DMail.Button"
                 android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:text="@string/reply_quote_edit" />
+            <Button android:id="@+id/replyQuoteCancel" style="@style/DMail.Button"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/compose_quote_cancel_edit" android:visibility="gone" />
             <EditText android:id="@+id/replyQuoteEditor"
                 android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:inputType="textMultiLine|textCapSentences" android:gravity="top"
                 android:hint="@string/reply_quote_editor_hint" android:visibility="gone" />
         </LinearLayout>
 
+        <TextView android:id="@+id/composeImportStatus" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:visibility="gone" android:padding="4dp"
+            android:textSize="12sp" />
         <TextView android:id="@+id/attachedLabel"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:textSize="12sp"

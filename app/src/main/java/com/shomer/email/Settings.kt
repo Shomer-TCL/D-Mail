@@ -48,9 +48,13 @@ object Settings {
     fun readFont(ctx: Context): String = p(ctx).getString("readFont", "sans") ?: "sans"
     fun setReadFont(ctx: Context, v: String) = p(ctx).edit().putString("readFont", v).apply()
 
-    /** Pro default message view: "text" | "textimg" | "html". */
-    fun viewMode(ctx: Context): String = p(ctx).getString("viewMode", "textimg") ?: "textimg"
-    fun setViewMode(ctx: Context, v: String) = p(ctx).edit().putString("viewMode", v).apply()
+    /** Image-capable edition default reader: text | textimg | html | explicit auto. */
+    fun viewMode(ctx: Context): String = p(ctx).getString("viewMode", "textimg")
+        ?.takeIf { it in setOf("text", "textimg", "html", "auto") } ?: "textimg"
+    fun setViewMode(ctx: Context, v: String) {
+        require(v in setOf("text", "textimg", "html", "auto"))
+        p(ctx).edit().putString("viewMode", v).apply()
+    }
 
     /** Conversation view on the message list. */
     fun threaded(ctx: Context): Boolean = p(ctx).getBoolean("threaded", false)

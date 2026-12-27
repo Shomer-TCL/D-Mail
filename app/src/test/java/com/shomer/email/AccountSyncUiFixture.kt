@@ -55,6 +55,9 @@ internal fun accountRow(activity: AccountsActivity, email: String): View? {
 }
 
 internal fun accountLabel(activity: AccountsActivity, email: String): String? =
+    accountRow(activity, email)?.findViewById<TextView>(R.id.accountUnread)?.contentDescription?.toString()
+
+internal fun accountVisibleCount(activity: AccountsActivity, email: String): String? =
     accountRow(activity, email)?.findViewById<TextView>(R.id.accountUnread)?.text?.toString()
 
 internal fun accountUiState(activity: AccountsActivity): String {

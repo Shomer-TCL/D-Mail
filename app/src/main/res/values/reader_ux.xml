@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reader_mode_text">Text only</string>
+    <string name="reader_mode_manual">Text + images (on OK)</string>
+    <string name="reader_mode_embedded">Formatted + embedded images</string>
+    <string name="reader_mode_auto">Formatted + all images (auto)</string>
+    <string name="reader_mode_auto_warning">External images will load automatically while you read. The outside server may see your IP address and use the image request to tell that you opened an email. Only choose this mode if you want that.</string>
+    <string name="reader_mode_auto_enable">Enable automatic images</string>
+    <string name="reader_position_fmt">%1$d/%2$d</string>
+    <string name="reader_embedded_image">Embedded image · OK to load</string>
+    <string name="reader_external_image">External image · OK to load</string>
+    <string name="reader_image_loading">Loading image…</string>
+    <string name="reader_image_retry">Image not loaded · Retry</string>
+    <string name="reader_image_unavailable">Image unavailable</string>
+</resources>

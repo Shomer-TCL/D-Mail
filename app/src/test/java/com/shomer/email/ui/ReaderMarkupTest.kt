@@ -32,7 +32,7 @@ class ReaderMarkupTest {
         val html = """<a href="dimg:0">unsupported link</a><img src="https://example.com/image.png">"""
         val result = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.HTML, true, true, emptyMap())
         assertEquals(ReaderMarkup.Action.Image("https://example.com/image.png"), result.actions.values.single())
-        assertTrue(result.body.contains("[image]"))
+        assertTrue(result.body.contains("External image · OK to load"))
         assertFalse(result.body.contains("example.com"))
         assertFalse(result.body.contains("dimg:"))
         val next = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.HTML, true, true, emptyMap())
@@ -45,14 +45,68 @@ class ReaderMarkupTest {
         assertEquals(raster, approved.resources.values.single())
     }
 
-    @Test fun textAndImagesRetainsPlainAlternativeAndFindsHtmlImageReferences() {
-        val html = """<p>Do not duplicate alternate body</p><img src="https://example.com/picture.png">"""
+    @Test fun textAndImagesUsesCanonicalHtmlInOrderAndTextOnlyKeepsGenuinePlain() {
+        val html = """<p>Opening</p><img src="cid:figure"><p>Middle</p><img src="https://example.com/picture.png"><p>Ending</p>"""
         val result = ReaderMarkup.prepare("Plain version", html, SafeWebView.RenderMode.TEXT_IMG,
             false, false, emptyMap())
-        assertTrue(result.body.contains("Plain version"))
-        assertTrue(result.body.contains("[image]"))
-        assertFalse(result.body.contains("Do not duplicate"))
-        assertEquals(listOf("https://example.com/picture.png"), result.sources.urls)
+        val body = result.body
+        assertFalse(body.contains("Plain version"))
+        assertTrue(body.indexOf("Opening") < body.indexOf("Embedded image"))
+        assertTrue(body.indexOf("Embedded image") < body.indexOf("Middle"))
+        assertTrue(body.indexOf("Middle") < body.indexOf("External image"))
+        assertTrue(body.indexOf("External image") < body.indexOf("Ending"))
+        assertEquals(listOf("cid:figure", "https://example.com/picture.png"), result.sources.urls)
+        val text = ReaderMarkup.prepare("Plain version", html, SafeWebView.RenderMode.TEXT, false, false, emptyMap())
+        assertEquals("<pre>Plain version</pre>", text.body)
+        assertTrue(text.sources.urls.isEmpty())
+    }
+
+    @Test fun imageOnlyAlternativeCannotSilentlyReplaceMeaningfulPlainText() {
+        val result = ReaderMarkup.prepare("Report is complete", "<img src='cid:chart'>",
+            SafeWebView.RenderMode.HTML, false, false, emptyMap())
+        assertTrue(result.body.contains("Report is complete"))
+        assertTrue(result.body.contains("Embedded image"))
+        assertEquals(listOf("cid:chart"), result.sources.urls)
+    }
+
+    @Test fun repeatedReferencesKeepEveryInlinePositionButOnlyOneTypedActionAndRaster() {
+        val html = "<img src='cid:x'><p>Between</p><img src='cid:x'>"
+        val result = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.TEXT_IMG, false, false, emptyMap())
+        assertEquals(listOf("cid:x"), result.sources.urls)
+        assertEquals(1, result.actions.size)
+        assertEquals(2, Regex("Embedded image").findAll(result.body).count())
+        val raster = ReaderImages.Raster(byteArrayOf(42), "image/png", 1)
+        val loaded = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.HTML, false, false, mapOf("cid:x" to raster))
+        assertEquals(1, loaded.resources.size)
+        assertEquals(2, Regex("<img ").findAll(loaded.body).count())
+        assertTrue(loaded.actions.isEmpty())
+    }
+
+    @Test fun inlineLoadingRetryAndPermanentFailureAreDistinctAndNoActionForPermanentFailure() {
+        val html = "<img src='cid:a'><img src='cid:b'><img src='cid:c'>"
+        val presentation = ReaderMarkup.ImagePresentation(loadingSources = setOf("cid:a"),
+            failures = mapOf("cid:b" to ReaderImages.Failure.RETRYABLE, "cid:c" to ReaderImages.Failure.UNSUPPORTED))
+        val result = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.HTML, false, false,
+            emptyMap(), imagePresentation = presentation)
+        assertTrue(result.body.contains("Loading image"))
+        assertTrue(result.body.contains("Image not loaded · Retry"))
+        assertTrue(result.body.contains("Image unavailable"))
+        assertEquals(listOf(ReaderMarkup.Action.Image("cid:b")), result.actions.values.toList())
+        assertEquals(listOf("cid:a", "cid:b", "cid:c"), result.sources.urls)
+    }
+
+    @Test fun eligibleAutomaticImagesShowNeutralLoadingInsteadOfRequestingOk() {
+        val html = "<img src='cid:chart'><img src='https://example.com/figure.png'>"
+        val presentation = ReaderMarkup.ImagePresentation(automaticEnabled = true)
+        val embedded = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.HTML, false, false, emptyMap(),
+            imagePresentation = presentation)
+        assertTrue(embedded.body.contains("Loading image"))
+        assertEquals(listOf(ReaderMarkup.Action.Image("https://example.com/figure.png")), embedded.actions.values.toList())
+        val all = ReaderMarkup.prepare(null, html, SafeWebView.RenderMode.AUTO, false, false, emptyMap(),
+            imagePresentation = presentation)
+        assertEquals(2, Regex("Loading image").findAll(all.body).count())
+        assertTrue(all.actions.isEmpty())
+        assertEquals(2, all.sources.urls.size)
     }
 
     @Test fun treeWorkAndOutputAreBounded() {

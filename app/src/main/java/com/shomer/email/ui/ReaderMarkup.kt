@@ -13,10 +13,22 @@ internal object ReaderMarkup {
         data class Link(val url: String) : Action
         data class Image(val source: String) : Action
         data class MoreQuotes(val shown: Int) : Action
+        data object RetryBody : Action
     }
     data class Prepared(val body: String, val sources: ReaderImages.Sources,
         val actions: Map<String, Action>, val resources: Map<String, ReaderImages.Raster>, val limited: Boolean,
         val quoteCount: Int = 0, val actionLabels: Map<String, String> = emptyMap())
+    data class ImagePresentation(
+        val embedded: String = "Embedded image · OK to load",
+        val external: String = "External image · OK to load",
+        val loading: String = "Loading image…",
+        val retry: String = "Image not loaded · Retry",
+        val refused: String = "Image unavailable",
+        val loadingSources: Set<String> = emptySet(),
+        val failures: Map<String, ReaderImages.Failure> = emptyMap(),
+        val automaticEnabled: Boolean = false,
+        val automaticAttempted: Set<String> = emptySet()
+    )
     private const val MAX_INPUT = 256 * 1024
     private const val MAX_NODES = 5_000
     private const val MAX_ACTIONS = 512
@@ -31,13 +43,19 @@ internal object ReaderMarkup {
     fun prepare(plain: String?, html: String?, mode: SafeWebView.RenderMode, showLinks: Boolean,
                 contacts: Boolean, images: Map<String, ReaderImages.Raster>,
                 quoteLimit: Int = ReaderQuotes.PAGE, original: Boolean = false,
-                moreLabel: String = "Load 3 more", checkActive: () -> Unit = {}): Prepared {
+                moreLabel: String = "Load 3 more", imagePresentation: ImagePresentation = ImagePresentation(),
+                uncompactedLabel: String = "Remaining quoted text (not compacted)",
+                checkActive: () -> Unit = {}): Prepared {
         val plainInput = plain.orEmpty()
         val detectedHtml = ReaderLiteralHtml.recognize(truncateUtf16(plainInput, MAX_INPUT))
+        // The two image-bearing visual styles consume one canonical HTML
+        // alternative, keeping actual image positions, headings and quotes.
+        // Text only retains genuine plain text if supplied. A malformed document
+        // in a plain MIME part still goes through the bounded HTML parser.
         val useHtmlPart = !html.isNullOrBlank() &&
-            (mode == SafeWebView.RenderMode.HTML || plain.isNullOrBlank() || detectedHtml != null)
+            (mode.images || plain.isNullOrBlank() || detectedHtml != null)
         val markup = useHtmlPart || detectedHtml != null
-        val rich = markup && mode == SafeWebView.RenderMode.HTML
+        val rich = markup && mode.formatted
         val input = if (useHtmlPart) html.orEmpty() else detectedHtml ?: plainInput
         val output = StringBuilder()
         val nonce = UUID.randomUUID().toString()
@@ -45,7 +63,7 @@ internal object ReaderMarkup {
         val resources = linkedMapOf<String, ReaderImages.Raster>()
         val actions = linkedMapOf<String, Action>()
         val actionLabels = linkedMapOf<String, String>()
-        var sourceCount = 0
+        val imageActionIds = linkedMapOf<String, String>()
         var imageLimited = false
         var limited = input.length > MAX_INPUT || (!useHtmlPart && plainInput.length > MAX_INPUT)
         fun href(action: Action, label: String? = null): String? {
@@ -79,24 +97,46 @@ internal object ReaderMarkup {
             output.append(escape(value.substring(end)))
         }
         fun image(raw: String, linkedHref: String? = null) {
-            if (mode == SafeWebView.RenderMode.TEXT) return
+            if (!mode.images) return
             val source = raw.trim()
-            if (++sourceCount > ReaderImages.MAX_IMAGES || !ReaderImages.allowedReference(source)) {
+            if (!ReaderImages.allowedReference(source) ||
+                source !in sources && sources.size >= ReaderImages.MAX_IMAGES) {
                 imageLimited = true
                 return
             }
-            sources.add(source)
             val raster = images[source]
             if (raster != null) {
+                sources.add(source)
                 val url = "${ReaderImages.ORIGIN}/$nonce/${resources.size}"
-                resources[url] = raster
+                // Preserve repeated visual positions but reuse the exact raster URL.
+                val local = resources.entries.firstOrNull { it.value === raster }?.key ?: url.also { resources[it] = raster }
                 if (linkedHref != null) output.append("<a href=\"$linkedHref\">")
-                output.append("<img src=\"$url\" alt=\"\">")
+                output.append("<img src=\"$local\" alt=\"\">")
                 if (linkedHref != null) output.append("</a>")
+                return
+            }
+            val failure = imagePresentation.failures[source]
+            val pendingAutomatic = imagePresentation.automaticEnabled && source !in imagePresentation.automaticAttempted &&
+                failure == null && (if (ReaderImages.embedded(source)) mode.autoEmbedded else mode.autoRemote)
+            val loading = source in imagePresentation.loadingSources || pendingAutomatic
+            val label = when {
+                loading -> imagePresentation.loading
+                failure == ReaderImages.Failure.TOO_LARGE || failure == ReaderImages.Failure.UNSUPPORTED -> imagePresentation.refused
+                failure != null -> imagePresentation.retry
+                ReaderImages.embedded(source) -> imagePresentation.embedded
+                else -> imagePresentation.external
+            }
+            if (loading || failure == ReaderImages.Failure.TOO_LARGE ||
+                failure == ReaderImages.Failure.UNSUPPORTED) {
+                sources.add(source)
+                output.append("<span class=\"dmail-image-status\">${escape(label)}</span>")
             } else {
-                val action = href(Action.Image(source))
+                val action = imageActionIds[source] ?: href(Action.Image(source), label)?.also { imageActionIds[source] = it }
                 if (action == null) imageLimited = true
-                else output.append("<a href=\"$action\">[image]</a>")
+                else {
+                    sources.add(source)
+                    output.append("<a class=\"dmail-image-action\" href=\"$action\">${escape(label)}</a>")
+                }
             }
         }
         val truncated = truncateUtf16(input, MAX_INPUT)
@@ -127,7 +167,9 @@ internal object ReaderMarkup {
             closePart()
             for (part in plan.prior.take(shown)) {
                 if (output.length >= MAX_OUTPUT || limited) { limited = true; break }
-                openQuote(part.header)
+                val header = if (part.uncompacted) listOfNotNull(uncompactedLabel, part.header).joinToString("\n")
+                    else part.header
+                openQuote(header)
                 render(part.body)
                 closeQuote()
             }
@@ -136,30 +178,19 @@ internal object ReaderMarkup {
             val plan = if (!limited && !original) ReaderQuotes.plain(truncated, checkActive) else null
             if (plan == null) { openPart(); text(truncated, linkify = true) }
             else compact(plan) { text(it, linkify = true) }
-            if (mode == SafeWebView.RenderMode.TEXT_IMG && !html.isNullOrBlank()) {
-                // Multipart/alternative often supplies both plain text and HTML.
-                // Keep the plain version; only surface image placeholders from the alternate.
-                if (plan != null) openPart()
-                val root = MailText.parsedBody(truncateUtf16(html, MAX_INPUT))
-                val nodes = ArrayDeque<Node>()
-                root.childNodes().asReversed().forEach(nodes::addLast)
-                var inspected = 0
-                while (nodes.isNotEmpty() && inspected++ < MAX_NODES && sourceCount <= ReaderImages.MAX_IMAGES) {
-                    if (inspected % 64 == 0) checkActive()
-                    val next = nodes.removeLast() as? Element ?: continue
-                    if (next.normalName() in hidden) continue
-                    if (next.normalName() == "img") {
-                        val count = sources.size
-                        image(next.attr("src"))
-                        if (sources.size > count) output.append('\n')
-                    } else next.childNodes().asReversed().forEach(nodes::addLast)
-                }
-                if (nodes.isNotEmpty()) imageLimited = true
-                if (plan != null) closePart()
-            }
             if (plan == null) closePart()
         } else {
-            val root = MailText.parsedBody(truncated)
+            val root = MailText.parsedBody(truncated, maxDepth = ReaderQuotes.HTML_PARSE_DEPTH)
+            if (useHtmlPart && plainInput.isNotBlank() && detectedHtml == null &&
+                !hasVisibleText(root, checkActive)) {
+                // Image-only/empty HTML alternate does not replace the actual
+                // plaintext message. No placement is invented: render that
+                // part first, then the separately supplied visual document.
+                output.append("<pre>")
+                text(truncateUtf16(plainInput, MAX_INPUT), linkify = true)
+                output.append("</pre>")
+                if (plainInput.length > MAX_INPUT) limited = true
+            }
             data class Frame(val node: Node, val insideAnchor: Boolean, val anchor: String? = null,
                              val close: String? = null)
             var count = 0
@@ -225,6 +256,21 @@ internal object ReaderMarkup {
 
     /** Labels may only summarize text the reader would render. In particular,
      * don't include script/form/template/other suppressed descendants in the picker. */
+    private fun hasVisibleText(root: Element, checkActive: () -> Unit): Boolean {
+        val nodes = ArrayDeque<Node>()
+        root.childNodes().asReversed().forEach(nodes::addLast)
+        var visited = 0
+        while (nodes.isNotEmpty() && visited++ < MAX_NODES) {
+            if (visited % 64 == 0) checkActive()
+            when (val node = nodes.removeLast()) {
+                is TextNode -> if (node.wholeText.isNotBlank()) return true
+                is Element -> if (node.normalName() !in hidden)
+                    node.childNodes().asReversed().forEach(nodes::addLast)
+            }
+        }
+        return false
+    }
+
     private fun anchorLabel(element: Element): String {
         val pending = ArrayDeque<Node>()
         element.childNodes().asReversed().forEach(pending::addLast)

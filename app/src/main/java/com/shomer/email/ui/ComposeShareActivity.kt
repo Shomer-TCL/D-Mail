@@ -9,6 +9,10 @@ import android.os.Process
 import android.content.DialogInterface
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.shomer.email.R
 import com.shomer.email.security.AccountStore
 import com.shomer.email.FlavorConfig
@@ -35,48 +39,52 @@ class ComposeShareActivity : AppCompatActivity() {
                 android.widget.Toast.LENGTH_LONG).show()
             finish()
         }
-        val accounts = try { AccountStore.list(this) } catch (_: AccountStore.Unavailable) {
-            reportAccountFailure()
-            return
-        }
-        fun open(id: String) {
-            if (isFinishing) return
-            try {
-                if (AccountStore.get(this, id) == null) {
-                    android.widget.Toast.makeText(this, R.string.compose_account_unavailable,
+        setContentView(R.layout.compose_opening)
+        lifecycleScope.launch {
+            val accounts = try { withContext(Dispatchers.IO) { AccountStore.list(this@ComposeShareActivity) } }
+            catch (_: AccountStore.Unavailable) { reportAccountFailure(); return@launch }
+            if (isFinishing || isDestroyed) return@launch
+            var opening = false
+            fun open(id: String) {
+                if (isFinishing || opening) return
+                opening = true
+                lifecycleScope.launch {
+                    val selected = try { withContext(Dispatchers.IO) { AccountStore.get(this@ComposeShareActivity, id) } }
+                    catch (_: AccountStore.Unavailable) { reportAccountFailure(); return@launch }
+                    if (isFinishing || isDestroyed) return@launch
+                    if (selected == null) {
+                        android.widget.Toast.makeText(this@ComposeShareActivity, R.string.compose_account_unavailable,
+                            android.widget.Toast.LENGTH_LONG).show()
+                        finish()
+                        return@launch
+                    }
+                    val rejectedFiles = handoff.getBooleanExtra(EXTRA_SHARE_REJECTED_FILES, false)
+                    handoff.removeExtra(EXTRA_SHARE_REJECTED_FILES)
+                    val opened = runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }.isSuccess
+                    if (!opened || rejectedFiles) {
+                        val notice = if (opened) R.string.compose_share_files_unavailable else R.string.compose_share_unavailable
+                        android.widget.Toast.makeText(this@ComposeShareActivity, notice, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                    finish()
+                }
+            }
+            when (accounts.size) {
+                0 -> {
+                    android.widget.Toast.makeText(this@ComposeShareActivity, R.string.compose_account_unavailable,
                         android.widget.Toast.LENGTH_LONG).show()
                     finish()
-                    return
                 }
-            } catch (_: AccountStore.Unavailable) {
-                reportAccountFailure()
-                return
+                1 -> open(accounts.single().id)
+                else -> AlertDialog.Builder(this@ComposeShareActivity)
+                    .setTitle(R.string.compose_share_account)
+                    .setItems(accounts.map { it.email }.toTypedArray()) { _, which -> open(accounts[which].id) }
+                    .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
+                    .setOnCancelListener { finish() }
+                    .showWithSoftKeys().getButton(DialogInterface.BUTTON_NEGATIVE).apply {
+                        isFocusableInTouchMode = true
+                        requestFocus()
+                    }
             }
-            val rejectedFiles = handoff.getBooleanExtra(EXTRA_SHARE_REJECTED_FILES, false)
-            handoff.removeExtra(EXTRA_SHARE_REJECTED_FILES)
-            val opened = runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }.isSuccess
-            if (!opened || rejectedFiles) {
-                val notice = if (opened) R.string.compose_share_files_unavailable else R.string.compose_share_unavailable
-                android.widget.Toast.makeText(this, notice, android.widget.Toast.LENGTH_LONG).show()
-            }
-            finish()
-        }
-        when (accounts.size) {
-            0 -> {
-                android.widget.Toast.makeText(this, R.string.compose_account_unavailable,
-                    android.widget.Toast.LENGTH_LONG).show()
-                finish()
-            }
-            1 -> open(accounts.single().id)
-            else -> AlertDialog.Builder(this)
-                .setTitle(R.string.compose_share_account)
-                .setItems(accounts.map { it.email }.toTypedArray()) { _, which -> open(accounts[which].id) }
-                .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
-                .setOnCancelListener { finish() }
-                .showWithSoftKeys().getButton(DialogInterface.BUTTON_NEGATIVE).apply {
-                    isFocusableInTouchMode = true
-                    requestFocus()
-                }
         }
     }
 

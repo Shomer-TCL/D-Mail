@@ -95,7 +95,7 @@ class AccountNavigationTest {
             val activity = controller.get()
             assertNull("Default-engine regression must not inject a replacement", activity.syncEngineOverride)
             awaitInboxBound(activity, "Default actual Inbox did not bind after exact route preparation")
-            assertTrue(activity.findViewById<TextView>(R.id.listTitle).text.toString().contains("Default fixture"))
+            assertTrue(activity.findViewById<TextView>(R.id.mailboxSubtitle).text.toString().contains("Default fixture"))
             val adapter = activity.findViewById<RecyclerView>(R.id.messageList).adapter as MessageAdapter
             awaitSyncUi("Default actual Inbox did not render the exact cached UID",
                 { "rows=${adapter.itemCount}, first=${adapter.keyAt(0)}" }) {

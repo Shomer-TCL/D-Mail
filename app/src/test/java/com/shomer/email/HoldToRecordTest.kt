@@ -40,7 +40,7 @@ class HoldToRecordTest {
         AccountStore.save(context, MailAccount(id, "", "voice@example.test", "unused",
             "imap.example.test", 993, true, "smtp.example.test", 465, true))
         val controller = Robolectric.buildActivity(ComposeActivity::class.java,
-            Intent(context, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)).setup()
+            Intent(context, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)).setup().awaitComposer()
         val activity = controller.get()
         val body = activity.findViewById<EditText>(R.id.composeBody)
         assertTrue(body.requestFocus())

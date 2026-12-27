@@ -29,7 +29,7 @@ class ComposeRecoveryCheckpointTest {
         assertEquals(saved.getString("composeRecoveryCheckpoint"), journal.get(token)?.resumeCheckpoint)
         journal.remove(token) // Simulate a restart after loss of the private file, not a UI discard.
 
-        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved)
+        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved).awaitComposer()
         try {
             assertTrue(restored.get().isFinishing)
             assertNull(restored.get().findViewById<EditText>(R.id.composeBody))
@@ -49,7 +49,7 @@ class ComposeRecoveryCheckpointTest {
             draft = current.draft.copy(body = "Previous durable edit"))
         journal.put(older)
 
-        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved)
+        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved).awaitComposer()
         try {
             assertTrue(restored.get().isFinishing)
             assertNull(restored.get().findViewById<EditText>(R.id.composeBody))
@@ -61,7 +61,7 @@ class ComposeRecoveryCheckpointTest {
 
     @Test fun unchangedSeedStillRecreatesWithoutPrivateCheckpointOrBundleText() {
         val intent = intent("unchanged-seed").putExtra(ComposeActivity.EXTRA_BODY, "Seed from original Intent")
-        val editor = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+        val editor = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
         val saved = Bundle()
         val startingField = editor.get().findViewById<EditText>(R.id.composeBody)
         assertFalse(startingField.isSaveEnabled)
@@ -69,7 +69,7 @@ class ComposeRecoveryCheckpointTest {
         assertNull(saved.getString("composeRecoveryCheckpoint"))
         assertFalse(saved.getBoolean("composeRecoveryRequired"))
 
-        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved)
+        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved).awaitComposer()
         try {
             assertFalse(restored.get().isFinishing)
             assertEquals("Seed from original Intent", restored.get().findViewById<EditText>(R.id.composeBody).text.toString())
@@ -80,7 +80,7 @@ class ComposeRecoveryCheckpointTest {
 
     @Test fun terminalBackExitCannotReseedAnEditorWhenLifecycleStillRecreatesIt() {
         val intent = intent("closed-editor").putExtra(ComposeActivity.EXTRA_BODY, "Unchanged starting text")
-        val editor = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+        val editor = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
         @Suppress("DEPRECATION")
         editor.get().onBackPressed()
         assertTrue(editor.get().isFinishing)
@@ -88,7 +88,7 @@ class ComposeRecoveryCheckpointTest {
         editor.pause().saveInstanceState(saved).stop().destroy()
         assertTrue(saved.getBoolean("composeEditorClosed"))
 
-        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved)
+        val restored = Robolectric.buildActivity(ComposeActivity::class.java, intent).create(saved).awaitComposer()
         try {
             assertTrue(restored.get().isFinishing)
             assertNull(restored.get().findViewById<EditText>(R.id.composeBody))
@@ -98,7 +98,7 @@ class ComposeRecoveryCheckpointTest {
     }
 
     private fun savedDirtyEditor(intent: Intent): Bundle {
-        val editor = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+        val editor = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
         val body = editor.get().findViewById<EditText>(R.id.composeBody)
         assertFalse(body.isSaveEnabled)
         body.setText("Latest private edit")

@@ -1,9 +1,7 @@
 package com.shomer.email
 
-/** D-Mail Max: like Pro, but user-approved remote images are loaded by the
- *  WebView itself (native <img> loading) instead of app-fetched data URIs —
- *  for devices whose WebView struggles with large data URIs. Embedded cid:
- *  images still come over IMAP. Still nothing loads without a user action. */
+/** D-Mail Max: attachments and validated raster images using the shared bounded app-side loader.
+ * WEBVIEW_IMAGES is the historical edition identity flag, not a WebView networking permission. */
 object FlavorConfig {
     const val NAME = "gefilte"
     const val ATTACHMENTS = true

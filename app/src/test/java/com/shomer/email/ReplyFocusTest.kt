@@ -8,6 +8,8 @@ import android.view.View
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.PendingMail
+import com.shomer.email.mail.ImapService
+import kotlinx.coroutines.runBlocking
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.ComposeActivity
 import com.shomer.email.ui.MessageComposeActions
@@ -34,6 +36,7 @@ class ReplyFocusTest {
     private fun seed() {
         AccountStore.save(ctx, account)
         Settings.setSignature(ctx, account.id, "My signature")
+        assertTrue(MailDb.get(ctx).observeMailbox(account.id, "INBOX", 42L, ImapService.observationBarrier()))
     }
 
     private fun actionIntent(reply: Boolean, all: Boolean = false): Intent {
@@ -41,8 +44,10 @@ class ReplyFocusTest {
         // routing, source without Message-ID, and bounded quoted-text preparation.
         val owner = Robolectric.buildActivity(Activity::class.java).setup()
         try {
-            if (reply) assertNull(MessageComposeActions.reply(owner.get(), account, source, all))
-            else assertNull(MessageComposeActions.forward(owner.get(), account, source))
+            runBlocking {
+                if (reply) assertNull(MessageComposeActions.reply(owner.get(), account, source, all))
+                else assertNull(MessageComposeActions.forward(owner.get(), account, source))
+            }
             return checkNotNull(shadowOf(owner.get()).nextStartedActivity)
         } finally {
             owner.pause().stop().destroy()
@@ -55,7 +60,7 @@ class ReplyFocusTest {
             val intent = actionIntent(reply = true, all = all)
             assertTrue(intent.getBooleanExtra(ComposeActivity.EXTRA_FOCUS_REPLY_BODY, false))
             assertEquals("", intent.getStringExtra(ComposeActivity.EXTRA_IN_REPLY_TO))
-            val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+            val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
             try {
                 val activity = controller.get()
                 val body = activity.findViewById<EditText>(R.id.composeBody)
@@ -66,8 +71,14 @@ class ReplyFocusTest {
                 assertFalse(body.text.toString().contains("> Original message"))
                 val quote = activity.findViewById<EditText>(R.id.replyQuoteEditor)
                 assertEquals(View.GONE, quote.visibility)
+                assertEquals("", quote.text.toString()) // no eager large hidden EditText
+                awaitComposeCondition("Previous message preview") {
+                    activity.findViewById<TextView>(R.id.replyQuotePreview).text.toString() == "Original message"
+                }
+                activity.findViewById<View>(R.id.replyQuoteEdit).performClick()
                 assertEquals("\n\n> Original message", quote.text.toString())
-                assertEquals("Original message", activity.findViewById<TextView>(R.id.replyQuotePreview).text.toString())
+                activity.findViewById<View>(R.id.replyQuoteCancel).performClick()
+                assertEquals("", quote.text.toString())
                 assertEquals(all, activity.findViewById<EditText>(R.id.composeCc).text.contains("copy@example.test"))
             } finally {
                 controller.pause().stop().destroy()
@@ -81,7 +92,7 @@ class ReplyFocusTest {
             actionIntent(reply = false))
         for (intent in intents) {
             assertFalse(intent.getBooleanExtra(ComposeActivity.EXTRA_FOCUS_REPLY_BODY, false))
-            val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+            val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
             try {
                 val activity = controller.get()
                 assertFalse(activity.findViewById<EditText>(R.id.composeBody).hasFocus())
@@ -94,25 +105,64 @@ class ReplyFocusTest {
 
     @Test fun recreationPreservesUserChosenFocusAndSelectionInsteadOfResettingReply() {
         seed()
-        val controller = Robolectric.buildActivity(ComposeActivity::class.java, actionIntent(reply = true)).setup()
+        val intent = actionIntent(reply = true)
+        val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent)
+            .setup().awaitComposer().windowFocusChanged(true)
+        val state = android.os.Bundle()
+        val originalText: String
         try {
             val original = controller.get()
+            awaitSyncUi("Reply preview and original window must be ready") {
+                original.findViewById<TextView>(R.id.replyQuotePreview).text.toString() == "Original message" &&
+                    original.window.decorView.hasWindowFocus()
+            }
+            layoutFlip(original)
+            original.findViewById<View>(R.id.replyRecipientSummary).performClick()
             val subject = original.findViewById<EditText>(R.id.composeSubject)
+            val body = original.findViewById<EditText>(R.id.composeBody)
+            // Settle real expanded ScrollView bounds, then simulate navigation
+            // from the body to the subject. A collapsed, unmeasured header can
+            // otherwise take focus back during Robolectric's first traversal.
+            layoutFlip(original)
+            shadowOf(android.os.Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+            layoutFlip(original)
+            assertTrue(subject.isShown)
+            assertTrue(body.requestFocus())
+            body.setSelection(4)
             assertTrue(subject.requestFocus())
             subject.setSelection(2)
-            val body = original.findViewById<EditText>(R.id.composeBody)
-            body.setSelection(4)
-            val originalText = body.text.toString()
-            controller.recreate()
-            val restored = controller.get()
+            // The real focus request and both carets are confirmed before
+            // pausing. Robolectric can clear the entire window focus during
+            // synthetic frame delivery; the actual saved state below verifies
+            // that losing window focus does not erase the user's editor choice.
+            assertTrue("User-selected subject has focus", subject.hasFocus())
+            assertSame(subject, original.window.decorView.findFocus())
+            assertEquals(2, subject.selectionStart)
+            assertEquals(4, body.selectionStart)
+            originalText = body.text.toString()
+        } finally {
+            controller.pause().saveInstanceState(state).stop().destroy()
+        }
+        // Prove the real lifecycle saved the user's focus and caret, rather
+        // than injecting a fabricated target into the restoration bundle.
+        assertEquals(R.id.composeSubject, state.getInt("focus"))
+        assertArrayEquals(intArrayOf(2, 2), state.getIntArray("selection:${R.id.composeSubject}"))
+        assertArrayEquals(intArrayOf(4, 4), state.getIntArray("selection:${R.id.composeBody}"))
+        val restoredController = Robolectric.buildActivity(ComposeActivity::class.java, intent)
+            .create(state).start().restoreInstanceState(state).resume().visible()
+            .awaitComposer().windowFocusChanged(true)
+        try {
+            val restored = restoredController.get()
             val restoredSubject = restored.findViewById<EditText>(R.id.composeSubject)
             val restoredBody = restored.findViewById<EditText>(R.id.composeBody)
-            assertTrue(restoredSubject.hasFocus())
+            layoutFlip(restored)
+            assertTrue("Restored subject has actual focus after layout", restoredSubject.hasFocus())
+            assertSame(restoredSubject, restored.window.decorView.findFocus())
             assertEquals(2, restoredSubject.selectionStart)
             assertEquals(4, restoredBody.selectionStart)
             assertEquals(originalText, restoredBody.text.toString())
         } finally {
-            controller.pause().stop().destroy()
+            restoredController.pause().stop().destroy()
         }
     }
 
@@ -122,7 +172,7 @@ class ReplyFocusTest {
         val id = db.savePending(PendingMail.DRAFTS, MailDb.Pending(accountId = account.id,
             to = "sender@example.test", cc = "", subject = "Draft reply", body = "Preserved draft"))
         val intent = actionIntent(reply = true).putExtra(ComposeActivity.EXTRA_DRAFT_ID, id)
-        val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup()
+        val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
         try {
             val body = controller.get().findViewById<EditText>(R.id.composeBody)
             assertEquals("Preserved draft", body.text.toString())

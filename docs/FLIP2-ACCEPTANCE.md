@@ -96,9 +96,17 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
 
 - Open a synthetic message with oversized text, many MIME parts, and many
   large inline images. Keep the handset usable and show that some content was
-  omitted. Try repeated Load images, switch messages or view modes during
-  loading, and verify no older image result appears in the new view. Kosher and
-  Plus must retain their existing image restrictions.
+  omitted. In Pro/Max exercise all four modes; formatted mode automatically
+  loads embedded rasters only, and the fourth mode requests explicit consent
+  before loading external images. Cancel that consent from the keypad, then
+  accept it deliberately. Try repeated Load images, switch messages or view
+  modes during loading, and verify no older image result appears in the new view.
+  Kosher and Plus must retain their existing image restrictions.
+- On an upgraded existing installation, confirm accounts, cached mail, drafts,
+  outbox, signature, settings, and reader-mode preference remain present. Verify
+  that existing text or formatted mode does not silently enable automatic
+  external images. Test the compact account/Inbox rows, direct menu and folder
+  return position; verify Back always returns to the originating screen.
 - Save a draft with large local test attachments on slow storage. Verify that
   Saving is visible, Back cannot silently discard the only recovery copy, and
   leaving or recreating the activity does not create duplicate drafts. Force a
@@ -142,9 +150,11 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   on Send all must not reschedule B. Previously queued jobs for B follow
   their own state; this is not a pause for B's Outbox.
 - Reply to and forward a large, line-heavy synthetic message, including
-  Unicode. If a shorter quote is required, Keep editing/Cancel should be
-  available before a new composer opens. Verify the recipient and subject
-  are not silently shortened and Back leaves the original open.
+  Unicode. The composer should open with a small editable reply and a read-only
+  expandable quote, preserve exact outgoing text unless deliberately edited,
+  and keep the long-message warning when the actual draft budget is exceeded.
+  Verify the recipient and subject are not silently shortened and Back leaves
+  the original open.
 - With a synthetic IMAP test service, validate sparse UID ranges, messages
   removed during a check, and incomplete envelope results. A partial
   response must not mark that range as checked or silently skip unread mail.
@@ -190,6 +200,8 @@ keypad checks with softkeys both enabled and disabled, with no touchscreen.
   account, rotate during import, and switch between two available senders.
   Verify skipped files are visible, private cache cleanup never removes files
   explicitly saved in Downloads, and stale Reader actions do not open over
-  the newer view. For Pro/Max, turning images on in one message must never
-  enable them in another; compare text and HTML link settings. Do this after
+  the newer view. For Pro/Max, a manual image approval must never
+  carry over to another message; only the deliberately selected automatic
+  mode can load external images without a new message-level action.
+  Compare text and formatted link settings. Do this after
   the automated four-edition suite, before signing or publishing.

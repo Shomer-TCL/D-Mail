@@ -40,7 +40,7 @@ class ComposeSendReviewTest {
                 "imap.example.test", 993, true, "smtp.example.test", 465, true, senderName = senderName))
             SoftKeys.setMode(ctx, "custom")
             SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
-        }.setup()
+        }.setup().awaitComposer()
 
     private fun soft(action: Int, down: Long, repeat: Int = 0, flags: Int = 0) =
         KeyEvent(down, down + action + repeat, action, KeyEvent.KEYCODE_SOFT_RIGHT, repeat, 0, 0, 0, flags)
@@ -140,7 +140,7 @@ class ComposeSendReviewTest {
             to = "to@example.test", cc = "", subject = "Original", body = "Opened draft"))
         val controller = Robolectric.buildActivity(ComposeActivity::class.java,
             Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, name)
-                .putExtra(ComposeActivity.EXTRA_DRAFT_ID, draftId)).setup()
+                .putExtra(ComposeActivity.EXTRA_DRAFT_ID, draftId)).setup().awaitComposer()
         val activity = controller.get()
         activity.findViewById<EditText>(R.id.composeBody).setText("My separate edit")
         activity.findViewById<Button>(R.id.sendButton).performClick()

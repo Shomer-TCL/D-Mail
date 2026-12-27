@@ -129,6 +129,8 @@ class AccountRefreshNavigationTest {
                 blocked.count == 0L && accountLabel(a, slow.email) == checking(a, 617) &&
                     accountLabel(a, healthy.email) == liveLabel(a, 42)
             }
+            assertEquals("617 ~", accountVisibleCount(a, slow.email))
+            assertEquals("42", accountVisibleCount(a, healthy.email))
             assertEquals("Healthy account must have exactly one initial transport call before Back visits; calls=$calls", 1, calls[healthy.id]?.get())
             repeat(3) {
                 enterAccount(a, healthy)
@@ -186,6 +188,7 @@ class AccountRefreshNavigationTest {
                 waitFor(a, "Offline failure must retain last verified 617, not three locally cached messages") {
                     calls.get() == 1 && accountLabel(a, slow.email) == failed(a, 617)
                 }
+                assertEquals("617 ~", accountVisibleCount(a, slow.email))
                 assertEquals(617, syncFixtureIo { MailDb.get(ctx).readUnreadSummary(scope).serverCount })
                 controller.pause().resume()
                 waitFor(a, "Back during unchanged backoff must still show prior count") {
@@ -344,4 +347,40 @@ class AccountRefreshNavigationTest {
         }
     }
 
+    @Test fun touchAndKeypadBarsDoNotDuplicateControlsAndFocusStaysOnAccount() {
+        prepare(slow, healthy)
+        AccountSyncUiFixture(ctx) { account, _, _ -> ImapService.InboxUnreadTotal(
+            if (account.id == slow.id) 617 else 42, 7L) }.use { fixture ->
+            val controller = open(fixture)
+            try {
+                val a = controller.get()
+                waitFor(a, "Both visible compact account counts") {
+                    accountVisibleCount(a, slow.email) == "617" && accountVisibleCount(a, healthy.email) == "42"
+                }
+                // This fixture begins in Android touch mode. Enter keypad focus
+                // explicitly (as the native D-pad does) before asserting ownership.
+                controller.windowFocusChanged(true)
+                layoutFlip(a)
+                val row = checkNotNull(accountRow(a, healthy.email))
+                assertTrue("Enter keypad focus on the exact healthy account", row.requestFocusFromTouch())
+                assertFalse("Keypad mode established", row.isInTouchMode)
+                assertTrue("Healthy account actually owns focus", row.hasFocus())
+                assertEquals(android.view.View.VISIBLE, a.findViewById<android.view.View>(R.id.accountTouchBar).visibility)
+                SoftKeys.setCustomCodes(ctx, android.view.KeyEvent.KEYCODE_SOFT_LEFT, android.view.KeyEvent.KEYCODE_SOFT_RIGHT)
+                SoftKeys.setMode(ctx, "custom")
+                controller.pause().resume()
+                layoutFlip(a)
+                assertEquals(android.view.View.GONE, a.findViewById<android.view.View>(R.id.accountTouchBar).visibility)
+                assertEquals(android.view.View.VISIBLE, a.findViewById<android.view.View>(R.id.softkeyBar).visibility)
+                assertEquals(a.getString(R.string.list_soft_menu), a.findViewById<android.widget.TextView>(R.id.softLeftLabel).text.toString())
+                waitFor(a, "Bar change preserves existing healthy account focus") {
+                    accountRow(a, healthy.email)?.hasFocus() == true
+                }
+                assertTrue(checkNotNull(accountRow(a, healthy.email)).hasFocus())
+                SoftKeys.setMode(ctx, "off")
+                controller.pause().resume()
+                assertEquals(android.view.View.VISIBLE, a.findViewById<android.view.View>(R.id.accountTouchBar).visibility)
+            } finally { SoftKeys.setMode(ctx, "off"); controller.pause().stop().destroy() }
+        }
+    }
 }

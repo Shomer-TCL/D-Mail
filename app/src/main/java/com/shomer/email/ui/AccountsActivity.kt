@@ -83,7 +83,7 @@ class AccountsActivity : SoftKeyActivity() {
             startActivity(Intent(this, SetupActivity::class.java))
         }
         findViewById<Button>(R.id.settingsButton).setOnClickListener {
-            startActivity(Intent(this, SettingsActivity::class.java))
+            accountMenu()
         }
 
         // Snapshots contain no credentials, and the producer does all disk work on IO.
@@ -101,14 +101,17 @@ class AccountsActivity : SoftKeyActivity() {
         }
 
         // Soft keys (when enabled).
+        setCenterHint(getString(R.string.structured_open))
         setSoftKeys(
-            getString(R.string.settings), { startActivity(Intent(this, SettingsActivity::class.java)) },
+            getString(R.string.list_soft_menu), { accountMenu() },
             getString(R.string.add_account), { startActivity(Intent(this, SetupActivity::class.java)) }
         )
     }
 
     override fun onResume() {
         super.onResume()
+        findViewById<View>(R.id.accountTouchBar).visibility =
+            if (com.shomer.email.input.SoftKeys.resolve(this) != null) View.GONE else View.VISIBLE
         reload()
     }
 
@@ -186,6 +189,13 @@ class AccountsActivity : SoftKeyActivity() {
         val incoming = snapshot.rows.map(::Row)
         val sameOrder = rows.map { it.account.id } == incoming.map { it.account.id }
         shown = snapshot
+        findViewById<TextView>(R.id.accountStatus).text = when {
+            snapshot.rows.any { it.checking } -> getString(R.string.mailbox_count_checking)
+            snapshot.rows.any { it.failed } -> getString(R.string.mailbox_account_offline)
+            snapshot.rows.any { MailboxUx.countKind(it, engine.isFresh(it)) in
+                setOf(MailboxUx.CountKind.STALE, MailboxUx.CountKind.CACHED) } -> getString(R.string.mailbox_count_note)
+            else -> getString(R.string.mailbox_account_count, snapshot.rows.size)
+        }
         if (sameOrder) {
             for (i in incoming.indices) {
                 if (rows[i] != incoming[i]) {
@@ -229,6 +239,45 @@ class AccountsActivity : SoftKeyActivity() {
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
     }
 
+    private fun accountMenu() {
+        val recycler = list ?: return
+        val focused = recycler.findFocus()?.let(recycler::findContainingViewHolder)?.let(::accountAt)?.account
+            ?: rows.firstOrNull { it.account.id == lastAccountFocus }?.account
+        val entries = mutableListOf<Pair<String, () -> Unit>>()
+        if (focused != null) {
+            // Capture the exact account revision; commands from a stale menu must not target an edited account.
+            for (action in accountMenuActions(rows.map { it.account.id }, focused.id).sortedBy {
+                when (it) { AccountMenuAction.REFRESH -> 0; AccountMenuAction.EDIT -> 1;
+                    AccountMenuAction.MOVE_UP, AccountMenuAction.MOVE_DOWN -> 2; AccountMenuAction.REMOVE -> 3 }
+            }) {
+                entries += getString(action.label) to {
+                    if (engine.cachedRoster()?.entry(focused.id)?.revision == focused.revision)
+                        runAccountAction(focused, action)
+                    else reload(focused.id)
+                }
+            }
+        }
+        entries += getString(R.string.mailbox_refresh_all) to {
+            shown?.let { snapshot -> snapshot.rows.forEach { engine.requestCounts(snapshot, manualAccount = it.account.id) } }
+        }
+        entries += getString(R.string.settings) to { startActivity(Intent(this, SettingsActivity::class.java)) }
+        entries += getString(R.string.add_account) to { startActivity(Intent(this, SetupActivity::class.java)) }
+        AlertDialog.Builder(this).setTitle(focused?.let { it.displayName.ifBlank { it.email } } ?: getString(R.string.list_soft_menu))
+            .setItems(entries.map { it.first }.toTypedArray()) { _, i -> entries.getOrNull(i)?.second?.invoke() }
+            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+    }
+
+    private fun runAccountAction(account: AccountDirectory.Summary, action: AccountMenuAction) {
+        when (action) {
+            AccountMenuAction.MOVE_UP -> reorder(account.id, -1)
+            AccountMenuAction.MOVE_DOWN -> reorder(account.id, +1)
+            AccountMenuAction.REFRESH -> shown?.let { engine.requestCounts(it, manualAccount = account.id) }
+            AccountMenuAction.EDIT -> startActivity(Intent(this, SetupActivity::class.java)
+                .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, account.id))
+            AccountMenuAction.REMOVE -> requestRemoval(account)
+        }
+    }
+
     private fun longPress(account: AccountDirectory.Summary) {
         val actions = accountMenuActions(rows.map { it.account.id }, account.id)
         if (actions.isEmpty()) return
@@ -237,16 +286,9 @@ class AccountsActivity : SoftKeyActivity() {
         AlertDialog.Builder(this)
             .setTitle(account.email)
             .setItems(items) { _, which ->
-                when (actions[which]) {
-                    AccountMenuAction.MOVE_UP -> reorder(account.id, -1)
-                    AccountMenuAction.MOVE_DOWN -> reorder(account.id, +1)
-                    AccountMenuAction.REFRESH -> shown?.let { engine.requestCounts(it, manualAccount = account.id) }
-                    AccountMenuAction.EDIT -> startActivity(
-                        Intent(this, SetupActivity::class.java)
-                            .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, account.id)
-                    )
-                    AccountMenuAction.REMOVE -> requestRemoval(account)
-                }
+                if (engine.cachedRoster()?.entry(account.id)?.revision == account.revision)
+                    runAccountAction(account, actions[which])
+                else reload(account.id)
             }
             .showWithSoftKeys()
     }
@@ -343,10 +385,11 @@ class AccountsActivity : SoftKeyActivity() {
 
         private fun bindCount(holder: Holder, row: Row) {
             val data = row.value
+            val fresh = engine.isFresh(data)
+            holder.unread.text = MailboxUx.count(this@AccountsActivity, data, fresh)
             val label = data.count?.let { resources.getQuantityString(R.plurals.unread_count, it, it) }
                 ?: getString(R.string.unread_count_unknown)
-            val fresh = engine.isFresh(data)
-            holder.unread.text = when {
+            holder.unread.contentDescription = when {
                 data.checking -> getString(R.string.unread_count_checking, label)
                 data.failed -> getString(R.string.unread_count_offline, label)
                 fresh -> label

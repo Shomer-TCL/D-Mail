@@ -83,7 +83,7 @@ for flavor in "${flavors[@]}"; do
   adb install "${tests[0]}"
   adb shell wm size 240x320
   instrument_status=0
-  result=$(timeout 480s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner") || instrument_status=$?
+  result=$(timeout 720s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner") || instrument_status=$?
   printf '%s\n' "$result"
   (( instrument_status == 0 )) || failed+=" $flavor"
   mkdir -p "shots/$flavor"

@@ -18,11 +18,14 @@ compile time in `app/src/<flavor>/java/com/shomer/email/FlavorConfig.kt`.
 | **D-Mail Pro** | `pro` / `com.shomer.email.pro` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Fetched by the app after opt-in, within message limits |
 | **D-Mail Max** | `gefilte` / `com.shomer.email.gefilte` | Open, save or send on request | Fetched by the app after opt-in; shown inline | Fetched by the app after opt-in, within message limits |
 
-All editions open messages as text by default (Pro/Max can show unloaded image
-placeholders or use a chosen default view). Remote images are off by default;
-Pro/Max can load them for one message or use an explicitly enabled automatic
-setting. A one-message approval never carries over to the next message. Links
-do not navigate automatically. The reader bounds combined message body size
+Kosher and Plus always present text. Pro and Max offer four reader modes:
+text only; text with images loaded on request; formatted text with embedded
+images loaded automatically and external images on request; and formatted
+text with automatic embedded/external images. The last mode requires explicit
+consent because external images can tell a sender when mail was opened.
+An upgrade never changes an existing reader preference to automatic external
+images. A one-message approval never carries over to the next message.
+Links do not navigate automatically. The reader bounds combined message body size
 and the count, bytes and pixels of loaded images. The WebView receives only
 locally prepared images; its own networking, JavaScript and file/content
 access stay off. The four-edition privacy suite gates future
@@ -34,7 +37,10 @@ CI builds and releases; see [BUILDING.md](BUILDING.md).
   credentials in Keystore-backed encrypted storage
 - Folders, move between folders, offline cache of lists and bodies, paging
 - Optional new-mail check in the background (envelope data only)
-- Softkey labels, text size, themes, reading colors and fonts
+- Compact account and Inbox lists, dedicated folder navigation, a categorized Settings screen,
+  keypad-first softkeys, text size, themes, reading colors and fonts
+- Provider-led account setup with explicit local validation and connection testing;
+  a lightweight reply editor with a read-only expandable quote preview
 - Added for Shomer: T9 search on the message list, search within the selected folder (server IMAP
   search plus the offline cache), per-account signature, To/Cc picker from the phone's
   contacts with a T9 filter, conversation view, mark all read and multi-select actions,
@@ -79,9 +85,10 @@ Release signing reads `KEYSTORE_FILE` (default `/tmp/release.keystore`),
 unsigned. More in [BUILDING.md](BUILDING.md).
 
 **Android end-to-end checks** builds all four debug editions and runs their stock unit/privacy suites.
-On a clean Android 11 emulator it launches each edition with networking off and verifies that setup
-focuses the missing email, then the missing password, using a synthetic address. It creates no account
-and does not send mail, test a real server, sign for release, upload APKs, or publish.
+On a clean Android 11 emulator it launches each edition with networking off and verifies the provider/basic
+setup flow, required-field focus, mailbox, reader, quote, composer, and physical keypad navigation using
+synthetic fixtures. It does not create real accounts, send mail, test a real server, sign for release,
+or publish.
 
 ## Credits and license
 

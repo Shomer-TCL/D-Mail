@@ -118,7 +118,7 @@ class ComposeAttachmentPickerTest {
         AccountStore.save(ctx, MailAccount(id, "", "sender@example.test", "unused",
             "imap.example.test", 993, true, "smtp.example.test", 465, true))
         val controller = Robolectric.buildActivity(ComposeActivity::class.java,
-            Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)).setup()
+            Intent(ctx, ComposeActivity::class.java).putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)).setup().awaitComposer()
         try {
             run(controller.get())
         } finally {

@@ -41,6 +41,39 @@ class ReplyQuoteTest {
         assertTrue(edited.full.endsWith("Manual edit"))
     }
 
+    @Test fun deepHistoryPagesReachFinalShortPageWithoutRepeatingOrLosingText() {
+        val original = buildString {
+            append("Immediate previous")
+            for (depth in 1..70) append('\n').append("> ".repeat(depth)).append("Exact older $depth")
+        }
+        val given = ComposeSeed.formatBody("\n\n", original, true, 32768).text
+        val split = ReplyQuote.seed(given, "", false, true)
+        val preview = ReplyQuote.preview(checkNotNull(split.quote))
+        assertEquals(70, preview.older.size)
+        val indices = ArrayList<Int>()
+        var page = 0
+        while (page < ReplyQuote.pageLimit(preview.older.size)) {
+            page = ReplyQuote.nextPage(page, preview.older.size)
+            indices.addAll(ReplyQuote.pageRange(page, preview.older.size))
+        }
+        assertEquals((0 until 70).toList(), indices)
+        assertEquals(listOf(69), ReplyQuote.pageRange(page, 70).toList())
+        assertEquals(listOf(66, 67, 68), ReplyQuote.pageRange(ReplyQuote.previousPage(page, 70), 70).toList())
+        assertEquals(66, ReplyQuote.normalizePage(64, 70))
+        assertEquals(given, split.full)
+        assertEquals(split, ReplyQuote.restore(split.full, split.offset))
+    }
+
+    @Test fun flattenedProviderReplyUsesDisplayOnlySharedParser() {
+        val source = "Immediate previous\n\nFrom: David\nSent: Dec 25, 2026\nSubject: Report\n\nOlder body"
+        val given = ComposeSeed.formatBody("\n\n", source, true, 8192).text
+        val split = ReplyQuote.seed(given, "", false, true)
+        val preview = ReplyQuote.preview(checkNotNull(split.quote))
+        assertEquals("Immediate previous", preview.immediate.trim())
+        assertEquals("Older body", preview.older.single().body)
+        assertEquals(given, split.full)
+    }
+
     @Test fun ambiguousOrLegacyTextNeverGuessesAStorageBoundary() {
         val legacy = "My draft\n\n> Text"
         assertEquals(ReplyQuote.Split(legacy, null), ReplyQuote.restore(legacy, -1))

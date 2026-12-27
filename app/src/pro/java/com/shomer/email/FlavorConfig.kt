@@ -1,8 +1,7 @@
 package com.shomer.email
 
-/** D-Mail Pro: attachments + on-demand images. Images are fetched by the
- *  app itself and inlined as data: URIs — the WebView never touches the
- *  network directly except in HTML mode after "Load images". */
+/** D-Mail Pro: attachments and validated raster images using the shared bounded app-side loader.
+ * WebView networking is always disabled. WEBVIEW_IMAGES is retained as an edition identity flag. */
 object FlavorConfig {
     const val NAME = "pro"
     const val ATTACHMENTS = true

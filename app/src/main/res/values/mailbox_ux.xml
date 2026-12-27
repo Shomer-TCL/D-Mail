@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailbox_inbox">Inbox</string>
+    <string name="mailbox_app_title">D-Mail</string>
+    <string name="mailbox_account_count">%1$d accounts</string>
+    <string name="mailbox_count_stale">%1$d ~</string>
+    <string name="mailbox_count_cached">%1$d cached</string>
+    <string name="mailbox_count_checking">Checking…</string>
+    <string name="mailbox_count_unavailable">—</string>
+    <string name="mailbox_account_offline">Some accounts could not refresh</string>
+    <string name="mailbox_toggle">Toggle</string>
+    <string name="mailbox_count_period">%1$s · last %2$d days</string>
+    <string name="mailbox_count_note">~ Last verified · cached is partial</string>
+    <string name="mailbox_refresh_all">Refresh all accounts</string>
+    <string name="mailbox_row_actions">Message actions</string>
+    <string name="mailbox_outbox">Outbox</string>
+    <string name="mailbox_scope_inbox_count">%1$s · %2$s unread</string>
+    <string name="mailbox_search_partial">%1$d shown · %2$d saved · incomplete</string>
+    <string name="mailbox_search_cached">%1$d shown · %2$d saved</string>
+    <string name="mailbox_searching">Searching… %1$d shown</string>
+    <string name="mailbox_search_more">%1$d shown · more may match</string>
+    <string name="mailbox_search_done">%1$d found</string>
+    <string name="mailbox_search_none">No matching messages</string>
+    <string name="mailbox_search_limit">%1$d shown · refine search</string>
+    <string name="mailbox_search_menu">Search menu</string>
+    <string name="mailbox_folders_cached">Folders · saved list</string>
+    <string name="mailbox_folders_limited">Folders · partial list</string>
+</resources>

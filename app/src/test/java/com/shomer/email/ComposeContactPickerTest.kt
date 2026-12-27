@@ -100,7 +100,7 @@ class ComposeContactPickerTest {
             AccountStore.save(ctx, MailAccount("contact-fixture", "Test", "owner@example.test", "placeholder",
                 "imap.example.test", 993, true, "smtp.example.test", 465, true))
             SoftKeys.setMode(ctx, "off")
-        }.setup().windowFocusChanged(true)
+        }.setup().awaitComposer().windowFocusChanged(true)
 
     private fun findList(v: View): ListView? = when (v) {
         is ListView -> v

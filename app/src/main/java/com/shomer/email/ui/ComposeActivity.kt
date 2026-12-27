@@ -89,6 +89,21 @@ class ComposeActivity : SoftKeyActivity() {
     private var hasReplyQuote = false
     private var editingQuote = false
     private var quotePage = 0
+    private var quoteText = ""
+    private var quoteUtf8Bytes = 0
+    private var quotePlan: ReplyQuote.Preview? = null
+    private var quotePreviewJob: Job? = null
+    private var quoteRevision = 0L
+    private var changingQuoteEditor = false
+    private var headerExpanded = true
+    private var restoreFocusGeneration = 0L
+    // Framework can clear window focus when pausing or recreating. Retain the
+    // most recent actual focused editor control rather than resetting to default.
+    private var lastEditorFocusId = View.NO_ID
+    private var quoteEditDirty = false
+    private var initialized = false
+    internal val composerReady get() = initialized
+
     /** The draft being edited, if any. */
     private var draft: MailDb.Pending? = null
     private var originalDraftMatches = true
@@ -186,15 +201,20 @@ class ComposeActivity : SoftKeyActivity() {
             finish()
             return
         }
+        setContentView(R.layout.compose_opening)
+        setSoftKeys(getString(android.R.string.cancel), { cancelOpening() })
+        val seedToken = intent.getStringExtra(ComposeLaunchSeed.EXTRA).takeIf {
+            intent.getLongExtra(EXTRA_DRAFT_ID, 0L) == 0L
+        }
         val requested = savedInstanceState?.getString(EXTRA_RECOVERY_ID) ?: intent.getStringExtra(EXTRA_RECOVERY_ID)
+            ?: seedToken
         val expectedCheckpoint = savedInstanceState?.getString("composeRecoveryCheckpoint")
         val recoveryRequired = savedInstanceState?.getBoolean("composeRecoveryRequired") == true
         val freeze = requested?.let(journal::queueFreeze)
         if (requested != null && freeze != null) {
-            // Keep the same exact token if this activity itself rotates while waiting.
             intent.putExtra(EXTRA_RECOVERY_ID, requested)
             waitingRecovery = WaitingRecovery(requested, expectedCheckpoint, recoveryRequired)
-            setContentView(TextView(this).apply { setText(R.string.compose_finishing_queue) })
+            findViewById<TextView>(R.id.composeOpeningText).setText(R.string.compose_finishing_queue)
             lifecycleScope.launch {
                 if (freeze.await()) {
                     Toast.makeText(this@ComposeActivity, R.string.outbox_queued, Toast.LENGTH_LONG).show()
@@ -204,99 +224,170 @@ class ComposeActivity : SoftKeyActivity() {
             }
             return
         }
+        if (requested != null) waitingRecovery = WaitingRecovery(requested, expectedCheckpoint, recoveryRequired)
+        lifecycleScope.launch {
+            var acquired: InitialEditor? = null
+            var transferred = false
+            try {
+                // Keep ownership in the worker's result holder even if delivery to
+                // Main is canceled during Activity destruction.
+                withContext(Dispatchers.IO) {
+                    acquired = loadInitialEditor(requested, seedToken, expectedCheckpoint, recoveryRequired, savedInstanceState != null)
+                }
+                val opening = checkNotNull(acquired)
+                if (isFinishing || isDestroyed) return@launch
+                recoveryId = opening.key
+                claimedRecovery = true
+                lease = opening.lease
+                transferred = true
+                resumeCheckpoint = opening.recovered?.resumeCheckpoint
+                rejoinedRecovery = opening.recovered != null
+                sharedCursor = opening.recovered?.sharedCursor ?: 0
+                val recovered = opening.recovered
+                val saved = opening.saved
+                val draftId = opening.draftId
+                account = opening.account
+                draft = saved
+                sourceDraftId = draftId
+                sourceRevision = if (recovered != null) recovered.sourceRevision else saved?.updatedMillis
+                originalDraftMatches = recovered == null || draftId == 0L || (saved != null && recovered.sourceRevision == saved.updatedMillis)
+                bindEditor(savedInstanceState, requested, opening)
+                waitingRecovery = null
+                initialized = true
+                continueContactPermission()
+            } catch (e: CancellationException) { throw e }
+            catch (e: OpenFailure) {
+                if (!isFinishing) {
+                    if (e.messageId != 0) Toast.makeText(this@ComposeActivity, e.messageId, Toast.LENGTH_LONG).show()
+                    closed = true
+                    finish()
+                }
+            } catch (_: Exception) {
+                if (!isFinishing) {
+                    Toast.makeText(this@ComposeActivity, R.string.draft_unavailable, Toast.LENGTH_LONG).show()
+                    closed = true
+                    finish()
+                }
+            } finally {
+                if (!transferred) acquired?.let { opening ->
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        opening.lease?.close()
+                        if (opening.seed != null && isFinishing && !isChangingConfigurations) journal.retire(opening.key)
+                        AccountRemoval.closeComposer(this@ComposeActivity)
+                        journal.release(opening.key, this@ComposeActivity)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelOpening() {
+        if (waitingRecovery?.required != true) intent.getStringExtra(ComposeLaunchSeed.EXTRA)?.let {
+            ComposeLaunchSeed(applicationContext).retireSoon(it)
+        }
+        finish()
+    }
+
+    private class OpenFailure(val messageId: Int) : Exception()
+    private data class InitialEditor(
+        val key: String, val account: MailAccount, val draftId: Long, val saved: MailDb.Pending?,
+        val recovered: ComposerJournal.Edit?, val seed: MailDb.Pending?, val lease: ComposerJournal.PendingLease?,
+        val signature: String, val attachmentSizes: List<Long>, val split: ReplyQuote.Split, val initialFingerprint: String,
+        val quoteUtf8Bytes: Int
+    )
+
+    /** No network or UI access. A successful return owns the composer claim and file pins. */
+    private fun loadInitialEditor(requested: String?, seedToken: String?, expectedCheckpoint: String?,
+                                  recoveryRequired: Boolean, recreating: Boolean): InitialEditor {
+        val ctx = applicationContext
+        val db = MailDb.get(ctx)
         val existingSave = requested?.let(ComposerDraftSave::active)
-        if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
+        if (requested != null && existingSave == null && db.hasFinishedComposer(requested)) {
             journal.retire(requested)
-            closed = true
-            finish()
-            return
+            seedToken?.let { ComposeLaunchSeed(ctx).retire(it) }
+            throw OpenFailure(0)
         }
         val recovered = existingSave?.edit ?: requested?.let(journal::get)
-        if (requested != null && existingSave == null && MailDb.get(this).hasFinishedComposer(requested)) {
-            closed = true
-            finish()
-            return
-        }
+        if (requested != null && existingSave == null && db.hasFinishedComposer(requested)) throw OpenFailure(0)
         if (ComposerResumePolicy.decide(intent.hasExtra(EXTRA_RECOVERY_ID), recoveryRequired, expectedCheckpoint,
-                recovered != null, recovered?.resumeCheckpoint) == ComposerResumePolicy.Decision.UNAVAILABLE) {
-            val message = if (recoveryRequired || expectedCheckpoint != null)
-                R.string.compose_latest_edit_unavailable else R.string.draft_unavailable
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            closed = true
-            finish()
-            return
-        }
-        resumeCheckpoint = recovered?.resumeCheckpoint
-        rejoinedRecovery = recovered != null
-        recoveryId = recovered?.key ?: ComposerJournal.newKey()
-        if (!journal.claim(recoveryId, this)) {
-            Toast.makeText(this, R.string.compose_recovery_already_open, Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
-        claimedRecovery = true
-        sharedCursor = recovered?.sharedCursor ?: 0
-        val draftId = recovered?.draft?.id ?: intent.getLongExtra(EXTRA_DRAFT_ID, 0L)
-        val expectedRevision = if (draftId > 0L && intent.hasExtra(EXTRA_DRAFT_REVISION))
-            intent.getLongExtra(EXTRA_DRAFT_REVISION, Long.MIN_VALUE) else null
-        var revisionAccepted = true
-        val saved = ComposerJournal.withPendingFiles {
-            val saved = draftId.takeIf { it > 0L }?.let { MailDb.get(this).pending(PendingMail.DRAFTS, it) }
-            revisionAccepted = reviewedDraftAdmission(expectedRevision, saved?.updatedMillis, recovered != null)
-            if (revisionAccepted) {
-                val files = (recovered?.draft ?: saved)?.files.orEmpty()
-                if (FlavorConfig.ATTACHMENTS && files.isNotEmpty() && existingSave == null) lease = journal.pinPending(files)
-            }
-            saved
-        }
-        if (!revisionAccepted) {
-            Toast.makeText(this, R.string.draft_changed_refresh, Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
-        if (saved?.tooLarge == true && recovered == null) {
-            Toast.makeText(this, R.string.compose_saved_too_large, Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
-        if (draftId > 0L && saved == null && recovered == null) {
-            Toast.makeText(this, R.string.draft_unavailable, Toast.LENGTH_SHORT).show()
-            finish()
-            return
-        }
+                recovered != null, recovered?.resumeCheckpoint) == ComposerResumePolicy.Decision.UNAVAILABLE)
+            throw OpenFailure(if (recoveryRequired || expectedCheckpoint != null) R.string.compose_latest_edit_unavailable
+                else R.string.draft_unavailable)
         val explicit = intent.getStringExtra(EXTRA_ACCOUNT_ID)
-        val expected = saved?.accountId ?: recovered?.draft?.accountId ?: explicit
-        val loaded = try {
-            if (expected != null) AccountStore.get(this, expected) else AccountStore.list(this).firstOrNull()
-        } catch (_: AccountStore.Unavailable) {
-            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
-            finish()
-            return
+        val seed = if (seedToken != null && recovered == null)
+            ComposeLaunchSeed(ctx).load(seedToken, explicit) ?: throw OpenFailure(R.string.compose_source_unavailable)
+            else null
+        val key = recovered?.key ?: seedToken ?: ComposerJournal.newKey()
+        var claimed = journal.claim(key, this)
+        if (!claimed && recreating) repeat(30) {
+            if (!claimed) { Thread.sleep(50L); claimed = journal.claim(key, this) }
         }
-        if (loaded == null || (explicit != null && explicit != loaded.id) ||
-            (recovered != null && recovered.draft.accountId != loaded.id)) {
-            Toast.makeText(this, R.string.compose_account_unavailable, Toast.LENGTH_LONG).show()
-            finish()
-            return
+        if (!claimed) throw OpenFailure(R.string.compose_recovery_already_open)
+        var pinned: ComposerJournal.PendingLease? = null
+        var opened = false
+        try {
+            val id = recovered?.draft?.id ?: intent.getLongExtra(EXTRA_DRAFT_ID, 0L)
+            val expectedRevision = if (id > 0 && intent.hasExtra(EXTRA_DRAFT_REVISION))
+                intent.getLongExtra(EXTRA_DRAFT_REVISION, Long.MIN_VALUE) else null
+            val saved = ComposerJournal.withPendingFiles {
+                val row = id.takeIf { it > 0 }?.let { db.pending(PendingMail.DRAFTS, it) }
+                if (!reviewedDraftAdmission(expectedRevision, row?.updatedMillis, recovered != null))
+                    throw OpenFailure(R.string.draft_changed_refresh)
+                val files = (recovered?.draft ?: row)?.files.orEmpty()
+                if (FlavorConfig.ATTACHMENTS && files.isNotEmpty() && existingSave == null) pinned = journal.pinPending(files)
+                row
+            }
+            if (saved?.tooLarge == true && recovered == null) throw OpenFailure(R.string.compose_saved_too_large)
+            if (id > 0 && saved == null && recovered == null) throw OpenFailure(R.string.draft_unavailable)
+            val expected = saved?.accountId ?: recovered?.draft?.accountId ?: explicit
+            val loaded = try { if (expected != null) AccountStore.get(ctx, expected) else AccountStore.list(ctx).firstOrNull() }
+            catch (_: AccountStore.Unavailable) { throw OpenFailure(R.string.account_store_unavailable) }
+            if (loaded == null || (explicit != null && explicit != loaded.id) ||
+                (recovered != null && recovered.draft.accountId != loaded.id)) throw OpenFailure(R.string.compose_account_unavailable)
+            if (!AccountRemoval.openComposer(ctx, loaded.id, this)) throw OpenFailure(R.string.compose_account_unavailable)
+            opened = true
+            if (seed != null) {
+                // Revalidate the exact durable account revision and mailbox epoch
+                // while admission owns the account fence. No stale source can
+                // turn into a new composer during password/account changes.
+                val accepted = AccountRemoval.withCurrentAccount(ctx, loaded) {
+                    val rechecked = ComposeLaunchSeed(ctx).load(checkNotNull(seedToken), explicit)
+                    if (rechecked != seed) false else {
+                        val p = seed.pending
+                        val baseline = editorFingerprint(listOf(p.to, p.cc, p.subject, p.body) +
+                            (if (p.replyQuoteOffset >= 0) listOf(p.replyQuoteOffset.toString()) else emptyList()))
+                        journal.put(ComposerJournal.Edit(key, baseline, p))
+                        ComposeLaunchSeed(ctx).retire(seedToken)
+                        true
+                    }
+                } ?: false
+                if (!accepted) throw OpenFailure(R.string.compose_source_unavailable)
+            }
+            val d = recovered?.draft ?: saved ?: seed?.pending
+            val signature = Settings.signature(ctx, loaded.id)
+            val split = if (d != null) ReplyQuote.restore(d.body, d.replyQuoteOffset) else ReplyQuote.seed(
+                intent.getStringExtra(EXTRA_BODY).orEmpty(), signature, !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false),
+                intent.getBooleanExtra(EXTRA_FOCUS_REPLY_BODY, false))
+            val files = if (FlavorConfig.ATTACHMENTS) d?.files.orEmpty() else emptyList()
+            val sizes = files.map { File(it.path).length() }
+            val baseline = editorFingerprint(listOf(d?.to ?: intent.getStringExtra(EXTRA_TO).orEmpty(),
+                d?.cc ?: intent.getStringExtra(EXTRA_CC).orEmpty(), d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT).orEmpty(),
+                split.full) + (if (split.quote != null) listOf(split.offset.toString()) else emptyList()) + files.map { it.path })
+            return InitialEditor(key, loaded, id, saved, recovered, seed?.pending, pinned, signature, sizes, split, baseline,
+                split.quote.orEmpty().toByteArray(Charsets.UTF_8).size)
+        } catch (e: Exception) {
+            pinned?.close()
+            if (opened) AccountRemoval.closeComposer(this)
+            journal.release(key, this)
+            throw e
         }
-        if (!runCatching { AccountRemoval.openComposer(this, loaded.id, this) }.getOrDefault(false)) {
-            Toast.makeText(this, R.string.compose_account_unavailable, Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
-        account = loaded
-        draft = saved
-        sourceDraftId = draftId
-        sourceRevision = if (recovered != null) recovered.sourceRevision else saved?.updatedMillis
-        if (recovered != null && sourceDraftId > 0L) {
-            originalDraftMatches = false
-        }
-        if (recovered != null && saved != null) {
-            // The monotonic local revision identifies the source; private attachment copies
-            // intentionally have different paths from the saved row.
-            originalDraftMatches = recovered.sourceRevision == saved.updatedMillis
-        }
+    }
 
+    private fun bindEditor(savedInstanceState: Bundle?, requested: String?, opening: InitialEditor) {
+        val recovered = opening.recovered
+        val saved = opening.saved
+        val draftId = opening.draftId
+        val existingSave = requested?.let(ComposerDraftSave::active)
         setContentView(R.layout.activity_compose)
         findViewById<TextView>(R.id.composeTitle).text =
             getString(R.string.compose_title_fmt, account.email)
@@ -315,24 +406,21 @@ class ComposeActivity : SoftKeyActivity() {
         inReplyTo = intent.getStringExtra(EXTRA_IN_REPLY_TO) ?: ""
         references = intent.getStringExtra(EXTRA_REFERENCES) ?: ""
 
-        val d = recovered?.draft ?: saved
+        val d = recovered?.draft ?: saved ?: opening.seed
         responseOrigin = d?.responseOrigin ?: intent.getStringExtra(EXTRA_RESPONSE_ORIGIN).orEmpty()
         if (com.shomer.email.mail.ResponseOrigin.decode(responseOrigin)?.matches(account) != true) responseOrigin = ""
         to.setText(d?.to ?: intent.getStringExtra(EXTRA_TO) ?: "")
         cc.setText(d?.cc ?: intent.getStringExtra(EXTRA_CC) ?: "")
         subject.setText(d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT) ?: "")
-        val given = intent.getStringExtra(EXTRA_BODY) ?: ""
-        val sig = Settings.signature(this, account.id)
-        val split = if (d != null) ReplyQuote.restore(d.body, d.replyQuoteOffset)
-            else ReplyQuote.seed(given, sig, !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false),
-                intent.getBooleanExtra(EXTRA_FOCUS_REPLY_BODY, false))
+        val sig = opening.signature
+        val split = opening.split
         body.setText(split.editable)
         if (d != null) {
             inReplyTo = d.inReplyTo
             references = d.refs
-            if (FlavorConfig.ATTACHMENTS) for (f in d.files) {
+            if (FlavorConfig.ATTACHMENTS) for ((index, f) in d.files.withIndex()) {
                 val file = File(f.path)
-                attached.add(Attached(f.name, f.mime, file, file.length()))
+                attached.add(Attached(f.name, f.mime, file, opening.attachmentSizes.getOrElse(index) { 0L }))
             }
         } else if (sig.isNotBlank() && !intent.getBooleanExtra(EXTRA_NO_SIGNATURE, false)) {
             body.setSelection(0)
@@ -340,25 +428,34 @@ class ComposeActivity : SoftKeyActivity() {
         hasReplyQuote = split.quote != null
         quoteField.isSaveEnabled = false
         if (hasReplyQuote) {
-            quoteField.setText(split.quote)
-            quotePage = savedInstanceState?.getInt("replyQuotePage", 0)?.coerceIn(0, 64) ?: 0
-            editingQuote = savedInstanceState?.getBoolean("replyQuoteEditing") == true
+            quoteText = split.quote.orEmpty()
+            quoteUtf8Bytes = opening.quoteUtf8Bytes
+            quotePage = savedInstanceState?.getInt("replyQuotePage", 0)?.coerceIn(0, ReplyQuote.MAX_PAGE_END) ?: 0
+            editingQuote = recovered?.quoteEdit != null
+            if (editingQuote) quoteField.setText(recovered?.quoteEdit)
             findViewById<View>(R.id.replyQuotePanel).visibility = View.VISIBLE
             // A short reply editor keeps the read-only previous message reachable on 240x320.
             body.minLines = 3
             findViewById<Button>(R.id.replyQuoteMore).setOnClickListener {
-                if (!editorBusy && !editingQuote) { quotePage = (quotePage + ReplyQuote.PAGE).coerceAtMost(64); updateReplyQuote() }
+                val plan = quotePlan
+                if (!editorBusy && !editingQuote && plan != null) {
+                    quotePage = ReplyQuote.nextPage(quotePage, plan.older.size)
+                    updateReplyQuote()
+                }
+            }
+            findViewById<Button>(R.id.replyQuotePrevious).setOnClickListener {
+                val plan = quotePlan
+                if (!editorBusy && !editingQuote && quotePage > 0 && plan != null) {
+                    quotePage = ReplyQuote.previousPage(quotePage, plan.older.size)
+                    updateReplyQuote()
+                }
             }
             findViewById<Button>(R.id.replyQuoteEdit).setOnClickListener {
                 if (closed || editorBusy) return@setOnClickListener
-                editingQuote = !editingQuote
-                updateReplyQuote()
-                if (editingQuote) {
-                    quoteField.requestFocus()
-                    quoteField.setSelection(0)
-                } else findViewById<Button>(R.id.replyQuoteEdit).requestFocus()
+                if (editingQuote) finishQuoteEdit(commit = true) else beginQuoteEdit()
             }
-            updateReplyQuote()
+            findViewById<Button>(R.id.replyQuoteCancel).setOnClickListener { finishQuoteEdit(commit = false) }
+            prepareQuotePreview()
         }
 
         if (FlavorConfig.ATTACHMENTS) {
@@ -368,17 +465,44 @@ class ComposeActivity : SoftKeyActivity() {
         } else {
             attach.visibility = View.GONE
         }
+        val summary = findViewById<TextView>(R.id.replyRecipientSummary)
+        val isForward = com.shomer.email.mail.ResponseOrigin.decode(responseOrigin)?.forwarded == true
+        val compact = (!isForward && hasReplyQuote) || (draftId == 0L && intent.getBooleanExtra(EXTRA_FOCUS_REPLY_BODY, false))
+        headerExpanded = !compact || savedInstanceState?.getBoolean("composeHeaderExpanded") == true
+        fun updateHeaderVisibility() {
+            summary.visibility = if (compact) View.VISIBLE else View.GONE
+            summary.text = getString(R.string.compose_recipient_summary_fmt,
+                to.text.toString().ifBlank { getString(R.string.hint_to) },
+                subject.text.toString(), cc.text.toString().takeIf { it.isNotBlank() }?.let {
+                    "\n" + getString(R.string.hint_cc) + ": " + it
+                }.orEmpty())
+            listOf<View>(to, cc, subject, findViewById(R.id.composeContactButtons)).forEach {
+                it.visibility = if (headerExpanded) View.VISIBLE else View.GONE
+            }
+        }
+        summary.setOnClickListener {
+            headerExpanded = !headerExpanded
+            updateHeaderVisibility()
+            if (headerExpanded) to.requestFocus() else body.requestFocus()
+        }
+        // A restored editor focus must remain accessible even if earlier layout differed.
+        if (savedInstanceState?.getInt("focus") in setOf(R.id.composeTo, R.id.composeCc, R.id.composeSubject)) headerExpanded = true
+        updateHeaderVisibility()
         refreshAttachedLabel()
-        startState = recovered?.baseline ?: formState()
-        lastJournalState = formState()
+        val initialState = opening.initialFingerprint
+        startState = recovered?.baseline ?: initialState
+        lastJournalState = initialState
         fields.forEach { field ->
             field.isSaveEnabled = false
             field.filters = field.filters + textBudgetFilter(
                 if (field === bodyField || field === quoteField) PendingTextBudget.MAX_BODY_BYTES else PendingTextBudget.MAX_HEADER_BYTES,
-                if (hasReplyQuote && field === bodyField) quoteField else if (field === quoteField) bodyField else null)
+                if (hasReplyQuote && field === bodyField) ({ if (editingQuote) quoteField.text.toString() else quoteText }) else if (field === quoteField) ({ bodyField.text.toString() }) else null)
             field.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = scheduleRecovery()
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (!changingQuoteEditor) scheduleRecovery()
+                    if (field === to || field === cc || field === subject) updateHeaderVisibility()
+                }
                 override fun afterTextChanged(s: Editable?) = Unit
             })
         }
@@ -399,7 +523,6 @@ class ComposeActivity : SoftKeyActivity() {
             acquireEditorAttachments()
         }
         savedInstanceState?.let { state ->
-            restoreSelection(state)
             val fieldId = state.getInt("contactPermissionField", View.NO_ID)
             val digest = state.getString("contactPermissionState")
             val title = state.getString("contactPermissionTitle")
@@ -412,15 +535,17 @@ class ComposeActivity : SoftKeyActivity() {
 
         // Only a newly launched Reply / Reply all starts in the body. A reopened
         // draft or recreated editor keeps its existing focus/selection policy.
-        if (savedInstanceState == null && requested == null && draftId == 0L && d == null &&
+        if (savedInstanceState == null && (requested == null || opening.seed != null) && draftId == 0L && (d == null || opening.seed != null) &&
             intent.getBooleanExtra(EXTRA_FOCUS_REPLY_BODY, false)) {
             body.requestFocus()
             body.setSelection(0) // Before the signature and any quoted original.
         }
 
         window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
+            if (new != null && new.id != View.NO_ID && new.isShown) lastEditorFocusId = new.id
             if (old !== new) cancelContactLookup()
         }
+        currentFocus?.takeIf { it.id != View.NO_ID && it.isShown }?.let { lastEditorFocusId = it.id }
         findViewById<Button>(R.id.contactsToButton).setOnClickListener {
             pickContact(to, getString(R.string.contacts_add_to))
         }
@@ -431,7 +556,7 @@ class ComposeActivity : SoftKeyActivity() {
         // Soft keys (when enabled): Attach / Send. An edition without attachments has Options / Send.
         if (FlavorConfig.ATTACHMENTS) {
             setSoftKeys(
-                getString(R.string.compose_attach), { attachSourceDialog() },
+                getString(R.string.compose_options), { composeOptions(to, cc) },
                 getString(R.string.compose_send), { send.performClick() }
             )
         } else {
@@ -442,10 +567,63 @@ class ComposeActivity : SoftKeyActivity() {
         }
 
         send.setOnClickListener { confirmSend() }
+        if (importJob?.isActive == true) showImportStatus(true)
         existingSave?.let(::observeDraftSave)
         // Rejoining in-process can see an enqueued checkpoint before it reaches
         // disk. Retry that local write from the new editor, not the old Activity.
         if (existingSave == null && resumeCheckpoint != null) writeRecovery(strict = true, force = true)
+        // Restore after all visibility, soft-key bar and editor setup is final.
+        savedInstanceState?.let(::restoreSelection)
+    }
+
+    private fun beginQuoteEdit() {
+        if (closed || editorBusy || editingQuote) return
+        changingQuoteEditor = true
+        quoteEditDirty = true
+        editingQuote = true
+        quoteField.setText(quoteText)
+        changingQuoteEditor = false
+        updateReplyQuote()
+        quoteField.requestFocus()
+        quoteField.setSelection(0)
+        scheduleRecovery()
+    }
+
+    private fun finishQuoteEdit(commit: Boolean) {
+        if (!editingQuote || editorBusy) return
+        if (commit) {
+            val edited = quoteField.text.toString()
+            if ((bodyField.text.toString() + edited).toByteArray(Charsets.UTF_8).size > PendingTextBudget.MAX_BODY_BYTES) {
+                reportTextLimit()
+                return
+            }
+            quoteText = edited
+            quoteUtf8Bytes = edited.toByteArray(Charsets.UTF_8).size
+        }
+        changingQuoteEditor = true
+        editingQuote = false
+        quoteEditDirty = true
+        quoteField.text.clear()
+        changingQuoteEditor = false
+        if (commit) { quotePage = 0; prepareQuotePreview() } else updateReplyQuote()
+        findViewById<Button>(R.id.replyQuoteEdit).requestFocus()
+        scheduleRecovery()
+    }
+
+    private fun prepareQuotePreview() {
+        val revision = ++quoteRevision
+        quotePreviewJob?.cancel()
+        quotePlan = null
+        updateReplyQuote()
+        val raw = quoteText
+        quotePreviewJob = lifecycleScope.launch {
+            val plan = withContext(Dispatchers.Default) { val worker = coroutineContext; ReplyQuote.preview(raw) { worker.ensureActive() } }
+            if (revision == quoteRevision && !closed && !isFinishing) {
+                quotePlan = plan
+                quotePage = ReplyQuote.normalizePage(quotePage, plan.older.size)
+                updateReplyQuote()
+            }
+        }
     }
 
     private fun updateReplyQuote() {
@@ -454,31 +632,52 @@ class ComposeActivity : SoftKeyActivity() {
         val preview = findViewById<TextView>(R.id.replyQuotePreview)
         val more = findViewById<Button>(R.id.replyQuoteMore)
         val edit = findViewById<Button>(R.id.replyQuoteEdit)
+        val previous = findViewById<Button>(R.id.replyQuotePrevious)
+        val cancel = findViewById<Button>(R.id.replyQuoteCancel)
         quoteField.visibility = if (editingQuote) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.sendButton).isEnabled = !editingQuote && !editorBusy
         preview.visibility = if (editingQuote) View.GONE else View.VISIBLE
+        cancel.visibility = if (editingQuote) View.VISIBLE else View.GONE
         edit.setText(if (editingQuote) R.string.reply_quote_done else R.string.reply_quote_edit)
         if (editingQuote) {
             title.setText(R.string.reply_quote_editor_hint)
             more.visibility = View.GONE
+            previous.visibility = View.GONE
             return
         }
-        val plan = ReplyQuote.preview(quoteField.text.toString())
-        title.setText(if (plan.ambiguous) R.string.reply_quote_ambiguous else R.string.reply_quote_previous)
+        val plan = quotePlan
+        if (plan == null) {
+            title.setText(if (com.shomer.email.mail.ResponseOrigin.decode(responseOrigin)?.forwarded == true)
+                R.string.compose_forwarded_text else R.string.reply_quote_previous)
+            preview.setText(R.string.compose_quote_preparing)
+            more.visibility = View.GONE
+            previous.visibility = View.GONE
+            return
+        }
+        title.setText(if (com.shomer.email.mail.ResponseOrigin.decode(responseOrigin)?.forwarded == true)
+            R.string.compose_forwarded_text else if (plan.ambiguous) R.string.reply_quote_ambiguous else R.string.reply_quote_previous)
         fun snippet(text: String): String {
             val (clipped, truncated) = ReplyQuote.clipPreview(text)
             return if (truncated) clipped + "\n" + getString(R.string.reply_quote_preview_shortened) else clipped
         }
+        // Keep a fixed-size page, not an ever-growing view.
         preview.text = buildString {
             append(snippet(plan.immediate))
-            plan.older.take(quotePage).forEachIndexed { index, part ->
-                append("\n\n").append(getString(R.string.reply_quote_older_fmt, index + 1)).append("\n")
+            val page = ReplyQuote.pageRange(quotePage, plan.older.size)
+            page.forEach { index ->
+                val part = plan.older[index]
+                append("\n\n").append(if (part.uncompacted) getString(R.string.reader_quote_uncompacted)
+                    else getString(R.string.reply_quote_older_fmt, index + 1)).append("\n")
                 part.header?.let { append(snippet(it)).append("\n") }
                 append(snippet(part.body))
             }
         }
         val moreFocused = more.hasFocus()
-        more.visibility = if (quotePage < plan.older.size) View.VISIBLE else View.GONE
+        val previousFocused = previous.hasFocus()
+        previous.visibility = if (quotePage > 0) View.VISIBLE else View.GONE
+        more.visibility = if (quotePage < ReplyQuote.pageLimit(plan.older.size)) View.VISIBLE else View.GONE
         if (more.visibility == View.GONE && moreFocused) edit.requestFocus()
+        if (previous.visibility == View.GONE && previousFocused) more.requestFocus()
     }
 
     private fun confirmSend() {
@@ -526,10 +725,16 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) ++restoreFocusGeneration
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) cancelContactLookup()
         if (editorBusy) return true
         if (FlavorConfig.ATTACHMENTS && holdToRecord.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) ++restoreFocusGeneration
+        return super.dispatchTouchEvent(event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -551,6 +756,8 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     override fun onPause() {
+        ++restoreFocusGeneration
+        currentFocus?.takeIf { it.id != View.NO_ID && it.isShown }?.let { lastEditorFocusId = it.id }
         cancelContactLookup()
         contactDialog?.dismiss()
         contactDialog = null
@@ -597,8 +804,9 @@ class ComposeActivity : SoftKeyActivity() {
                 writeRecovery(strict = true, force = true)
             }
             putComposeRecoveryState(outState, recoveryId, resumeCheckpoint, needsRecovery)
-            outState.putInt("focus", currentFocus?.id ?: View.NO_ID)
+            outState.putInt("focus", currentFocus?.id?.takeUnless { it == View.NO_ID } ?: lastEditorFocusId)
             outState.putBoolean("replyQuoteEditing", editingQuote)
+            outState.putBoolean("composeHeaderExpanded", headerExpanded)
             outState.putInt("replyQuotePage", quotePage)
             fields.forEach { outState.putIntArray("selection:${it.id}", intArrayOf(it.selectionStart, it.selectionEnd)) }
             permissionContact?.let {
@@ -617,14 +825,38 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun restoreSelection(state: Bundle) {
-        val id = state.getInt("focus", View.NO_ID)
-        if (id != View.NO_ID) findViewById<View>(id)?.requestFocus()
+        // Selection changes on an unfocused EditText and Android's default
+        // layout focus must not replace the saved explicit target.
         fields.forEach { view ->
             val saved = state.getIntArray("selection:${view.id}") ?: return@forEach
             if (saved.size == 2 && saved.all { it >= 0 }) {
                 view.setSelection(saved[0].coerceAtMost(view.length()), saved[1].coerceAtMost(view.length()))
             }
         }
+        val id = state.getInt("focus", View.NO_ID)
+        if (id == View.NO_ID) return
+        val target = findViewById<View>(id) ?: return
+        if (target.visibility != View.VISIBLE || !target.isEnabled) return
+        if (target.requestFocus()) lastEditorFocusId = id
+        val generation = ++restoreFocusGeneration
+        // Async content replacement can receive framework default focus during
+        // its first traversal, after the first request. Reassert once on the
+        // actual first layout, not only on the handler queue. Any intervening
+        // user input, newer restore, pause or destruction invalidates both.
+        fun reassert() {
+            if (generation == restoreFocusGeneration && !closed && !isFinishing && !isDestroyed &&
+                target.isShown && target.isEnabled && !target.hasFocus()) target.requestFocus()
+        }
+        val decor = window.decorView
+        val observer = decor.viewTreeObserver
+        observer.addOnGlobalLayoutListener(object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (observer.isAlive) observer.removeOnGlobalLayoutListener(this)
+                else if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                reassert()
+            }
+        })
+        target.post { reassert() }
     }
 
     private fun scheduleRecovery() {
@@ -636,10 +868,11 @@ class ComposeActivity : SoftKeyActivity() {
     private fun writeRecovery(strict: Boolean = false, force: Boolean = false): CompletableDeferred<Boolean>? {
         if (closed || editorBusy || !::bodyField.isInitialized) return null
         val state = formState()
-        if (!force && state == lastJournalState) return null
+        if (!force && state == lastJournalState && !editingQuote && !quoteEditDirty) return null
         lastJournalState = state
+        quoteEditDirty = false
         val saved = journal.enqueue(ComposerJournal.Edit(recoveryId, startState, snapshot(), sourceRevision,
-            sharedCursor, resumeCheckpoint), strict = strict)
+            sharedCursor, resumeCheckpoint, quoteEdit = if (editingQuote) quoteField.text.toString() else null), strict = strict)
         lifecycleScope.launch {
             if (saved.await()) {
                 journalFailureShown = false
@@ -717,17 +950,20 @@ class ComposeActivity : SoftKeyActivity() {
         Toast.makeText(this, R.string.compose_text_limit, Toast.LENGTH_LONG).show()
     }
 
-    private fun textBudgetFilter(max: Int, other: EditText? = null) = InputFilter { source, start, end, dest, from, to ->
-        val otherText = other?.text?.toString().orEmpty()
+    private fun textBudgetFilter(max: Int, other: (() -> String)? = null) = InputFilter { source, start, end, dest, from, to ->
+        val otherText = other?.invoke().orEmpty()
         val expected = dest.length - (to - from) + end - start + otherText.length
         val fits = if (expected > max) false else if (expected <= max / 3) true else {
-            val proposed = buildString(expected) {
+            val proposed = buildString(expected - otherText.length) {
                 append(dest, 0, from)
                 append(source, start, end)
                 append(dest, to, dest.length)
-                append(otherText)
             }
-            proposed.toByteArray(Charsets.UTF_8).size <= max
+            // Exact combined length when a Unicode pair spans the boundary.
+            if ((proposed.lastOrNull()?.isHighSurrogate() == true && otherText.firstOrNull()?.isLowSurrogate() == true) ||
+                (otherText.lastOrNull()?.isHighSurrogate() == true && proposed.firstOrNull()?.isLowSurrogate() == true))
+                (if (dest === quoteField.text) otherText + proposed else proposed + otherText).toByteArray(Charsets.UTF_8).size <= max
+            else proposed.toByteArray(Charsets.UTF_8).size + (if (otherText === quoteText) quoteUtf8Bytes else otherText.toByteArray(Charsets.UTF_8).size) <= max
         }
         // A legacy oversized editor can always remove text without silently dropping it.
         if (fits || end == start) null else {
@@ -737,7 +973,7 @@ class ComposeActivity : SoftKeyActivity() {
     }
 
     private fun canSendCurrentDraft(): Boolean {
-        if (closed || editorBusy) return false
+        if (closed || editorBusy || editingQuote) return false
         if (attached.size > MailPartLimits.MAX_DRAFT_ATTACHMENTS) {
             Toast.makeText(this, getString(R.string.compose_remove_excess_attachments_fmt,
                 MailPartLimits.MAX_DRAFT_ATTACHMENTS), Toast.LENGTH_LONG).show()
@@ -780,6 +1016,7 @@ class ComposeActivity : SoftKeyActivity() {
         }
         val budget = MAX_TOTAL_BYTES - attached.sumOf { it.size }
         importJob = lifecycleScope.launch {
+            showImportStatus(true)
             var staged: File? = null
             try {
                 val item = withContext(Dispatchers.IO) {
@@ -805,6 +1042,7 @@ class ComposeActivity : SoftKeyActivity() {
                     staged?.let { journal.finishStage(recoveryId, it) }
                     file.delete()
                 }
+                showImportStatus(false)
             }
         }
     }
@@ -830,7 +1068,7 @@ class ComposeActivity : SoftKeyActivity() {
 
     // ---- Drafts and Outbox ----
 
-    private fun combinedBody() = bodyField.text.toString() + if (hasReplyQuote) quoteField.text.toString() else ""
+    private fun combinedBody() = bodyField.text.toString() + if (hasReplyQuote) quoteText else ""
 
     private fun formState(): String =
         editorFingerprint(listOf(toField.text.toString(), ccField.text.toString(), subjectField.text.toString(),
@@ -860,7 +1098,7 @@ class ComposeActivity : SoftKeyActivity() {
     )
 
     private fun saveDraft() {
-        if (closed || editorBusy || importJob?.isActive == true || ownershipJob?.isActive == true) return
+        if (closed || editorBusy || editingQuote || importJob?.isActive == true || ownershipJob?.isActive == true) return
         holdToRecord.cancel()
         autosave.removeCallbacks(saveRecovery)
         val pending = snapshot()
@@ -996,7 +1234,8 @@ class ComposeActivity : SoftKeyActivity() {
     @Deprecated("Back on the keypad")
     override fun onBackPressed() {
         if (editorBusy) return
-        if (!::bodyField.isInitialized) { finish(); return }
+        if (!::bodyField.isInitialized) { cancelOpening(); return }
+        if (editingQuote) { finishQuoteEdit(commit = false); return }
         if (ownershipJob?.isActive == true) {
             Toast.makeText(this, R.string.compose_importing, Toast.LENGTH_SHORT).show()
             return
@@ -1025,10 +1264,19 @@ class ComposeActivity : SoftKeyActivity() {
                 if (editorBusy) return@setItems
                 when (which) {
                     0 -> saveDraft()
-                    1 -> closeComposer()
+                    1 -> afterMenu = { confirmDiscard() }
                 }
             }
+            .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()
+    }
+
+    private fun confirmDiscard() {
+        if (closed || editorBusy || isFinishing || !hasWindowFocus()) return
+        AlertDialog.Builder(this).setMessage(R.string.compose_discard_confirmation)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.draft_discard) { _, _ -> if (!closed && !editorBusy) closeComposer() }
+            .show().wireExplicitConfirmationKeys(focusPositive = false)
     }
 
     /** The left soft key where there is nothing to attach: contacts, and keeping the mail for later. */
@@ -1037,13 +1285,18 @@ class ComposeActivity : SoftKeyActivity() {
         val toTitle = getString(R.string.contacts_add_to)
         val ccTitle = getString(R.string.contacts_add_cc)
         val entries = mutableListOf<Pair<String, () -> Unit>>(
+            getString(R.string.compose_recipients) to { afterMenu = {
+                val summary = findViewById<View>(R.id.replyRecipientSummary)
+                if (summary.isShown && !headerExpanded) summary.performClick() else to.requestFocus()
+            } },
             // The contact list opens only over a focused editor, so wait for the menu to be gone.
-            toTitle to { afterMenu = { pickContact(to, toTitle) } },
-            ccTitle to { afterMenu = { pickContact(cc, ccTitle) } }
+            toTitle to { afterMenu = { val summary = findViewById<View>(R.id.replyRecipientSummary); if (summary.isShown && !headerExpanded) summary.performClick(); pickContact(to, toTitle) } },
+            ccTitle to { afterMenu = { val summary = findViewById<View>(R.id.replyRecipientSummary); if (summary.isShown && !headerExpanded) summary.performClick(); pickContact(cc, ccTitle) } }
         )
-        if (fields.any { it.text.isNotBlank() }) {
-            entries.add(getString(R.string.draft_save) to { saveDraft() })
-        }
+        if (FlavorConfig.ATTACHMENTS) entries.add(getString(R.string.compose_attach) to { afterMenu = { attachSourceDialog() } })
+        if (FlavorConfig.ATTACHMENTS && attached.isNotEmpty()) entries.add(getString(R.string.compose_remove_title) to { afterMenu = { removeDialog() } })
+        if (hasReplyQuote) entries.add(getString(R.string.reply_quote_edit) to { afterMenu = { if (!editingQuote) beginQuoteEdit() } })
+        if (fields.any { it.text.isNotBlank() }) entries.add(getString(R.string.draft_save) to { saveDraft() })
         afterMenu = null
         AlertDialog.Builder(this)
             .setTitle(R.string.compose_options)
@@ -1179,6 +1432,18 @@ class ComposeActivity : SoftKeyActivity() {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
+    private fun showImportStatus(show: Boolean) {
+        val status = findViewById<TextView>(R.id.composeImportStatus) ?: return
+        status.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            status.setText(R.string.compose_import_in_progress)
+            setSoftKeys(getString(android.R.string.cancel), { importJob?.cancel() })
+        } else if (!closed && !isFinishing) {
+            setSoftKeys(getString(R.string.compose_options), { composeOptions(toField, ccField) },
+                getString(R.string.compose_send), { findViewById<Button>(R.id.sendButton).performClick() })
+        }
+    }
+
     private fun importUris(uris: List<Uri>, alreadySkipped: Int = 0, shared: Boolean = false, imageOnly: Boolean = false) {
         if (!FlavorConfig.ATTACHMENTS || closed || editorBusy || importJob?.isActive == true ||
             ownershipJob?.isActive == true) return
@@ -1192,6 +1457,8 @@ class ComposeActivity : SoftKeyActivity() {
             return
         }
         importJob = lifecycleScope.launch {
+            showImportStatus(true)
+            try {
             suspend fun advance(next: Int): Boolean {
                 if (!shared) return true
                 val prior = sharedCursor
@@ -1244,6 +1511,7 @@ class ComposeActivity : SoftKeyActivity() {
                 }
             }
             reportSkippedAttachments(skipped)
+            } finally { showImportStatus(false) }
         }
     }
 
@@ -1318,17 +1586,25 @@ class ComposeActivity : SoftKeyActivity() {
     private fun removeDialog() {
         if (closed || editorBusy || attached.isEmpty() || importJob?.isActive == true ||
             ownershipJob?.isActive == true) return
-        val names = attached.map { "${it.name} (${com.shomer.email.attach.AttachmentOps.sizeLabel(it.size.toInt())})" }.toTypedArray()
+        val reviewed = attached.toList()
+        val names = reviewed.map { "${it.name} (${com.shomer.email.attach.AttachmentOps.sizeLabel(it.size.toInt())})" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.compose_remove_title)
             .setItems(names) { _, which ->
-                if (closed || editorBusy || importJob?.isActive == true || ownershipJob?.isActive == true ||
-                    which !in attached.indices) return@setItems
-                attached.removeAt(which)
-                // The serialized journal reclaims private copies only after this removal
-                // is durable. It can never unlink a saved draft's independent files.
-                refreshAttachedLabel()
-                writeRecovery(strict = true)
+                val selected = reviewed.getOrNull(which) ?: return@setItems
+                afterMenu = {
+                    if (!closed && !editorBusy && attached.any { it === selected }) {
+                        AlertDialog.Builder(this).setMessage(getString(R.string.compose_remove_confirm_fmt, selected.name))
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .setPositiveButton(R.string.compose_remove_attachment) { _, _ ->
+                                if (!closed && !editorBusy && importJob?.isActive != true &&
+                                    ownershipJob?.isActive != true && attached.removeAll { it === selected }) {
+                                    refreshAttachedLabel()
+                                    writeRecovery(strict = true)
+                                }
+                            }.show().wireExplicitConfirmationKeys(focusPositive = false)
+                    }
+                }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()

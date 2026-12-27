@@ -8,6 +8,8 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Spinner
 import android.widget.Toast
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatDelegate
 import android.Manifest
 import android.content.Intent
@@ -27,7 +29,9 @@ import com.shomer.email.Settings
 import com.shomer.email.input.SoftKeys
 import com.shomer.email.notify.Notifier
 import com.shomer.email.notify.MailCheckStatus
-import com.shomer.email.security.AccountStore
+import com.shomer.email.security.AccountDirectory
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 
 class SettingsActivity : SoftKeyActivity() {
 
@@ -44,7 +48,7 @@ class SettingsActivity : SoftKeyActivity() {
     private val refreshMinutes = listOf(0, -1, 1, 5, 15, 30, 60, 1440)
     private val prefetchCounts = listOf(0, 10, 25)
     private val textScales = listOf(0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f)
-    private val viewModes = listOf("text", "textimg", "html")
+    private val viewModes = listOf("text", "textimg", "html", "auto")
     private val readBgs = listOf(
         "default", "#FFFFFF", "#F5EFE0", "#EEEEEE", "#E7F2E7",
         "#000000", "#1E1E1E", "#101828"
@@ -56,11 +60,87 @@ class SettingsActivity : SoftKeyActivity() {
     private val notifyDeliveryModes = listOf("polling", "push")
     private val notifyPollIntervals = listOf(15, 30, 60)
 
+    private data class Category(val menu: Int, val body: Int, val title: Int)
+    private val categories = listOf(
+        Category(R.id.settingsCatAppearance, R.id.settingsAppearance, R.string.ux_settings_appearance),
+        Category(R.id.settingsCatSync, R.id.settingsSync, R.string.ux_settings_sync),
+        Category(R.id.settingsCatNotifications, R.id.settingsNotifications, R.string.ux_settings_notifications),
+        Category(R.id.settingsCatAccounts, R.id.settingsAccounts, R.string.ux_settings_accounts),
+        Category(R.id.settingsCatKeypad, R.id.settingsKeypad, R.string.ux_settings_keypad),
+        Category(R.id.settingsCatIdentity, R.id.settingsIdentity, R.string.ux_settings_identity)
+    )
+    private var activeCategory: Int = 0
+    private var lastCategory = R.id.settingsCatAppearance
+    private var imageModePrompt = false
+    private var accountPickerJob: Job? = null
+    private var notificationPolicyJob: Job? = null
+
+    /** One category at a time. Hidden groups keep their IDs and state, but
+     * cannot take focus or key input. Back restores the exact category row. */
+    private fun showCategory(menuId: Int, focusedId: Int = View.NO_ID, scrollY: Int = 0) {
+        val cat = categories.firstOrNull { it.menu == menuId }
+        activeCategory = cat?.menu ?: 0
+        val menu = findViewById<View>(R.id.settingsCategoryMenu)
+        menu.visibility = if (cat == null) View.VISIBLE else View.GONE
+        categories.forEach {
+            findViewById<View>(it.body).visibility = if (it == cat) View.VISIBLE else View.GONE
+        }
+        findViewById<TextView>(R.id.settingsHeader).setText(cat?.title ?: R.string.settings_title)
+        setSoftKeys(getString(R.string.soft_back), { navigateBack() })
+        setCenterHint(getString(if (cat == null) R.string.ux_open else R.string.ux_choose))
+        val scroll = findViewById<ScrollView>(R.id.settingsScroll)
+        val target = if (cat == null) findViewById<View>(lastCategory) else {
+            lastCategory = cat.menu
+            val group = findViewById<ViewGroup>(cat.body)
+            val requested = if (focusedId != View.NO_ID) group.findViewById<View>(focusedId) else null
+            requested?.takeIf { it.visibility == View.VISIBLE && it.isFocusable } ?: firstControl(group)
+        }
+        target?.requestFocus()
+        scroll.post {
+            if (activeCategory == (cat?.menu ?: 0)) {
+                target?.requestFocus()
+                if (scrollY > 0) scroll.scrollTo(0, scrollY)
+                else if (target != null) target.requestRectangleOnScreen(android.graphics.Rect(0, 0, target.width, target.height), false)
+            }
+        }
+    }
+
+    private fun firstControl(group: ViewGroup): View? {
+        val focusables = ArrayList<View>()
+        group.addFocusables(focusables, View.FOCUS_DOWN)
+        return focusables.firstOrNull { it !== group && it.visibility == View.VISIBLE && it.isFocusable && it.isEnabled }
+    }
+
+    private fun navigateBack() {
+        if (activeCategory != 0) showCategory(0) else finish()
+    }
+
+    @Deprecated("Kept for supported Android 11 hardware Back")
+    override fun onBackPressed() = navigateBack()
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("category", activeCategory)
+        outState.putInt("lastCategory", lastCategory)
+        outState.putInt("settingsFocus", currentFocus?.id ?: View.NO_ID)
+        outState.putInt("settingsScroll", findViewById<ScrollView>(R.id.settingsScroll).scrollY)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
-        // Shomer: label the left soft key so the bar shows on this screen too.
-        setSoftKeys(getString(R.string.soft_back), { finish() })
+        categories.forEach { c -> findViewById<View>(c.menu).setOnClickListener { showCategory(c.menu) } }
+        lastCategory = savedInstanceState?.getInt("lastCategory", R.id.settingsCatAppearance) ?: R.id.settingsCatAppearance
+        findViewById<View>(R.id.settingsManageAccounts).setOnClickListener {
+            startActivity(Intent(this, AccountsActivity::class.java))
+        }
+        findViewById<View>(R.id.settingsAddAccount).setOnClickListener {
+            startActivity(Intent(this, SetupActivity::class.java))
+        }
+        findViewById<View>(R.id.settingsKeyGuide).setOnClickListener {
+            AlertDialog.Builder(this).setTitle(R.string.ux_key_guide).setMessage(R.string.ux_key_guide_text)
+                .setPositiveButton(android.R.string.ok, null).showWithSoftKeys()
+        }
 
         bindSpinner(
             R.id.themeSpinner,
@@ -158,15 +238,17 @@ class SettingsActivity : SoftKeyActivity() {
         if (FlavorConfig.IMAGES) {
             findViewById<View>(R.id.viewModeLabel).visibility = View.VISIBLE
             findViewById<View>(R.id.viewModeSpinner).visibility = View.VISIBLE
+            (findViewById<View>(R.id.viewModeSpinner).parent as View).visibility = View.VISIBLE
             bindSpinner(
                 R.id.viewModeSpinner,
                 listOf(
-                    getString(R.string.view_text),
-                    getString(R.string.view_textimg),
-                    getString(R.string.view_html)
+                    getString(R.string.reader_mode_text),
+                    getString(R.string.reader_mode_manual),
+                    getString(R.string.reader_mode_embedded),
+                    getString(R.string.reader_mode_auto)
                 ),
                 viewModes.indexOf(Settings.viewMode(this)).coerceAtLeast(0)
-            ) { Settings.setViewMode(this, viewModes[it]) }
+            ) { selected -> chooseImageMode(viewModes[selected]) }
 
         }
 
@@ -188,11 +270,11 @@ class SettingsActivity : SoftKeyActivity() {
             val mode = notifyModes[it]
             val changed = mode != Settings.notifyMode(this)
             if (changed) {
-                Notifier.updatePolicy(this) { Settings.setNotifyMode(this, mode) }
-                Notifier.applyDeliverySettings(this, fromVisibleUi = true)
-                if (mode != "off") requestNotifyPermission()
-            }
-            updateNotificationControls()
+                changeNotificationPolicy(
+                    change = { context -> Settings.setNotifyMode(context, mode) },
+                    permission = mode != "off"
+                )
+            } else updateNotificationControls()
         }
         bindSpinner(
             R.id.notifyDeliverySpinner,
@@ -235,7 +317,7 @@ class SettingsActivity : SoftKeyActivity() {
             if (Settings.notifyShowHeader(this)) 0 else 1
         ) {
             if (Settings.notifyShowHeader(this) != (it == 0))
-                Notifier.updatePolicy(this) { Settings.setNotifyShowHeader(this, it == 0) }
+                changeNotificationPolicy(change = { context -> Settings.setNotifyShowHeader(context, it == 0) })
         }
 
         bindSoftkeyMode()
@@ -249,6 +331,11 @@ class SettingsActivity : SoftKeyActivity() {
             prefetchCounts.indexOf(Settings.prefetchBodies(this)).coerceAtLeast(0)
         ) { Settings.setPrefetchBodies(this, prefetchCounts[it]) }
 
+        bindSpinner(
+            R.id.threadedSpinner, listOf(getString(R.string.settings_off_label), getString(R.string.settings_on)),
+            if (Settings.threaded(this)) 1 else 0
+        ) { Settings.setThreaded(this, it == 1) }
+
         val version = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
         }.getOrNull() ?: "?"
@@ -258,30 +345,99 @@ class SettingsActivity : SoftKeyActivity() {
         findViewById<android.widget.Button>(R.id.keyInfoButton).setOnClickListener { openKeyInfo() }
         updateKeyInfoVisibility()
         findViewById<android.widget.Button>(R.id.signatureButton).setOnClickListener { pickSignatureAccount() }
+        showCategory(savedInstanceState?.getInt("category") ?: 0,
+            savedInstanceState?.getInt("settingsFocus") ?: View.NO_ID,
+            savedInstanceState?.getInt("settingsScroll") ?: 0)
     }
 
-    private fun accountListOrWarn() = runCatching { AccountStore.list(this) }.getOrElse {
-        Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
-        null
+    private fun chooseImageMode(value: String) {
+        val previous = Settings.viewMode(this)
+        if (value == previous || imageModePrompt) return
+        if (value != "auto") {
+            Settings.setViewMode(this, value)
+            return
+        }
+        // Selecting the new remote-auto option is deliberate consent. No
+        // automatic migration of a previously saved text/textimg/html mode.
+        imageModePrompt = true
+        val spinner = findViewById<Spinner>(R.id.viewModeSpinner)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.ux_auto_images_title)
+            .setMessage(R.string.ux_auto_images_privacy)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.ux_auto_images_enable) { _, _ -> Settings.setViewMode(this, "auto") }
+            .create()
+        dialog.setOnDismissListener {
+            spinner.setSelection(viewModes.indexOf(Settings.viewMode(this)).coerceAtLeast(0), false)
+            imageModePrompt = false
+            spinner.requestFocus()
+        }
+        dialog.show()
+        // Explicit opt-in: Cancel stays focused; use complete, matching
+        // physical softkeys rather than a broad right-confirm rule.
+        dialog.wireExplicitConfirmationKeys(focusPositive = false)
+    }
+
+    private fun withAccountSummaries(block: (List<AccountDirectory.Summary>) -> Unit) {
+        accountPickerJob?.cancel()
+        val category = activeCategory
+        accountPickerJob = lifecycleScope.launch {
+            val roster = try { AccountDirectory.get(applicationContext).load() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (!isFinishing && category == activeCategory)
+                    Toast.makeText(this@SettingsActivity, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            if (!isFinishing && category == activeCategory &&
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) block(roster.summaries)
+        }
+    }
+
+    /** Only a worker may decrypt the account roster or wait on notification policy. */
+    private fun changeNotificationPolicy(change: (android.content.Context) -> Unit, permission: Boolean = false) {
+        if (notificationPolicyJob?.isActive == true) return
+        val mode = findViewById<Spinner>(R.id.notifySpinner)
+        val preview = findViewById<Spinner>(R.id.notifyContentSpinner)
+        val accounts = findViewById<View>(R.id.notifyAccountsButton)
+        listOf(mode, preview, accounts).forEach { it.isEnabled = false }
+        notificationPolicyJob = lifecycleScope.launch {
+            val ctx = applicationContext
+            val success = try {
+                withContext(Dispatchers.IO) { Notifier.updatePolicy(ctx) { change(ctx) } }
+                true
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { false }
+            finally { listOf(mode, preview, accounts).forEach { it.isEnabled = true } }
+            if (!success && !isFinishing) {
+                mode.setSelection(notifyModes.indexOf(Settings.notifyMode(this@SettingsActivity)).coerceAtLeast(0), false)
+                preview.setSelection(if (Settings.notifyShowHeader(this@SettingsActivity)) 0 else 1, false)
+                Toast.makeText(this@SettingsActivity, R.string.account_store_unavailable, Toast.LENGTH_SHORT).show()
+            } else if (!isFinishing) {
+                Notifier.applyDeliverySettings(this@SettingsActivity, fromVisibleUi = true)
+                if (permission && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+                    requestNotifyPermission()
+            }
+            updateNotificationControls()
+        }
     }
 
     /** Signatures: choose the account (if more than one), then edit its text. */
-    private fun pickSignatureAccount() {
-        val accounts = accountListOrWarn() ?: return
+    private fun pickSignatureAccount() = withAccountSummaries { accounts ->
         when (accounts.size) {
             0 -> Toast.makeText(this, R.string.signature_no_account, Toast.LENGTH_SHORT).show()
-            1 -> editSignature(accounts[0].id, accounts[0].email)
+            1 -> editSignature(accounts[0].id, accounts[0].email, accounts[0].revision)
             else -> AlertDialog.Builder(this)
                 .setTitle(R.string.signature_pick_account)
                 .setItems(accounts.map { it.email }.toTypedArray()) { _, i ->
-                    editSignature(accounts[i].id, accounts[i].email)
+                    editSignature(accounts[i].id, accounts[i].email, accounts[i].revision)
                 }
                 .setNegativeButton(android.R.string.cancel, null)
                 .showWithSoftKeys()
         }
     }
 
-    private fun editSignature(accountId: String, email: String) {
+    private fun editSignature(accountId: String, email: String, revision: String) {
         val field = android.widget.EditText(this).apply {
             minLines = 3
             gravity = android.view.Gravity.TOP or android.view.Gravity.START
@@ -289,15 +445,19 @@ class SettingsActivity : SoftKeyActivity() {
             setSelection(text.length)
             hint = getString(R.string.signature_hint)
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(getString(R.string.signature_title_fmt, email))
             .setView(field)
             .setPositiveButton(R.string.signature_save) { _, _ ->
-                Settings.setSignature(this, accountId, field.text.toString().trimEnd())
-                Toast.makeText(this, R.string.signature_saved, Toast.LENGTH_SHORT).show()
+                if (AccountDirectory.get(this).current()?.entry(accountId)?.revision == revision) {
+                    Settings.setSignature(this, accountId, field.text.toString().trimEnd())
+                    Toast.makeText(this, R.string.signature_saved, Toast.LENGTH_SHORT).show()
+                } else Toast.makeText(this, R.string.inbox_account_removed, Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .showWithSoftKeys()
+            .create()
+        dialog.show()
+        dialog.wireExplicitConfirmationKeys(focusPositive = true)
         field.requestFocus()
     }
 
@@ -308,8 +468,7 @@ class SettingsActivity : SoftKeyActivity() {
         Notifier.applyDeliverySettings(this, fromVisibleUi = true)
     }
 
-    private fun showMailCheckStatus() {
-        val accounts = accountListOrWarn() ?: return
+    private fun showMailCheckStatus() = withAccountSummaries { accounts ->
         val available = Notifier.canPost(this)
         val selectedDelivery = getString(
             if (Settings.notifyDeliveryMode(this) == "push") R.string.mailcheck_delivery_push
@@ -364,9 +523,8 @@ class SettingsActivity : SoftKeyActivity() {
     }
 
     /** Multi-choice picker for which accounts should notify. */
-    private fun pickNotifyAccounts() {
-        val accounts = accountListOrWarn() ?: return
-        if (accounts.isEmpty()) return
+    private fun pickNotifyAccounts() = withAccountSummaries { accounts ->
+        if (accounts.isEmpty()) return@withAccountSummaries
         val names = accounts.map { it.email }.toTypedArray()
         val selected = Settings.notifyAccountIds(this).toMutableSet()
         val checks = BooleanArray(accounts.size) { accounts[it].id in selected }
@@ -376,8 +534,7 @@ class SettingsActivity : SoftKeyActivity() {
                 if (checked) selected.add(accounts[i].id) else selected.remove(accounts[i].id)
             }
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                Notifier.updatePolicy(this) { Settings.setNotifyAccountIds(this, selected) }
-                Notifier.applyDeliverySettings(this, fromVisibleUi = true)
+                changeNotificationPolicy(change = { context -> Settings.setNotifyAccountIds(context, selected) })
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()
@@ -411,6 +568,7 @@ class SettingsActivity : SoftKeyActivity() {
                 configureSoftkeys.launch(Intent(this, SoftKeyLearnActivity::class.java))
             } else {
                 SoftKeys.setMode(this, m)
+                refreshSoftKeyBar()
             }
         }
     }
@@ -421,13 +579,16 @@ class SettingsActivity : SoftKeyActivity() {
 
     private fun bindSpinner(id: Int, labels: List<String>, selected: Int, onPick: (Int) -> Unit) {
         val spinner = findViewById<Spinner>(id)
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+        val adapter = ArrayAdapter(this, R.layout.ux_spinner_value, labels)
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         spinner.adapter = adapter
         spinner.setSelection(selected, false)
+        spinner.setOnFocusChangeListener { _, focused ->
+            (spinner.parent as? View)?.isActivated = focused
+        }
         spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, idL: Long) {
-                onPick(position)
+                if (spinner.selectedItemPosition == position) onPick(position)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }

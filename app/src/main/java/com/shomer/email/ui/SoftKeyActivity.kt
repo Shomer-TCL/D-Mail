@@ -75,6 +75,16 @@ open class SoftKeyActivity : ScaledActivity() {
         updateBar()
     }
 
+    /** Informational center caption for the actual focused keypad action. */
+    protected fun setCenterHint(label: String?) {
+        bar?.findViewById<TextView>(R.id.softCenterLabel)?.apply {
+            text = label?.let { "OK: $it" }.orEmpty()
+            visibility = if (label.isNullOrBlank()) View.GONE else View.VISIBLE
+        }
+    }
+
+    protected fun refreshSoftKeyBar() = updateBar()
+
     private fun updateBar() {
         val b = bar ?: return
         val enabled = SoftKeys.resolve(this) != null

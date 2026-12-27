@@ -37,6 +37,21 @@ internal object ReaderImages {
         src.none { it.isISOControl() } &&
         ((src.startsWith("cid:", true) && src.length > 4) || HttpFetcher.target(src) != null)
 
+    fun embedded(src: String): Boolean = src.startsWith("cid:", true)
+
+    /** Automatic loading has no retry loop/eviction. Only sources actually emitted
+     * for this message's expanded document are eligible. External requests are
+     * automatic exclusively in the explicitly selected fourth mode. */
+    fun automaticSources(mode: SafeWebView.RenderMode, imagesAllowed: Boolean,
+                         sources: List<String>, attempted: Set<String>, loaded: Set<String>,
+                         failed: Set<String>): List<String> {
+        if (!imagesAllowed || !mode.images) return emptyList()
+        return sources.asSequence().distinct()
+            .filter { allowedReference(it) && it !in attempted && it !in loaded && it !in failed }
+            .filter { if (embedded(it)) mode.autoEmbedded else mode.autoRemote }
+            .take(MAX_IMAGES).toList()
+    }
+
     /** Divide the retained budget across the message's known allowed sources.
      * A large first banner should not consume all memory intended for later images. */
     fun fairShare(sources: Int): Limits {

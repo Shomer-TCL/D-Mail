@@ -176,6 +176,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
         scope = baseScope
         db = MailDb.get(this)
         setContentView(R.layout.activity_structured_search)
+        updateTouchBar()
         title = findViewById(R.id.structuredTitle)
         status = findViewById(R.id.structuredStatus)
         edit = findViewById(R.id.structuredEdit)
@@ -285,7 +286,10 @@ class StructuredSearchActivity : SoftKeyActivity() {
                 }
             }.setNegativeButton(android.R.string.cancel) { _, _ -> if (current == null) finish() }
             .setOnCancelListener { if (current == null) finish() }
-            .showWithSoftKeys()
+            .showWithSoftKeys().also { dialog ->
+                dialog.window?.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+                dialog.listView?.requestFocus()
+            }
     }
 
     private fun editSearch() {
@@ -412,6 +416,9 @@ class StructuredSearchActivity : SoftKeyActivity() {
         current = s
         adapter.submit(emptyList())
         title.text = scopeLabel(chosen)
+        findViewById<TextView>(R.id.structuredSubtitle).text = listOf(criteria.general, criteria.from,
+            criteria.toCc, criteria.subject, criteria.body).filter { it.isNotBlank() }.joinToString(" · ")
+            .ifBlank { getString(R.string.structured_search) }
         list.scrollToPosition(0)
         startRound(s)
     }
@@ -435,6 +442,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
         scope = baseScope
         adapter.submit(emptyList())
         title.setText(R.string.structured_search)
+        findViewById<TextView>(R.id.structuredSubtitle).text = ""
+        status.contentDescription = null
         status.setText(R.string.structured_choose)
         loadMore.visibility = View.GONE
         showQuick()
@@ -611,14 +620,16 @@ class StructuredSearchActivity : SoftKeyActivity() {
         val localPending = s.local.values.any { !it.done }
         val cachedOnly = shown.count { !it.verified }
         status.text = when {
-            running -> getString(R.string.structured_searching_fmt, shown.size, cachedOnly)
-            s.capped -> getString(R.string.structured_limit_fmt, shown.size)
-            remotePartial -> getString(R.string.structured_partial_fmt, shown.size, cachedOnly)
-            remotePending || sorted.size > shown.size -> getString(R.string.structured_more_fmt, shown.size, cachedOnly)
-            cachedOnly > 0 -> getString(R.string.structured_cache_fmt, shown.size, cachedOnly)
-            s.localPartial && s.remote.isEmpty() -> getString(R.string.structured_partial_fmt, shown.size, cachedOnly)
-            else -> getString(R.string.structured_done_fmt, shown.size)
+            running -> getString(R.string.mailbox_searching, shown.size)
+            s.capped -> getString(R.string.mailbox_search_limit, shown.size)
+            remotePartial || s.localPartial && s.remote.isEmpty() -> getString(R.string.mailbox_search_partial, shown.size, cachedOnly)
+            remotePending || sorted.size > shown.size -> getString(R.string.mailbox_search_more, shown.size)
+            cachedOnly > 0 -> getString(R.string.mailbox_search_cached, shown.size, cachedOnly)
+            shown.isEmpty() -> getString(R.string.mailbox_search_none)
+            else -> getString(R.string.mailbox_search_done, shown.size)
         }
+        status.contentDescription = status.text.toString() + if (cachedOnly > 0)
+            ". " + getString(R.string.mailbox_search_cached, shown.size, cachedOnly) else ""
         if (selecting) status.text = status.text.toString() + "\n" + getString(R.string.search_bulk_selected_fmt, selected.size)
         loadMore.visibility = if (!running && !bulkBusy && (sorted.size > shown.size || !s.capped && (remotePending || remotePartial && localPending))) View.VISIBLE else View.GONE
         updateSelectionControls()
@@ -636,7 +647,32 @@ class StructuredSearchActivity : SoftKeyActivity() {
             list.scrollToPosition(target)
             if (oldFocus != null && key == oldFocus) requestedFocus = null
         }
-        if (shown.isEmpty() && hadListFocus) edit.requestFocus()
+        if (shown.isEmpty() && hadListFocus && edit.isShown) edit.requestFocus()
+    }
+
+    private fun updateTouchBar() {
+        findViewById<View>(R.id.searchTouchBar)?.visibility =
+            if (com.shomer.email.input.SoftKeys.resolve(this) != null) View.GONE else View.VISIBLE
+    }
+
+    private fun resultMenu() {
+        if (bulkBusy || mutating) return
+        val session = current
+        val origin = focusedRow()?.origin
+        val entries = mutableListOf<Pair<String, () -> Unit>>()
+        entries += getString(R.string.structured_edit) to { editSearch() }
+        if (session != null) {
+            entries += getString(R.string.search_bulk_select) to { toggleSelectMode() }
+            if (origin != null) entries += getString(R.string.select_actions) to {
+                current?.rows?.get(origin)?.let(::actions)
+            }
+            if (loadMore.visibility == View.VISIBLE) entries += getString(R.string.structured_load_more) to { nextPage() }
+            entries += getString(R.string.structured_clear) to { clear() }
+        }
+        activeChoiceDialog = AlertDialog.Builder(this).setTitle(R.string.mailbox_search_menu)
+            .setItems(entries.map { it.first }.toTypedArray()) { _, i ->
+                if (current === session && !bulkBusy && !mutating) entries.getOrNull(i)?.second?.invoke()
+            }.setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
     }
 
     private fun updateSelectionControls() {
@@ -649,10 +685,11 @@ class StructuredSearchActivity : SoftKeyActivity() {
         edit.setText(if (selecting) R.string.select_actions else R.string.structured_edit)
         clearButton.setText(if (selecting) R.string.search_bulk_clear else R.string.structured_clear)
         selectButton.setText(if (selecting) R.string.search_bulk_done else R.string.search_bulk_select)
+        setCenterHint(getString(if (selecting) R.string.mailbox_toggle else R.string.structured_open))
         if (selecting) setSoftKeys(getString(R.string.select_actions), { bulkMenu() },
             getString(R.string.search_bulk_done), { toggleSelectMode() })
-        else setSoftKeys(getString(R.string.select_actions), { focusedRow()?.let(::actions) ?: editSearch() },
-            getString(R.string.structured_edit), { editSearch() })
+        else setSoftKeys(getString(R.string.list_soft_menu), { resultMenu() },
+            getString(R.string.search_bulk_select), { if (current != null) toggleSelectMode() else editSearch() })
     }
 
     private fun resetSelection(mode: Boolean) {
@@ -1183,6 +1220,7 @@ class StructuredSearchActivity : SoftKeyActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::list.isInitialized) updateTouchBar()
         if (::db.isInitialized) (readerOrigin ?: requestedFocus)?.let(::reconcile)
     }
 
