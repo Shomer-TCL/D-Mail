@@ -164,6 +164,29 @@ On Dec 25, 2026, David <david@example.test> wrote:
         assertTrue(plan.prior[2].body.joinToString("") { it.outerHtml() }.contains("Third prior"))
     }
 
+    @Test fun formattedWhitespaceDoesNotBreakGroundedProviderHeaderOrInventMissingDate() {
+        val wrapper = """<p>Current</p><div class="yahoo_quoted">
+            <div>From: David</div>
+
+            <br>
+            <div>Date: Dec 23, 2026</div>
+            <div>Subject: Report</div>
+
+            <p>Prior body</p>
+            </div>"""
+        val valid = checkNotNull(ReaderQuotes.html(MailText.parsedBody(wrapper))).prior.single()
+        assertTrue(valid.header!!.contains("Date: Dec 23, 2026"))
+        val body = valid.body.joinToString("") { it.outerHtml() }
+        assertTrue(body.contains("Prior body"))
+        assertFalse(body.contains("From: David"))
+        val uncertain = checkNotNull(ReaderQuotes.html(MailText.parsedBody(
+            wrapper.replace("Dec 23, 2026", "not a date")))).prior.single()
+        // The explicit quote wrapper still preserves its whole historical
+        // content, but whitespace must not make body labels proven metadata.
+        assertNull(uncertain.header)
+        assertTrue(uncertain.body.joinToString("") { it.outerHtml() }.contains("Date: not a date"))
+    }
+
     @Test fun alreadyProvedHtmlSectionsKeepAmbiguousOlderTailAndDoNotAdmitItsImagesEarly() {
         val html = """<p>Current</p><blockquote><p>First</p><blockquote><p>Second</p>
             <blockquote><p>Third</p><blockquote><p>Fourth</p><blockquote><p>Ambiguous older</p></blockquote>

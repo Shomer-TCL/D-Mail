@@ -390,7 +390,11 @@ internal object ReaderQuotes {
         for (j in start until minOf(nodes.size, start + MAX_HEADER_LINES)) {
             val node = nodes[j]
             if (blank(node)) {
-                if (fieldLines.isNotEmpty()) break
+                // HTML source commonly indents adjacent provider header divs
+                // with whitespace TextNodes (and occasionally <br>). Those
+                // nodes are not a historical boundary or a body field. Skip
+                // within this bounded candidate; complete field/date proof
+                // below still decides whether anything is extracted.
                 after = j + 1
                 continue
             }
