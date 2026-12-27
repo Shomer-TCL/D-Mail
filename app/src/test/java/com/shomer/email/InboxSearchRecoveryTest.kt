@@ -55,6 +55,9 @@ class InboxSearchRecoveryTest {
             .setup(saved)
         try {
             val activity = controller.get()
+            awaitSyncUi("Restored inbox exact account did not bind") {
+                activity.findViewById<RecyclerView>(R.id.messageList)?.adapter is MessageAdapter
+            }
             val adapter = activity.findViewById<RecyclerView>(R.id.messageList).adapter as MessageAdapter
             awaitFirst(adapter, latest)
             @Suppress("DEPRECATION")

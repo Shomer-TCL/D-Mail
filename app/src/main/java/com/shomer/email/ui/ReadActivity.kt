@@ -28,9 +28,12 @@ import com.shomer.email.mail.HttpFetcher
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.ImageSource
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.MailSyncEngine
+import com.shomer.email.security.AccountDirectory
 import com.shomer.email.security.AccountStore
 import com.shomer.email.notify.Notifier
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -46,12 +49,32 @@ class ReadActivity : SoftKeyActivity() {
         const val EXTRA_ACCOUNT_ID = "accountId"
         const val EXTRA_FOLDER = "folder"
         const val EXTRA_UID_VALIDITY = "uidValidity"
+        internal const val EXTRA_MAILBOX_REVISION = "mailboxRevision"
         const val EXTRA_UIDS = "uids"
         const val EXTRA_INDEX = "index"
         const val EXTRA_RESULT_UID = "readerResultUid"
     }
 
     private lateinit var account: MailAccount
+    private lateinit var sync: MailSyncEngine
+    private var entry: AccountDirectory.Entry? = null
+    private var validityResolved = false
+    private var currentRow: MailDb.CachedMessage? = null
+    private var cacheJob: Job? = null
+    private var actionsJob: Job? = null
+    private data class CachedVisit(val entry: AccountDirectory.Entry, val db: MailDb,
+                                   val validity: Long, val row: MailDb.CachedMessage?)
+    private data class CacheDelivery(val target: ReaderBodyLane.Target, val result: Result<CachedVisit?>,
+                                     val mayRetryRoute: Boolean)
+    private var cacheDelivery: CacheDelivery? = null
+    private var cacheAwaiting = false
+    private sealed interface DeferredReaderAction {
+        data object Menu : DeferredReaderAction
+        data class Compose(val replying: Boolean, val all: Boolean) : DeferredReaderAction
+    }
+    private var deferredAction: Pair<Long, DeferredReaderAction>? = null
+    private data class BodyDelivery(val entry: AccountDirectory.Entry, val validity: Long,
+                                    val result: Result<MailDb.CachedMessage?>)
     private var folder: String = "INBOX"
     private var mailboxUidValidity = 0L
     private lateinit var db: MailDb
@@ -83,25 +106,17 @@ class ReadActivity : SoftKeyActivity() {
     private var imageConsentDialog: AlertDialog? = null
     private var bodyFailure: ReaderBodyFailure? = null
     private var bodyAwaiting = false
-    private val bodyLane = ReaderBodyLane<Result<ReaderBodyFailure?>>()
+    private val bodyLane = ReaderBodyLane<BodyDelivery>()
     private var unsubscribeDialog: AlertDialog? = null
     private var unsubscribeHeaderJob: Job? = null
     private var unsubscribeHeaderWanted: Pair<Long, MailDb.CachedMessage>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val loaded = try {
-            AccountStore.get(this, intent.getStringExtra(EXTRA_ACCOUNT_ID))
-        } catch (_: AccountStore.Unavailable) {
-            Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
-        if (loaded == null) { finish(); return }
-        account = loaded
+        sync = MailSyncEngine.get(applicationContext)
         folder = intent.getStringExtra(EXTRA_FOLDER) ?: "INBOX"
-        db = MailDb.get(this)
-        mailboxUidValidity = intent.getLongExtra(EXTRA_UID_VALIDITY, db.mailboxUidValidity(account.id, folder))
+        validityResolved = intent.hasExtra(EXTRA_UID_VALIDITY)
+        mailboxUidValidity = intent.getLongExtra(EXTRA_UID_VALIDITY, 0L)
         viewMode = if (FlavorConfig.IMAGES) defaultViewMode() else SafeWebView.RenderMode.TEXT
 
         setContentView(R.layout.activity_read)
@@ -112,8 +127,13 @@ class ReadActivity : SoftKeyActivity() {
         attachmentsLine = findViewById(R.id.readAttachments)
         imagesLine = findViewById(R.id.readImages)
 
-        web.onActionClicked = { action ->
-            if (readerInForeground && hasWindowFocus()) when (action) {
+        web.onActionClicked = pageAction@{ action ->
+            val route = entry ?: return@pageAction
+            if (!sync.isCurrent(route)) {
+                if (readerInForeground && cacheJob?.isActive != true) load()
+                return@pageAction
+            }
+            if (current() != null && readerInForeground && hasWindowFocus()) when (action) {
                 is ReaderMarkup.Action.Link -> onTapped(action.url)
                 is ReaderMarkup.Action.MoreQuotes -> loadMoreQuotes(action.shown)
                 is ReaderMarkup.Action.Image -> if (action.source in imageSources.urls) {
@@ -161,12 +181,25 @@ class ReadActivity : SoftKeyActivity() {
         else -> SafeWebView.RenderMode.TEXT_IMG
     }
 
-    private fun current(): MailDb.CachedMessage? =
-        if (index in uids.indices) db.message(account.id, folder, uids[index], mailboxUidValidity) else null
+    /** UI presentation only. Never open SQLite/decrypt account credentials from
+     * a key event, render callback, or modal guard. Worker mutations still
+     * revalidate their exact account, mailbox generation and source. */
+    private fun current(): MailDb.CachedMessage? {
+        val route = entry ?: return null
+        val uid = uids.getOrNull(index) ?: return null
+        return currentRow?.takeIf {
+            sync.isCurrent(route) && ReaderCachePolicy.matches(it, route.account.id, folder, mailboxUidValidity, uid)
+        }
+    }
 
-    private fun load() {
-        // Late results from the old message cannot change the current reader state.
+    private fun load(mayRetryRoute: Boolean = true) {
         val requestToken = messageScope.next()
+        cacheJob?.cancel()
+        actionsJob?.cancel()
+        cacheDelivery = null
+        cacheAwaiting = true
+        deferredAction = null
+        currentRow = null
         unsubscribeDialog?.dismiss()
         unsubscribeDialog = null
         unsubscribeHeaderWanted = null
@@ -184,46 +217,49 @@ class ReadActivity : SoftKeyActivity() {
         imageSources = ReaderImages.Sources()
         loadedImages.clear()
         blockedImages.clear()
+        showLoading(null)
 
         val uid = uids[index]
-        if (uid > 0L && mailboxUidValidity > 0L) {
-            setResult(
-                RESULT_OK,
-                Intent().putExtra(EXTRA_ACCOUNT_ID, account.id)
-                    .putExtra(EXTRA_FOLDER, folder)
-                    .putExtra(EXTRA_UID_VALIDITY, mailboxUidValidity)
-                    .putExtra(EXTRA_RESULT_UID, uid)
-            )
+        val target = ReaderBodyLane.Target(uid, requestToken)
+        val previous = entry
+        val requestedId = previous?.account?.id ?: intent.getStringExtra(EXTRA_ACCOUNT_ID)
+        val knownValidity = validityResolved
+        val expectedValidity = mailboxUidValidity
+        val app = applicationContext
+        // Cache lookup is independent of the old socket lane. The next cached
+        // message can paint immediately even while an abandoned body fetch drains.
+        cacheJob = lifecycleScope.launch {
+            val result: Result<CachedVisit?> = try {
+                val route = if (intent.hasExtra(EXTRA_ACCOUNT_ID) && requestedId == null) null
+                    else sync.prepareEntry(requestedId)
+                if (route == null) Result.success(null)
+                else {
+                    // A changed route can reuse numeric UIDVALIDITY/UID values.
+                    // Never apply an old navigation list to a replacement mailbox.
+                    val expectedRoute = intent.getStringExtra(EXTRA_MAILBOX_REVISION)
+                    if ((expectedRoute != null && expectedRoute != route.mailboxRevision) ||
+                        (previous != null && (previous.account.id != route.account.id ||
+                            previous.mailboxRevision != route.mailboxRevision)))
+                        throw ImapService.MailboxChanged()
+                    val validity = if (knownValidity) expectedValidity else sync.cachedMailboxValidity(route, folder)
+                    val database = withContext(Dispatchers.IO) { MailDb.get(app) }
+                    val cached = sync.cachedMessage(route, folder, validity, uid)
+                    if (cached != null && !ReaderCachePolicy.matches(cached, route.account.id, folder, validity, uid))
+                        throw ImapService.MailboxChanged()
+                    Result.success(CachedVisit(route, database, validity, cached))
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { Result.failure(e) }
+            if (!messageScope.isCurrent(requestToken) || uids.getOrNull(index) != uid || isFinishing || isDestroyed)
+                return@launch
+            cacheDelivery = CacheDelivery(target, result, mayRetryRoute)
+            deliverCachedVisit()
         }
-        val cached = db.message(account.id, folder, uid, mailboxUidValidity)
-        if (cached != null && cached.listUnsubscribe == null && (cached.bodyFetched || cached.bodyTooLarge)) {
-            unsubscribeHeaderWanted = requestToken to cached
-            startUnsubscribeHeader()
-        }
+    }
 
-        if (cached?.bodyTooLarge == true) {
-            val hint = getString(R.string.read_body_too_large)
-            bodyFailure = ReaderBodyFailure.TOO_LARGE
-            fromText.text = cached.fromName
-            subjectText.text = cached.subject
-            metaText.text = hint
-            setMetaModeShortcut(false)
-            attachmentsLine.visibility = View.GONE
-            imagesLine.visibility = View.GONE
-            findViewById<ProgressBar>(R.id.readProgress).progress = 0
-            web.showPlaceholder(hint)
-            updateSoftKeys()
-            return
-        }
-        if (cached != null && cached.bodyFetched) {
-            viewMode = defaultViewMode()
-            show(cached)
-            if (!cached.seen) markSeen(uid)
-            return
-        }
-
-        fromText.text = cached?.fromName.orEmpty()
-        subjectText.text = cached?.subject.orEmpty()
+    private fun showLoading(message: MailDb.CachedMessage?) {
+        fromText.text = message?.fromName.orEmpty()
+        subjectText.text = message?.subject.orEmpty()
         metaText.text = getString(R.string.read_loading)
         setMetaModeShortcut(false)
         attachmentsLine.visibility = View.GONE
@@ -231,21 +267,107 @@ class ReadActivity : SoftKeyActivity() {
         findViewById<ProgressBar>(R.id.readProgress).progress = 0
         web.showPlaceholder(getString(R.string.read_loading))
         updateSoftKeys()
-        bodyAwaiting = true
-        bodyLane.want(ReaderBodyLane.Target(uid, requestToken))
-        startBodyFetch()
+    }
+
+    private fun deliverCachedVisit(): Boolean {
+        if (!readerInForeground || isFinishing || isDestroyed) return false
+        val delivery = cacheDelivery ?: return false
+        cacheDelivery = null
+        if (!messageScope.isCurrent(delivery.target.token) || uids.getOrNull(index) != delivery.target.uid)
+            return false
+        cacheAwaiting = false
+        val ready = delivery.result.getOrNull()
+        if (delivery.result.isFailure) {
+            val failure = ReaderBodyFailure.from(delivery.result.exceptionOrNull()!!)
+            if (entry == null && failure == ReaderBodyFailure.ACCOUNT_STORE) {
+                Toast.makeText(this, R.string.account_store_unavailable, Toast.LENGTH_LONG).show()
+                finish()
+            } else {
+                showBodyFailure(failure, null)
+                drainDeferredAction(delivery.target.token)
+            }
+            return true
+        }
+        if (ready == null) {
+            if (entry == null) finish() else {
+                showBodyFailure(ReaderBodyFailure.MAILBOX_CHANGED, null)
+                drainDeferredAction(delivery.target.token)
+            }
+            return true
+        }
+        if (!sync.isCurrent(ready.entry)) {
+            if (delivery.mayRetryRoute) load(mayRetryRoute = false)
+            else showBodyFailure(ReaderBodyFailure.MAILBOX_CHANGED, null)
+            return true
+        }
+        entry = ready.entry
+        account = ready.entry.account
+        db = ready.db
+        mailboxUidValidity = ready.validity
+        validityResolved = true
+        val uid = delivery.target.uid
+        if (uid > 0L && mailboxUidValidity > 0L) {
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_ACCOUNT_ID, account.id)
+                .putExtra(EXTRA_FOLDER, folder)
+                .putExtra(EXTRA_UID_VALIDITY, mailboxUidValidity)
+                .putExtra(EXTRA_MAILBOX_REVISION, ready.entry.mailboxRevision)
+                .putExtra(EXTRA_RESULT_UID, uid))
+        }
+        currentRow = ready.row
+        if (ready.row?.bodyFetched == true || ready.row?.bodyTooLarge == true) {
+            deliverBody(uid, Result.success(ready.row))
+        } else {
+            showLoading(ready.row)
+            bodyAwaiting = true
+            bodyLane.want(delivery.target)
+            startBodyFetch()
+        }
+        drainDeferredAction(delivery.target.token)
+        return true
+    }
+
+    /** A key pressed while the first worker cache read is pending is not lost.
+     * Only the latest deliberate action for this same visible visit may open. */
+    private fun drainDeferredAction(token: Long) {
+        val wanted = deferredAction ?: return
+        deferredAction = null
+        if (wanted.first != token || !messageScope.isCurrent(token) || !readerInForeground ||
+            !hasWindowFocus() || isFinishing || isDestroyed) return
+        when (val action = wanted.second) {
+            DeferredReaderAction.Menu -> readerActions()
+            is DeferredReaderAction.Compose -> loadForCompose(action.replying, action.all)
+        }
+    }
+
+    private fun scheduleUnsubscribeHeader(message: MailDb.CachedMessage) {
+        if (message.listUnsubscribe != null || (!message.bodyFetched && !message.bodyTooLarge)) return
+        unsubscribeHeaderWanted = messageScope.token to message
+        startUnsubscribeHeader()
     }
 
     /** One running and at most the latest pending legacy header refresh, never a polling loop. */
     private fun startUnsubscribeHeader() {
         if (!readerInForeground || isFinishing || isDestroyed || unsubscribeHeaderJob != null) return
+        val route = entry ?: return
         val wanted = unsubscribeHeaderWanted ?: return
         unsubscribeHeaderWanted = null
-        if (!messageScope.isCurrent(wanted.first) || uids.getOrNull(index) != wanted.second.uid) return
+        if (!messageScope.isCurrent(wanted.first) || uids.getOrNull(index) != wanted.second.uid ||
+            !sync.isCurrent(route)) return
+        val database = db
+        val generation = mailboxUidValidity
+        val sourceFolder = folder
         unsubscribeHeaderJob = lifecycleScope.launch {
             try {
-                ReaderUnsubscribe.refreshMissingHeader(applicationContext, db, account, wanted.second)
-            } finally {
+                ReaderUnsubscribe.refreshMissingHeader(applicationContext, database, route.account, wanted.second)
+                // The old Reader read the DB again when opening Actions. Publish
+                // the refreshed header into the same qualified UI snapshot instead.
+                val latest = sync.cachedMessage(route, sourceFolder, generation, wanted.second.uid)
+                if (messageScope.isCurrent(wanted.first) && entry == route && sync.isCurrent(route) &&
+                    latest != null && ReaderCachePolicy.matches(latest, route.account.id, sourceFolder,
+                        generation, wanted.second.uid)) currentRow = latest
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* optional read-only refresh must not fail a visible body */ }
+            finally {
                 unsubscribeHeaderJob = null
                 startUnsubscribeHeader()
             }
@@ -254,14 +376,21 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun startBodyFetch() {
         if (!readerInForeground || isFinishing || isDestroyed) return
+        val route = entry ?: return
+        val generation = mailboxUidValidity
+        val sourceFolder = folder
         val request = bodyLane.start() ?: return
         lifecycleScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { fetchBody(request.uid) }
-                bodyLane.finish(request, result)
+                val result: Result<MailDb.CachedMessage?> = try {
+                    Result.success(sync.body(route, sourceFolder, generation, request.uid))
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Result.failure(e) }
+                bodyLane.finish(request, BodyDelivery(route, generation, result))
                 deliverReadyBody()
             } finally {
-                // Do not release the lane until JavaMail's blocking call has actually exited.
+                // A coordinated body waiter may complete only after bounded socket
+                // work drains; keep the reader lane one-running/latest-pending.
                 bodyLane.abandon(request)
                 startBodyFetch()
             }
@@ -271,57 +400,62 @@ class ReadActivity : SoftKeyActivity() {
     private fun deliverReadyBody(): Boolean {
         if (!bodyAwaiting || !readerInForeground || isFinishing || isDestroyed) return false
         val uid = uids.getOrNull(index) ?: return false
-        val result = bodyLane.take(ReaderBodyLane.Target(uid, messageScope.token)) ?: return false
-        deliverBody(uid, result.result)
+        val target = ReaderBodyLane.Target(uid, messageScope.token)
+        val delivery = bodyLane.take(target)?.result ?: return false
+        val route = entry ?: return false
+        if (!sync.isCurrent(route)) {
+            load(mayRetryRoute = false)
+            return true
+        }
+        if (delivery.entry != route || delivery.validity != mailboxUidValidity) {
+            // A visit back to the same numeric UID may reuse a lane result only
+            // when the exact account revision and generation also match.
+            bodyLane.want(target)
+            startBodyFetch()
+            return true
+        }
+        deliverBody(uid, delivery.result)
         return true
     }
 
-    private fun fetchBody(uid: Long): Result<ReaderBodyFailure?> = runCatching {
-        if (db.mailboxUidValidity(account.id, folder) != mailboxUidValidity)
-            return@runCatching ReaderBodyFailure.MAILBOX_CHANGED
-        val cached = db.message(account.id, folder, uid, mailboxUidValidity)
-        if (cached?.bodyTooLarge == true) return@runCatching ReaderBodyFailure.TOO_LARGE
-        if (cached?.bodyFetched == true) return@runCatching null
-        val full = ImapService(account, folder, mailboxUidValidity)
-            .fetchMessage(uid, markSeen = false) ?: return@runCatching ReaderBodyFailure.MISSING
-        if (full.envelope.uid != uid || full.envelope.uidValidity != mailboxUidValidity)
-            return@runCatching ReaderBodyFailure.MAILBOX_CHANGED
-        val kept = AccountRemoval.withCurrentAccount(this, account) {
-            db.upsertEnvelope(account.id, folder, full.envelope)
-            db.saveBody(account.id, folder, uid, full.body.plain, full.body.html, full.body.blockedParts,
-                AttachmentOps.metasToJson(full.body.attachments), mailboxUidValidity)
-            true
-        } == true
-        if (kept) null else ReaderBodyFailure.MISSING
+    private fun showBodyFailure(state: ReaderBodyFailure, message: MailDb.CachedMessage?) {
+        bodyAwaiting = false
+        bodyFailure = state
+        if (state == ReaderBodyFailure.MAILBOX_CHANGED) currentRow = null
+        val hint = getString(state.message)
+        message?.let {
+            fromText.text = it.fromName
+            subjectText.text = it.subject
+        }
+        metaText.text = hint
+        setMetaModeShortcut(false)
+        attachmentsLine.visibility = View.GONE
+        imagesLine.visibility = View.GONE
+        findViewById<ProgressBar>(R.id.readProgress).progress = 0
+        web.showPlaceholder(hint)
+        updateSoftKeys()
     }
 
-    private fun deliverBody(uid: Long, result: Result<ReaderBodyFailure?>) {
+    private fun deliverBody(uid: Long, result: Result<MailDb.CachedMessage?>) {
         bodyAwaiting = false
-        val msg = db.message(account.id, folder, uid, mailboxUidValidity)
-        val failure = when {
-            db.mailboxUidValidity(account.id, folder) != mailboxUidValidity -> ReaderBodyFailure.MAILBOX_CHANGED
-            result.isFailure -> ReaderBodyFailure.from(result.exceptionOrNull()!!)
-            result.getOrNull() != null -> result.getOrNull()
-            msg?.bodyTooLarge == true -> ReaderBodyFailure.TOO_LARGE
-            msg == null || !msg.bodyFetched -> ReaderBodyFailure.SERVER
-            else -> null
+        val route = entry ?: return
+        if (!sync.isCurrent(route)) {
+            load(mayRetryRoute = false)
+            return
         }
-        if (failure != null || msg == null) {
-            val state = failure ?: ReaderBodyFailure.SERVER
-            bodyFailure = state
-            val hint = getString(state.message)
-            metaText.text = hint
-            msg?.let {
-                fromText.text = it.fromName
-                subjectText.text = it.subject
-            }
-            web.showPlaceholder(hint)
-            updateSoftKeys()
+        val message = result.getOrNull()
+        val failure = ReaderCachePolicy.failure(result, route.account.id, folder, mailboxUidValidity, uid)
+        if (message != null && ReaderCachePolicy.matches(message, route.account.id, folder, mailboxUidValidity, uid))
+            currentRow = message
+        if (failure != null || message == null) {
+            showBodyFailure(failure ?: ReaderBodyFailure.SERVER, current())
         } else {
+            bodyFailure = null
             viewMode = defaultViewMode()
-            show(msg)
-            if (!msg.seen) markSeen(uid)
+            show(message)
+            if (!message.seen) markSeen(uid)
         }
+        current()?.let(::scheduleUnsubscribeHeader)
     }
 
     private fun dateLine(millis: Long): String {
@@ -356,6 +490,7 @@ class ReadActivity : SoftKeyActivity() {
         val mode = if (ReadPrivacyPolicy.mayRenderImages(viewMode != SafeWebView.RenderMode.TEXT)) viewMode
             else SafeWebView.RenderMode.TEXT
         val token = messageScope.token
+        val route = entry ?: return
         val showLinks = Settings.showLinks(this)
         val contacts = Settings.tapContacts(this)
         val raster = loadedImages.toMap()
@@ -373,7 +508,11 @@ class ReadActivity : SoftKeyActivity() {
                 ReaderMarkup.prepare(msg.bodyPlain, msg.bodyHtml, mode, showLinks, contacts, raster,
                     shown, original, moreLabel) { ensureActive() }
             }
-            if (!messageScope.isCurrent(token) || isFinishing) return@launch
+            if (!messageScope.isCurrent(token) || isFinishing || isDestroyed || entry != route) return@launch
+            if (!sync.isCurrent(route)) {
+                if (readerInForeground && cacheJob?.isActive != true) load(mayRetryRoute = false)
+                return@launch
+            }
             imageSources = prepared.sources
             if (!original) quoteCount = prepared.quoteCount
             web.showEmail(prepared, getString(R.string.read_render_limited), preserveScroll)
@@ -423,26 +562,26 @@ class ReadActivity : SoftKeyActivity() {
     override fun onResume() {
         super.onResume()
         readerInForeground = true
-        if (::account.isInitialized && ::db.isInitialized && !isFinishing) {
-            val cached = current()
-            startUnsubscribeHeader()
-            if (bodyAwaiting) {
-                // A request that completed while paused may already have cached the body.
-                uids.getOrNull(index)?.let { uid ->
-                    if (cached?.bodyFetched == true || cached?.bodyTooLarge == true) {
-                        bodyLane.clear()
-                        deliverBody(uid, Result.success(null))
-                    } else if (!deliverReadyBody()) {
-                        bodyLane.want(ReaderBodyLane.Target(uid, messageScope.token))
-                        startBodyFetch()
-                    }
-                }
+        if (isFinishing || isDestroyed) return
+        if (deliverCachedVisit()) return
+        val route = entry
+        if (route != null && !sync.isCurrent(route) && cacheJob?.isActive != true) {
+            load()
+            return
+        }
+        startUnsubscribeHeader()
+        if (bodyAwaiting && !deliverReadyBody()) {
+            uids.getOrNull(index)?.let { uid ->
+                bodyLane.want(ReaderBodyLane.Target(uid, messageScope.token))
+                startBodyFetch()
             }
         }
     }
 
     override fun onPause() {
         readerInForeground = false
+        deferredAction = null
+        actionsJob?.cancel()
         unsubscribeDialog?.dismiss()
         unsubscribeDialog = null
         cancelCompose()
@@ -503,16 +642,26 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun attachmentActions(origin: MailDb.CachedMessage, token: Long, meta: BodyExtractor.AttachmentMeta) {
-        if (!messageScope.isCurrent(token)) return
-        if (runCatching { withAttachmentOwner(account, origin, meta) { true } }.getOrNull() != true) {
-            attachmentChanged()
-            return
-        }
-        AlertDialog.Builder(this).setTitle(AttachmentOps.sanitize(meta.name))
-            .setItems(arrayOf(getString(R.string.att_open), getString(R.string.att_save))) { _, which ->
-                withAttachmentFile(origin, token, meta, save = which == 1)
+        val route = entry ?: return
+        if (!messageScope.isCurrent(token) || !sync.isCurrent(route)) return
+        lifecycleScope.launch {
+            val owns = withContext(Dispatchers.IO) {
+                runCatching { withAttachmentOwner(route.account, origin, meta) { true } }.getOrNull() == true
             }
-            .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+            fun valid() = readerInForeground && !isFinishing && !isDestroyed &&
+                messageScope.isCurrent(token) && entry == route && sync.isCurrent(route)
+            val foreground = withTimeoutOrNull(750L) {
+                while (valid() && !hasWindowFocus()) delay(25L)
+                valid() && hasWindowFocus()
+            } == true
+            if (!foreground) return@launch
+            if (!owns) { attachmentChanged(); return@launch }
+            AlertDialog.Builder(this@ReadActivity).setTitle(AttachmentOps.sanitize(meta.name))
+                .setItems(arrayOf(getString(R.string.att_open), getString(R.string.att_save))) { _, which ->
+                    withAttachmentFile(origin, token, meta, save = which == 1)
+                }
+                .setNegativeButton(android.R.string.cancel, null).showWithSoftKeys()
+        }
     }
 
     private fun withAttachmentFile(
@@ -524,9 +673,10 @@ class ReadActivity : SoftKeyActivity() {
                 R.string.att_download_too_big, Toast.LENGTH_SHORT).show()
             return
         }
-        val owner = account
+        val route = entry ?: return
+        if (!sync.isCurrent(route)) return
+        val owner = route.account
         fun ownsPart() = runCatching { withAttachmentOwner(owner, origin, meta) { true } }.getOrNull() == true
-        if (!ownsPart()) { attachmentChanged(); return }
         val action = attachmentAction.begin() ?: run { attachmentBusy(); return }
         val dest = AttachmentOps.cacheFile(this, owner, origin.folder, origin.uidValidity, origin.uid, meta)
         fun resumed() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
@@ -534,10 +684,13 @@ class ReadActivity : SoftKeyActivity() {
             it.accountId == origin.accountId && it.folder == origin.folder &&
                 it.uid == origin.uid && it.uidValidity == origin.uidValidity
         } == true
-        fun mayPresent() = attachmentAction.mayDeliver(action, resumed() && hasWindowFocus()) && sameMessage()
-        fun canDeliver(): Boolean {
+        fun mayPresent() = attachmentAction.mayDeliver(action, resumed() && hasWindowFocus()) &&
+            entry == route && sync.isCurrent(route) && sameMessage()
+        suspend fun canDeliver(): Boolean {
             if (!mayPresent()) return false
-            if (!ownsPart()) { attachmentChanged(); return false }
+            val owns = withContext(Dispatchers.IO) { ownsPart() }
+            if (!mayPresent()) return false
+            if (!owns) { attachmentChanged(); return false }
             return true
         }
 
@@ -585,7 +738,7 @@ class ReadActivity : SoftKeyActivity() {
                         }
                     }
                     if (where != null) {
-                        if (mayPresent() && ownsPart())
+                        if (mayPresent() && withContext(Dispatchers.IO) { ownsPart() } && mayPresent())
                             Toast.makeText(this@ReadActivity, getString(R.string.att_saved_fmt, where), Toast.LENGTH_LONG).show()
                     } else if (canDeliver()) {
                         Toast.makeText(this@ReadActivity, R.string.att_save_failed, Toast.LENGTH_LONG).show()
@@ -695,9 +848,10 @@ class ReadActivity : SoftKeyActivity() {
     private fun loadImages(todo: List<String>) {
         if (!FlavorConfig.IMAGES || !readerInForeground || imageJob != null || imageSaveInProgress) return
         val origin = current() ?: return
+        val route = entry ?: return
         val uid = origin.uid
         val validity = origin.uidValidity.takeIf { it > 0L } ?: return
-        val owner = account
+        val owner = route.account
         val sourceFolder = folder
         val token = messageScope.token
         val revision = ++imageLoadRevision
@@ -740,13 +894,15 @@ class ReadActivity : SoftKeyActivity() {
                     working to failures
                 }
                 if (!readerInForeground || revision != imageLoadRevision || !messageScope.isCurrent(token) ||
-                    account != owner || folder != sourceFolder) return@launch
-                val message = runCatching {
-                    AccountRemoval.withCurrentAccount(this@ReadActivity, owner) {
-                        current()?.takeIf { it.accountId == owner.id && it.folder == sourceFolder &&
-                            it.uid == uid && it.uidValidity == validity }
-                    }
-                }.getOrNull() ?: return@launch
+                    entry != route || !sync.isCurrent(route) || folder != sourceFolder) return@launch
+                val message = try { sync.cachedMessage(route, sourceFolder, validity, uid) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null } ?: return@launch
+                if (!readerInForeground || revision != imageLoadRevision || !messageScope.isCurrent(token) ||
+                    entry != route || !sync.isCurrent(route) || folder != sourceFolder ||
+                    !ReaderCachePolicy.matches(message, owner.id, sourceFolder, validity, uid) ||
+                    !message.bodyFetched || message.bodyTooLarge) return@launch
+                currentRow = message
                 loadedImages.clear()
                 loadedImages.putAll(result.first)
                 // Budget and temporary I/O failures stay tappable, with the same
@@ -832,14 +988,16 @@ class ReadActivity : SoftKeyActivity() {
         if (!ReaderOriginalImage.maySave() || !readerInForeground || !messageScope.isCurrent(token) ||
             viewMode == SafeWebView.RenderMode.TEXT || src !in imageSources.urls) return
         if (imageJob != null || attachmentAction.busy) { attachmentBusy(); return }
-        val owner = account
+        val route = entry ?: return
+        if (!sync.isCurrent(route)) return
+        val owner = route.account
         fun ownsSource() = runCatching { withOriginalImageOwner(owner, origin, src) { true } }.getOrNull() == true
-        if (!ownsSource()) { attachmentChanged(); return }
         val action = attachmentAction.begin() ?: run { attachmentBusy(); return }
         imageSaveInProgress = true
         fun resumed() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
         fun mayPresent() = attachmentAction.mayDeliver(action, resumed() && hasWindowFocus()) &&
-            messageScope.isCurrent(token) && current()?.let { ReaderOriginalImage.sameMessage(origin, it) } == true
+            entry == route && sync.isCurrent(route) && messageScope.isCurrent(token) &&
+            current()?.let { ReaderOriginalImage.sameMessage(origin, it) } == true
 
         lifecycleScope.launch {
             try {
@@ -850,7 +1008,8 @@ class ReadActivity : SoftKeyActivity() {
                     }
                     false
                 } == true
-                if (!focused || !mayPresent() || !ownsSource()) return@launch
+                if (!focused || !mayPresent() || !withContext(Dispatchers.IO) { ownsSource() } ||
+                    !mayPresent()) return@launch
                 Toast.makeText(this@ReadActivity, R.string.att_downloading, Toast.LENGTH_SHORT).show()
                 val result = withContext(Dispatchers.IO) {
                     fun checkActive() {
@@ -883,7 +1042,7 @@ class ReadActivity : SoftKeyActivity() {
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (_: Exception) { ReaderOriginalImage.Result.LocalFailure }
                 }
-                if (!mayPresent() || !ownsSource()) return@launch
+                if (!mayPresent() || !withContext(Dispatchers.IO) { ownsSource() } || !mayPresent()) return@launch
                 when (result) {
                     is ReaderOriginalImage.Result.Saved ->
                         Toast.makeText(this@ReadActivity, getString(R.string.att_saved_fmt, result.location), Toast.LENGTH_LONG).show()
@@ -918,7 +1077,8 @@ class ReadActivity : SoftKeyActivity() {
      * Up/Down are reading controls; OK here opens a native list instead of spatially
      * chasing links in the WebView. The existing action handlers retain all policy. */
     private fun showKeyboardActions(choices: List<SafeWebView.PageAction>) {
-        if (choices.isEmpty() || !readerInForeground || !hasWindowFocus()) return
+        if (choices.isEmpty() || !readerInForeground || !hasWindowFocus() || current() == null) return
+        val route = entry ?: return
         val token = messageScope.token
         var links = 0
         var images = 0
@@ -938,7 +1098,8 @@ class ReadActivity : SoftKeyActivity() {
                 // opaque ID; a replacement message/render or pause invalidates it.
                 lifecycleScope.launch {
                     fun valid() = readerInForeground && !isFinishing && !isDestroyed &&
-                        messageScope.isCurrent(token) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        messageScope.isCurrent(token) && entry == route && sync.isCurrent(route) &&
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                     val returned = withTimeoutOrNull(750L) {
                         while (valid() && !hasWindowFocus()) delay(25L)
                         valid() && hasWindowFocus()
@@ -1017,6 +1178,47 @@ class ReadActivity : SoftKeyActivity() {
     )
 
     private fun readerActions() {
+        if (cacheAwaiting) {
+            deferredAction = messageScope.token to DeferredReaderAction.Menu
+            return
+        }
+        val uid = uids.getOrNull(index) ?: return
+        val route = entry
+        // Retry-body can be offered before account/cache preparation succeeds.
+        if (route == null || currentRow == null && bodyFailure != null) {
+            showReaderActions()
+            return
+        }
+        if (!sync.isCurrent(route)) { load(); return }
+        if (actionsJob?.isActive == true) return
+        val token = messageScope.token
+        val generation = mailboxUidValidity
+        val sourceFolder = folder
+        actionsJob = lifecycleScope.launch {
+            try {
+                // Seen writes and legacy header refreshes can change while the
+                // currently displayed body stays immutable. Refresh menu metadata
+                // on the worker so the mark-read/unread label remains truthful.
+                val latest = sync.cachedMessage(route, sourceFolder, generation, uid)
+                if (!readerInForeground || !hasWindowFocus() || isFinishing || isDestroyed ||
+                    !messageScope.isCurrent(token) || entry != route || !sync.isCurrent(route) ||
+                    uids.getOrNull(index) != uid) return@launch
+                currentRow = latest?.takeIf {
+                    ReaderCachePolicy.matches(it, route.account.id, sourceFolder, generation, uid)
+                }
+                showReaderActions()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (messageScope.isCurrent(token) && readerInForeground && hasWindowFocus()) {
+                    if (e is ImapService.MailboxChanged) load(mayRetryRoute = false)
+                    else Toast.makeText(this@ReadActivity, ReaderBodyFailure.from(e).message,
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun showReaderActions() {
         val uid = uids.getOrNull(index) ?: return
         val message = current()
         val token = messageScope.token
@@ -1068,7 +1270,10 @@ class ReadActivity : SoftKeyActivity() {
         AlertDialog.Builder(this)
             .setTitle(R.string.select_actions)
             .setItems(entries.map { it.first }.toTypedArray()) { _, which ->
-                if (messageScope.isCurrent(token) && uids.getOrNull(index) == uid) entries[which].second()
+                if (messageScope.isCurrent(token) && uids.getOrNull(index) == uid) {
+                    if (entry?.let(sync::isCurrent) == false) load()
+                    else entries[which].second()
+                }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showWithSoftKeys()
@@ -1076,9 +1281,10 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun offerUnsubscribe(source: MailDb.CachedMessage, token: Long) {
         if (unsubscribeDialog != null) return
+        val route = entry ?: return
         fun valid() = readerInForeground && !isFinishing && !isDestroyed && messageScope.isCurrent(token) &&
             lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-            db.mailboxUidValidity(account.id, folder) == source.uidValidity &&
+            entry == route && sync.isCurrent(route) &&
             current()?.let { it.accountId == source.accountId && it.folder == source.folder &&
                 it.uid == source.uid && it.uidValidity == source.uidValidity &&
                 it.listUnsubscribe == source.listUnsubscribe } == true
@@ -1134,10 +1340,12 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun stillOwnsSeenAction(target: ReaderSeenWrites.Target, token: Long): Boolean =
         !isFinishing && !isDestroyed && messageScope.isCurrent(token) && uids.getOrNull(index) == target.uid &&
-            account == target.account && folder == target.folder && mailboxUidValidity == target.generation
+            entry?.let(sync::isCurrent) == true && account == target.account &&
+            folder == target.folder && mailboxUidValidity == target.generation
 
     private fun markSeen(uid: Long, seen: Boolean = true, explicit: Boolean = false) {
-        if (mailboxUidValidity <= 0 || uid !in 1L..com.shomer.email.mail.UidPaging.MAX_UID) {
+        if (entry?.let(sync::isCurrent) != true || mailboxUidValidity <= 0 ||
+            uid !in 1L..com.shomer.email.mail.UidPaging.MAX_UID) {
             if (explicit) reportMailFailure(ImapService.MailboxChanged())
             return
         }
@@ -1188,12 +1396,62 @@ class ReadActivity : SoftKeyActivity() {
         composeReaderOwned = false
     }
 
+    private suspend fun prepareReaderCompose(route: AccountDirectory.Entry, source: MailDb.CachedMessage,
+                                             replying: Boolean, headersOnly: Boolean): MessageComposeActions.PreparedSource? {
+        // Reader body retrieval is always the coordinated visible request. The
+        // separate legacy helper is used solely for missing reply envelope fields.
+        var latest = sync.cachedMessage(route, source.folder, source.uidValidity, source.uid) ?: return null
+        var headerFallback = headersOnly || latest.bodyTooLarge
+        if (!latest.bodyFetched && !headerFallback) {
+            try {
+                latest = sync.body(route, source.folder, source.uidValidity, source.uid) ?: return null
+            } catch (e: CancellationException) { throw e }
+            catch (e: AccountStore.Unavailable) { throw e }
+            catch (e: ImapService.MailboxChanged) { throw e }
+            catch (e: Exception) {
+                if (!replying) throw e
+                headerFallback = true
+            }
+        }
+        if (!ReaderCachePolicy.matches(latest, route.account.id, source.folder, source.uidValidity, source.uid))
+            throw ImapService.MailboxChanged()
+        if (!sync.isCurrent(route)) throw ImapService.MailboxChanged()
+        if (replying && (headerFallback || latest.bodyTooLarge || !latest.bodyFetched || !latest.hasReplyHeaders)) {
+            val headers = withContext(Dispatchers.IO) {
+                MessageComposeActions.loadPreparedSource(this@ReadActivity, db, route.account, latest,
+                    replying = true, preferHeaders = true)
+            } ?: return null
+            if (!ReaderCachePolicy.matches(headers.message, route.account.id, source.folder,
+                    source.uidValidity, source.uid) || !sync.isCurrent(route)) throw ImapService.MailboxChanged()
+            // The coordinated body snapshot may have been evicted while the
+            // separate header fetch was running. A verified exact body that is
+            // already in this reader must not silently disappear from the quote.
+            if (latest.bodyFetched && !latest.bodyTooLarge && !headers.message.bodyFetched) {
+                val merged = headers.message.copy(bodyPlain = latest.bodyPlain, bodyHtml = latest.bodyHtml,
+                    blockedParts = latest.blockedParts, bodyFetched = true, attachmentsJson = latest.attachmentsJson,
+                    bodyTooLarge = false)
+                return withContext(Dispatchers.Default) { ReaderCachePolicy.prepareCompose(merged) }
+            }
+            return headers
+        }
+        if (!latest.bodyFetched || latest.bodyTooLarge) return null
+        // Same bounded HTML-to-plain quote conversion as MessageComposeActions.
+        // Do not re-read an evictable body or start another full IMAP fetch.
+        return withContext(Dispatchers.Default) { ReaderCachePolicy.prepareCompose(latest) }
+    }
+
     private fun loadForCompose(replying: Boolean, all: Boolean = false) {
+        if (cacheAwaiting) {
+            deferredAction = messageScope.token to DeferredReaderAction.Compose(replying, all)
+            return
+        }
         if (composeJob?.isCompleted == false || composeDialog != null) return
         val source = current() ?: return MessageComposeActions.unavailable(this)
+        val route = entry ?: return MessageComposeActions.unavailable(this)
         val token = messageScope.token
         val request = ++composeRequest
-        fun valid() = request == composeRequest && readerInForeground && !isFinishing && messageScope.isCurrent(token) &&
+        fun valid() = request == composeRequest && readerInForeground && !isFinishing &&
+            entry == route && sync.isCurrent(route) && messageScope.isCurrent(token) &&
             lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && current()?.let {
                 it.uid == source.uid && it.uidValidity == source.uidValidity && it.folder == source.folder
             } == true
@@ -1202,9 +1460,9 @@ class ReadActivity : SoftKeyActivity() {
             Toast.makeText(this, R.string.read_prepare_compose, Toast.LENGTH_SHORT).show()
         composeReaderOwned = hasWindowFocus()
         composeJob = lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { MessageComposeActions.loadPreparedSource(this@ReadActivity, db, account, source, replying, headersOnly) }
-            }
+            val result = try { Result.success(prepareReaderCompose(route, source, replying, headersOnly)) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { Result.failure(e) }
             // The Reader Actions dialog may be relinquishing the window.
             val foreground = withTimeoutOrNull(750L) {
                 while (valid() && !hasWindowFocus()) delay(25L)
@@ -1218,10 +1476,12 @@ class ReadActivity : SoftKeyActivity() {
                 else MessageComposeActions.unavailable(this@ReadActivity)
                 return@launch
             }
+            if (!ReaderCachePolicy.matches(message.message, route.account.id, source.folder, source.uidValidity, source.uid))
+                return@launch
+            currentRow = message.message
             composeReaderOwned = false // a successful continuation may itself take the window
-            composeDialog = if (replying)
-                MessageComposeActions.reply(this@ReadActivity, account, message, all, ::valid)
-            else MessageComposeActions.forward(this@ReadActivity, account, message, ::valid)
+            composeDialog = if (replying) MessageComposeActions.reply(this@ReadActivity, route.account, message, all, ::valid)
+            else MessageComposeActions.forward(this@ReadActivity, route.account, message, ::valid)
             composeDialog?.let { dialog ->
                 dialog.setOnDismissListener { if (composeDialog === dialog) composeDialog = null }
             }
@@ -1249,10 +1509,14 @@ class ReadActivity : SoftKeyActivity() {
     /** Move to Trash only. Failure to find Trash is not permission to delete. */
     private fun deleteCurrent() {
         val message = current() ?: return
+        val route = entry ?: return
+        val owner = route.account
         val marker = messageScope.token
         lifecycleScope.launch {
-            val trash = withContext(Dispatchers.IO) { runCatching { ImapService(account).findTrashFolder() }.getOrNull() }
-            if (!messageScope.isCurrent(marker)) return@launch
+            val trash = withContext(Dispatchers.IO) {
+                runCatching { ImapService(owner).findTrashFolder() }.getOrNull()
+            }
+            if (!messageScope.isCurrent(marker) || entry != route || !sync.isCurrent(route)) return@launch
             if (trash == null || trash == message.folder) {
                 Toast.makeText(this@ReadActivity, if (trash == null) R.string.mailbox_no_trash
                     else R.string.mailbox_already_trash, Toast.LENGTH_LONG).show()
@@ -1260,17 +1524,21 @@ class ReadActivity : SoftKeyActivity() {
             }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    ImapService(account, message.folder, message.uidValidity).moveTo(this@ReadActivity, message.uid, trash).also {
-                        if (it) AccountRemoval.withCurrentAccount(this@ReadActivity, account) {
-                            db.delete(account.id, message.folder, message.uid, message.uidValidity)
+                    // Exact worker revalidation before the existing UID-qualified
+                    // move; no snapshot alone authorizes a mailbox mutation.
+                    if (sync.cachedMessage(route, message.folder, message.uidValidity, message.uid) == null ||
+                        !sync.isCurrent(route)) throw ImapService.MailboxChanged()
+                    ImapService(owner, message.folder, message.uidValidity).moveTo(this@ReadActivity, message.uid, trash).also {
+                        if (it) AccountRemoval.withCurrentAccount(this@ReadActivity, owner) {
+                            db.delete(owner.id, message.folder, message.uid, message.uidValidity)
                             if (message.folder.equals("INBOX", true))
-                                Notifier.reconcileKnownMailboxChanges(this@ReadActivity, account.id,
+                                Notifier.reconcileKnownMailboxChanges(this@ReadActivity, owner.id,
                                     message.uidValidity, listOf(message.uid))
                         }
                     }
                 }
             }
-            if (!messageScope.isCurrent(marker)) return@launch
+            if (!messageScope.isCurrent(marker) || entry != route || !sync.isCurrent(route)) return@launch
             if (result.getOrDefault(false)) {
                 Toast.makeText(this@ReadActivity, getString(R.string.moved_fmt, trash), Toast.LENGTH_SHORT).show()
                 finish()

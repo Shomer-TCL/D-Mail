@@ -31,6 +31,23 @@ internal object AccountRemoval {
     fun <T> withCurrentAccount(context: Context, id: String, action: () -> T): T? =
         if (AccountStore.get(context, id) != null) action() else null
 
+    /** Short worker-only commit guard for versioned sync work. Reverting a
+     * credential edit to identical text still cannot revive an old request. */
+    @Synchronized
+    fun <T> withCurrentVersionedAccount(context: Context,
+        entry: com.shomer.email.security.AccountDirectory.Entry, action: () -> T): T? {
+        val record = AccountStore.versioned(context).firstOrNull { it.account.id == entry.account.id }
+        return if (record != null && record.account == entry.account &&
+            record.configurationRevision == entry.revision && record.mailboxRevision == entry.mailboxRevision)
+            action() else null
+    }
+
+    /** A local roster snapshot is safe to read under the same short ownership
+     * fence. No network or encrypted-store read here; a concurrent edit invalidates it. */
+    @Synchronized
+    fun <T> withRosterRevision(revision: Long, action: () -> T): T? =
+        if (AccountStore.revision() == revision) action() else null
+
     /** Same gate as exact-snapshot cache writes and removal. No DB or provider lock is taken first. */
     @Synchronized
     fun saveValidatedAccount(context: Context, account: MailAccount, expected: MailAccount?): Boolean =

@@ -5,6 +5,7 @@ import com.shomer.email.R
 internal enum class AccountMenuAction(val label: Int) {
     MOVE_UP(R.string.account_move_up),
     MOVE_DOWN(R.string.account_move_down),
+    REFRESH(R.string.list_refresh),
     EDIT(R.string.account_edit),
     REMOVE(R.string.account_remove)
 }
@@ -16,6 +17,7 @@ internal fun accountMenuActions(rowIds: List<String>, accountId: String): List<A
     return buildList {
         if (row > 0) add(AccountMenuAction.MOVE_UP)
         if (row < rowIds.lastIndex) add(AccountMenuAction.MOVE_DOWN)
+        add(AccountMenuAction.REFRESH)
         add(AccountMenuAction.EDIT)
         add(AccountMenuAction.REMOVE)
     }

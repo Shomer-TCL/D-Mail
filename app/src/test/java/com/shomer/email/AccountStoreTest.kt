@@ -66,6 +66,32 @@ class AccountStoreTest {
         assertFalse(old.contains("password"))
     }
 
+    @Test fun opaqueConfigAndMailboxRevisionsDistinguishEditsWithoutReplacingAccounts() {
+        AccountStore.save(ctx, a)
+        val first = AccountStore.versioned(ctx).single()
+        val other = a.copy(id = "second", email = "other@example.test")
+        AccountStore.save(ctx, other)
+        AccountStore.move(ctx, "second", -1)
+        assertEquals(first, AccountStore.versioned(ctx).first { it.account.id == a.id })
+        val passwordEdited = a.copy(password = "new-fixture")
+        assertTrue(AccountStore.saveIfCurrent(ctx, passwordEdited, a))
+        val changed = AccountStore.versioned(ctx).first { it.account.id == a.id }
+        assertNotEquals(first.configurationRevision, changed.configurationRevision)
+        assertEquals(first.mailboxRevision, changed.mailboxRevision)
+        assertTrue(AccountStore.saveIfCurrent(ctx, a, passwordEdited))
+        val reverted = AccountStore.versioned(ctx).first { it.account.id == a.id }
+        assertNotEquals(first.configurationRevision, reverted.configurationRevision)
+        assertEquals(first.mailboxRevision, reverted.mailboxRevision)
+        val route = a.copy(imapHost = "different.example.test")
+        assertTrue(AccountStore.saveIfCurrent(ctx, route, a))
+        val moved = AccountStore.versioned(ctx).first { it.account.id == a.id }
+        assertNotEquals(reverted.configurationRevision, moved.configurationRevision)
+        assertNotEquals(first.mailboxRevision, moved.mailboxRevision)
+        assertEquals(route, moved.account)
+        assertFalse(moved.configurationRevision.contains(route.password))
+        assertFalse(moved.mailboxRevision.contains(route.imapUsername))
+    }
+
     @Test fun validatedSaveCannotReplaceAnAccountChangedWhileSetupWasTesting() {
         assertTrue(AccountStore.saveIfCurrent(ctx, a, null))
         val current = a.copy(password = "newer-fixture")

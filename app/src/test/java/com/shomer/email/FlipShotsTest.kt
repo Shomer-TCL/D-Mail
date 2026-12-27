@@ -54,7 +54,23 @@ class FlipShotsTest {
     }
 
     @Test fun setup() = shot(Robolectric.buildActivity(SetupActivity::class.java).setup().get(), "setup")
-    @Test fun accounts() = shot(Robolectric.buildActivity(AccountsActivity::class.java).setup().get(), "accounts")
+    @Test fun accounts() {
+        val ctx = RuntimeEnvironment.getApplication()
+        syncFixtureIo { AccountStore.save(ctx, MailAccount("shots-account", "Test", "test@example.test", "unused",
+            "127.0.0.1", 993, true, "127.0.0.1", 465, true)) }
+        AccountSyncUiFixture(ctx).use { fixture ->
+            val controller = Robolectric.buildActivity(AccountsActivity::class.java)
+            controller.get().syncEngineOverride = fixture.engine
+            controller.setup()
+            try {
+                val a = controller.get()
+                awaitSyncUi("Accounts picture must show the completed fixture account row", { accountUiState(a) }) {
+                    accountLabel(a, "test@example.test") == a.resources.getQuantityString(R.plurals.unread_count, 0, 0)
+                }
+                shot(a, "accounts")
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
     @Test fun settings() = shot(Robolectric.buildActivity(SettingsActivity::class.java).setup().get(), "settings")
     @Test fun learnSoftKeys() = shot(Robolectric.buildActivity(SoftKeyLearnActivity::class.java).setup().get(), "learn-soft-keys")
     @Test fun compose() {

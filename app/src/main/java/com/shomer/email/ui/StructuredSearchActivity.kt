@@ -989,17 +989,40 @@ class StructuredSearchActivity : SoftKeyActivity() {
 
     /** Explicit reader actions can fetch content; search itself never does. */
     private fun open(row: ResultRow) {
-        if (selecting || bulkBusy) return
-        current?.bulkSeedValid = false
-        if (exact(row) == null) { toast(R.string.mailbox_changed_refresh); reconcile(row.origin); return }
-        requestedFocus = row.origin
-        readerOrigin = row.origin
-        reader.launch(Intent(this, ReadActivity::class.java)
-            .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, row.origin.accountId)
-            .putExtra(ReadActivity.EXTRA_FOLDER, row.origin.folder)
-            .putExtra(ReadActivity.EXTRA_UID_VALIDITY, row.origin.uidValidity)
-            .putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(row.origin.uid))
-            .putExtra(ReadActivity.EXTRA_INDEX, 0))
+        if (selecting || bulkBusy || mutating) return
+        val session = current ?: return
+        session.bulkSeedValid = false
+        val revision = ++actionRevision
+        val press = navigation
+        actionJob?.cancel()
+        val engine = MailSyncEngine.get(applicationContext)
+        actionJob = lifecycleScope.launch {
+            val entry = withContext(Dispatchers.IO) {
+                try {
+                    engine.prepareEntry(row.origin.accountId)?.takeIf {
+                        it.account == row.account && exact(row) != null
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { null }
+            }
+            if (current !== session || revision != actionRevision || navigation != press ||
+                selecting || bulkBusy || mutating || isFinishing || destroying ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !hasWindowFocus()) return@launch
+            if (entry == null || !engine.isCurrent(entry) || session.rows[row.origin]?.account != row.account) {
+                toast(R.string.mailbox_changed_refresh)
+                reconcile(row.origin)
+                return@launch
+            }
+            requestedFocus = row.origin
+            readerOrigin = row.origin
+            reader.launch(Intent(this@StructuredSearchActivity, ReadActivity::class.java)
+                .putExtra(ReadActivity.EXTRA_ACCOUNT_ID, row.origin.accountId)
+                .putExtra(ReadActivity.EXTRA_FOLDER, row.origin.folder)
+                .putExtra(ReadActivity.EXTRA_UID_VALIDITY, row.origin.uidValidity)
+                .putExtra(ReadActivity.EXTRA_MAILBOX_REVISION, entry.mailboxRevision)
+                .putExtra(ReadActivity.EXTRA_UIDS, longArrayOf(row.origin.uid))
+                .putExtra(ReadActivity.EXTRA_INDEX, 0))
+        }
     }
 
     private fun reconcile(origin: SearchOrigin) {

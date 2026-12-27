@@ -93,6 +93,7 @@ class ImapService(
         }
         props["mail.imap.connectiontimeout"] = "15000"
         props["mail.imap.timeout"] = "30000"
+        props["mail.imap.writetimeout"] = "30000"
         props["mail.imap.partialfetch"] = "true"
         // PEEK: reading a body must NOT implicitly mark the message seen —
         // offline prefetch depends on this. Seen is set explicitly.
@@ -194,6 +195,29 @@ class ImapService(
     /** Server-side unread count via STATUS (no folder open needed). */
     fun unreadCount(): Int = withStore { store ->
         store.getFolder(folderName).unreadMessageCount
+    }
+
+    /** Count-only account overview. No envelopes, body fetch, or paging side effects. */
+    internal data class InboxUnreadTotal(val unread: Int, val uidValidity: Long?)
+
+    internal fun inboxUnreadTotal(cutoffMillis: Long?, zone: java.util.TimeZone): InboxUnreadTotal = withStore { store ->
+        require(folderName == "INBOX")
+        val folder = store.getFolder(folderName) as IMAPFolder
+        if (cutoffMillis == null) {
+            val count = folder.unreadMessageCount
+            check(count >= 0) { "Unread count unavailable" }
+            val validity = runCatching { folder.uidValidity }.getOrNull()
+                ?.takeIf { it in 1..UidPaging.MAX_UID }
+            InboxUnreadTotal(count, validity)
+        } else {
+            folder.open(Folder.READ_ONLY)
+            try {
+                check(folder.mode == Folder.READ_ONLY)
+                val count = UnreadCountPeriod.count(folder, cutoffMillis, zone)
+                check(count >= 0) { "Unread count unavailable" }
+                InboxUnreadTotal(count, folder.uidValidity.takeIf { it in 1..UidPaging.MAX_UID })
+            } finally { runCatching { folder.close(false) } }
+        }
     }
 
     /** Account picker STATUS and optional bounded list metadata from the same connection. */

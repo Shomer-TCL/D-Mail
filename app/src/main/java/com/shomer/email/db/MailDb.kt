@@ -35,7 +35,7 @@ internal data class SearchCachePage(val rows: List<MailDb.CachedMessage>, val ne
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 9) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 10) {
 
     data class CachedMessage(
         val accountId: String,
@@ -136,6 +136,7 @@ class MailDb internal constructor(context: Context) :
         migrateUnsubscribeV7(db)
         migrateStructuredSearchV8(db)
         migrateReplyQuoteV9(db)
+        migrateUnreadSummaryV10(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -182,6 +183,28 @@ class MailDb internal constructor(context: Context) :
         if (oldVersion < 7) migrateUnsubscribeV7(db)
         if (oldVersion < 8) migrateStructuredSearchV8(db)
         if (oldVersion < 9) migrateReplyQuoteV9(db)
+        if (oldVersion < 10) migrateUnreadSummaryV10(db)
+    }
+
+    /** Only additive cache tables; no pending/draft/outbox/journal migration. */
+    private fun migrateUnreadSummaryV10(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS mailbox_cache_scopes(
+            accountId TEXT PRIMARY KEY NOT NULL, mailboxRevision TEXT NOT NULL)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS unread_account_state(
+            accountId TEXT PRIMARY KEY NOT NULL, configurationRevision TEXT NOT NULL,
+            epoch TEXT NOT NULL, dirtyFence INTEGER NOT NULL, requestSequence INTEGER NOT NULL)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS unread_summaries(
+            accountId TEXT NOT NULL, days INTEGER NOT NULL, cutoffKey INTEGER NOT NULL, zoneId TEXT NOT NULL,
+            serverCount INTEGER NOT NULL CHECK(serverCount>=0), verifiedAtWallMillis INTEGER NOT NULL,
+            serverUidValidity INTEGER, verifiedEpoch TEXT NOT NULL, verifiedFence INTEGER NOT NULL,
+            PRIMARY KEY(accountId,days,cutoffKey,zoneId))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS metadata_heads(
+            accountId TEXT NOT NULL, folder TEXT NOT NULL, pageSize INTEGER NOT NULL,
+            epoch TEXT NOT NULL, requestSequence INTEGER NOT NULL,
+            uidValidity INTEGER, newestUid INTEGER, totalCount INTEGER, nextBeforeUid INTEGER,
+            rangeFirst INTEGER, rangeLast INTEGER, uids TEXT, verifiedAtWallMillis INTEGER,
+            verifiedFence INTEGER,
+            PRIMARY KEY(accountId,folder,pageSize))""")
     }
 
     private fun migrateReplyQuoteV9(db: SQLiteDatabase) {
@@ -269,7 +292,318 @@ class MailDb internal constructor(context: Context) :
         } finally { db.endTransaction() }
     }
 
+    // ---- Durable account refresh state (worker-only entry points) ----
+
+    private val unreadSummaryEvents = kotlinx.coroutines.flow.MutableSharedFlow<String>(
+        extraBufferCapacity = 128, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    internal val unreadSummaryChanges: kotlinx.coroutines.flow.SharedFlow<String> get() = unreadSummaryEvents
+    private val metadataCacheEvents = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, String>>(
+        extraBufferCapacity = 128, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    internal val metadataCacheChanges: kotlinx.coroutines.flow.SharedFlow<Pair<String, String>> get() = metadataCacheEvents
+
+    // Refuse main-loop entry BEFORE entering the helper's DB monitor. Workers
+    // may wait for SQLite; UI collectors must only consume immutable snapshots.
+    private fun requireRefreshWorker() {
+        check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            "Account refresh storage is worker-only"
+        }
+    }
+
+    private inline fun <T> refreshTransaction(block: (SQLiteDatabase) -> T): T {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val result = block(db)
+            db.setTransactionSuccessful()
+            return result
+        } finally { db.endTransaction() }
+    }
+    private data class RefreshState(val config: String, val epoch: String, val fence: Long, val sequence: Long)
+    private fun route(db: SQLiteDatabase, id: String): String? =
+        db.rawQuery("SELECT mailboxRevision FROM mailbox_cache_scopes WHERE accountId=?", arrayOf(id))
+            .use { if (it.moveToFirst()) it.getString(0) else null }
+    private fun state(db: SQLiteDatabase, id: String): RefreshState? =
+        db.rawQuery("SELECT configurationRevision,epoch,dirtyFence,requestSequence FROM unread_account_state WHERE accountId=?",
+            arrayOf(id)).use { if (it.moveToFirst()) RefreshState(it.getString(0), it.getString(1), it.getLong(2), it.getLong(3)) else null }
+    private fun putState(db: SQLiteDatabase, id: String, s: RefreshState) {
+        val cv = ContentValues().apply {
+            put("accountId", id); put("configurationRevision", s.config); put("epoch", s.epoch)
+            put("dirtyFence", s.fence); put("requestSequence", s.sequence)
+        }
+        check(db.insertWithOnConflict("unread_account_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE) >= 0)
+    }
+    private fun clearRefreshRecords(db: SQLiteDatabase, id: String) {
+        val args = arrayOf(id)
+        db.delete("unread_summaries", "accountId=?", args)
+        db.delete("metadata_heads", "accountId=?", args)
+        db.delete("unread_account_state", "accountId=?", args)
+    }
+    private fun newRefreshState(config: String) = RefreshState(config, java.util.UUID.randomUUID().toString(), 0L, 0L)
+    private fun ensureState(db: SQLiteDatabase, id: String, config: String): RefreshState {
+        val prior = state(db, id)
+        if (prior != null && prior.config == config) return prior
+        clearRefreshRecords(db, id)
+        return newRefreshState(config).also { putState(db, id, it) }
+    }
+
+    /** Exact credential-store mailbox route binding; changing it drops only disposable remote cache. */
+    @androidx.annotation.WorkerThread
+    internal fun ensureMailboxCacheScope(accountId: String, mailboxRevision: String): Boolean {
+        requireRefreshWorker()
+        require(accountId.isNotBlank() && validRevision(mailboxRevision))
+        var reset = false
+        val accepted = synchronized(this) {
+            val result = refreshTransaction { db ->
+                if (accountRemoved(accountId)) return@refreshTransaction false
+                val prior = route(db, accountId)
+                if (prior == mailboxRevision) return@refreshTransaction true
+                if (prior != null) {
+                    // Same UIDVALIDITY on two IMAP routes is not identity. Preserve
+                    // unsent mail, durable unsubscribe/cleanup journals and receipts.
+                    val args = arrayOf(accountId)
+                    db.delete("messages", "accountId=?", args)
+                    db.delete("mailboxes", "accountId=?", args)
+                    db.delete("sent_responses", "accountId=?", args)
+                    clearRefreshRecords(db, accountId)
+                    reset = true
+                }
+                if (prior == null) clearRefreshRecords(db, accountId)
+                val cv = ContentValues().apply { put("accountId", accountId); put("mailboxRevision", mailboxRevision) }
+                check(db.insertWithOnConflict("mailbox_cache_scopes", null, cv, SQLiteDatabase.CONFLICT_REPLACE) >= 0)
+                true
+            }
+            if (result && reset) {
+                observations.keys.removeAll { it.first == accountId }
+                accountObservationFloors[accountId] = ImapService.observationBarrier()
+            }
+            result
+        }
+        if (accepted && reset) {
+            unreadSummaryEvents.tryEmit(accountId)
+            metadataCacheEvents.tryEmit(accountId to "INBOX")
+        }
+        return accepted
+    }
+
+    /** Account settings edits/cache reset invalidate all outstanding tickets, not local mail. */
+    @androidx.annotation.WorkerThread
+    internal fun resetUnreadSummaries(accountId: String) {
+        requireRefreshWorker()
+        synchronized(this) { refreshTransaction { clearRefreshRecords(it, accountId) } }
+        unreadSummaryEvents.tryEmit(accountId)
+        metadataCacheEvents.tryEmit(accountId to "INBOX")
+    }
+
+    /** Transaction-local dirtiness, preserving every last verified total. */
+    private fun dirtyUnreadInTransaction(db: SQLiteDatabase, accountId: String): Boolean {
+        val current = state(db, accountId) ?: return false
+        val next = if (current.fence == Long.MAX_VALUE) newRefreshState(current.config).copy(fence = 1L)
+            else current.copy(fence = current.fence + 1)
+        putState(db, accountId, next)
+        return true
+    }
+
+    @androidx.annotation.WorkerThread
+    internal fun markUnreadSummaryDirty(accountId: String) {
+        requireRefreshWorker()
+        val changed = synchronized(this) { refreshTransaction { dirtyUnreadInTransaction(it, accountId) } }
+        if (changed) unreadSummaryEvents.tryEmit(accountId)
+    }
+
+    @androidx.annotation.WorkerThread
+    internal fun readUnreadSummary(scope: UnreadSummaryScope): UnreadSummaryView {
+        requireRefreshWorker()
+        return synchronized(this) { refreshTransaction { db ->
+            if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision)
+                return@refreshTransaction UnreadSummaryView(null, null, true, null, null)
+            val local = unreadCount(scope.accountId, "INBOX", scope.cutoffMillis)
+            val owner = state(db, scope.accountId)?.takeIf { it.config == scope.configurationRevision }
+                ?: return@refreshTransaction UnreadSummaryView(null, null, true, null, local)
+            db.rawQuery("SELECT serverCount,verifiedAtWallMillis,serverUidValidity,verifiedEpoch,verifiedFence " +
+                "FROM unread_summaries WHERE accountId=? AND days=? AND cutoffKey=? AND zoneId=?",
+                arrayOf(scope.accountId, scope.days.toString(), scope.cutoffKey.toString(), scope.zoneId)).use { c ->
+                if (!c.moveToFirst()) UnreadSummaryView(null, null, true, null, local)
+                else UnreadSummaryView(c.getInt(0), c.getLong(1), c.getString(3) != owner.epoch || c.getLong(4) != owner.fence,
+                    if (c.isNull(2)) null else c.getLong(2), local)
+            }
+        } }
+    }
+
+    @androidx.annotation.WorkerThread
+    internal fun beginUnreadSummary(scope: UnreadSummaryScope): UnreadSummaryTicket? {
+        requireRefreshWorker()
+        return synchronized(this) { refreshTransaction { db ->
+            if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision)
+                return@refreshTransaction null
+            var owner = ensureState(db, scope.accountId, scope.configurationRevision)
+            if (owner.sequence >= Long.MAX_VALUE - 1) owner = newRefreshState(owner.config).copy(fence = owner.fence)
+            owner = owner.copy(sequence = owner.sequence + 1)
+            putState(db, scope.accountId, owner)
+            UnreadSummaryTicket(scope, owner.epoch, owner.fence, owner.sequence,
+                mailboxUidValidity(scope.accountId, "INBOX"))
+        } }
+    }
+
+    @androidx.annotation.WorkerThread
+    internal fun commitUnreadSummary(ticket: UnreadSummaryTicket, count: Int, verifiedAtWallMillis: Long,
+                                     uidValidity: Long? = null): Boolean {
+        requireRefreshWorker()
+        if (count < 0 || verifiedAtWallMillis < 0 || uidValidity?.let { it !in 1..UidPaging.MAX_UID } == true) return false
+        val scope = ticket.scope
+        var generationChanged = false
+        val accepted = synchronized(this) {
+          val result = refreshTransaction { db ->
+            val owner = state(db, scope.accountId) ?: return@refreshTransaction false
+            if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision ||
+                owner.config != scope.configurationRevision || owner.epoch != ticket.epoch ||
+                owner.fence != ticket.dirtyFence || owner.sequence != ticket.requestSequence ||
+                mailboxUidValidity(scope.accountId, "INBOX") != ticket.cacheGeneration) return@refreshTransaction false
+            // A positive server generation is evidence even without envelopes.
+            // Do not expose old-generation cached bodies while showing a new
+            // generation's count. Consume the exact ticket in the same transaction.
+            if (uidValidity != null && uidValidity != ticket.cacheGeneration) {
+                syncMailboxRow(db, scope.accountId, "INBOX", uidValidity)
+                dirtyUnreadInTransaction(db, scope.accountId)
+                generationChanged = true
+            }
+            val verifiedOwner = checkNotNull(state(db, scope.accountId))
+            val cv = ContentValues().apply {
+                put("accountId", scope.accountId); put("days", scope.days); put("cutoffKey", scope.cutoffKey)
+                put("zoneId", scope.zoneId); put("serverCount", count); put("verifiedAtWallMillis", verifiedAtWallMillis)
+                if (uidValidity == null) putNull("serverUidValidity") else put("serverUidValidity", uidValidity)
+                put("verifiedEpoch", verifiedOwner.epoch); put("verifiedFence", verifiedOwner.fence)
+            }
+            val row = db.insertWithOnConflict("unread_summaries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            check(row >= 0)
+            // Consume the exact ticket; duplicate callbacks cannot renew freshness.
+            putState(db, scope.accountId, verifiedOwner.copy(sequence = verifiedOwner.sequence + 1))
+            // Old cutoff/zone rows are disposable facts for obsolete scopes. Keep
+            // a small bounded history per account, always preserving this commit.
+            db.execSQL("DELETE FROM unread_summaries WHERE rowid IN (SELECT rowid FROM unread_summaries " +
+                "WHERE accountId=? ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END, verifiedAtWallMillis DESC,rowid DESC LIMIT -1 OFFSET 24)",
+                arrayOf(scope.accountId, row))
+            true
+          }
+          if (result && generationChanged)
+              observations[scope.accountId to "INBOX"] = ImapService.observationBarrier()
+          result
+        }
+        if (accepted) {
+            unreadSummaryEvents.tryEmit(scope.accountId)
+            if (generationChanged) metadataCacheEvents.tryEmit(scope.accountId to "INBOX")
+        }
+        return accepted
+    }
+
+    private fun metadataKey(scope: MetadataHeadScope) = arrayOf(scope.accountId, scope.folder, scope.pageSize.toString())
+    @androidx.annotation.WorkerThread
+    internal fun beginMetadataHead(scope: MetadataHeadScope): MetadataHeadTicket? {
+        requireRefreshWorker()
+        return synchronized(this) { refreshTransaction { db ->
+            if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision)
+                return@refreshTransaction null
+            val owner = ensureState(db, scope.accountId, scope.configurationRevision)
+            val old = db.rawQuery("SELECT epoch,requestSequence FROM metadata_heads WHERE accountId=? AND folder=? AND pageSize=?",
+                metadataKey(scope)).use { if (it.moveToFirst() && it.getString(0) == owner.epoch) it.getLong(1) else null }
+            // New owner starts a new checkpoint; overflow fails closed rather than reusing a ticket.
+            if (old != null && old >= Long.MAX_VALUE - 1) return@refreshTransaction null
+            val seq = (old ?: 0L) + 1
+            val cv = ContentValues().apply { put("epoch", owner.epoch); put("requestSequence", seq) }
+            if (old == null) {
+                db.delete("metadata_heads", "accountId=? AND folder=? AND pageSize=?", metadataKey(scope))
+                cv.put("accountId", scope.accountId); cv.put("folder", scope.folder); cv.put("pageSize", scope.pageSize)
+                check(db.insertOrThrow("metadata_heads", null, cv) >= 0)
+            } else check(db.update("metadata_heads", cv, "accountId=? AND folder=? AND pageSize=?", metadataKey(scope)) == 1)
+            MetadataHeadTicket(scope, owner.epoch, owner.fence, seq, mailboxUidValidity(scope.accountId, scope.folder))
+        } }
+    }
+
+    @androidx.annotation.WorkerThread
+    internal fun commitMetadataHead(ticket: MetadataHeadTicket, page: ImapService.Page, verifiedAtWallMillis: Long): Boolean {
+        requireRefreshWorker()
+        if (verifiedAtWallMillis < 0) return false
+        val scope = ticket.scope
+        val proof = MetadataHeadProof.from(page, scope.pageSize) ?: return false
+        var write = CachePageWrite(false, false, false)
+        val accepted = synchronized(this) {
+            val result = refreshTransaction { db ->
+                val owner = state(db, scope.accountId) ?: return@refreshTransaction false
+                if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision ||
+                    owner.config != scope.configurationRevision || owner.epoch != ticket.epoch || owner.fence != ticket.dirtyFence ||
+                    mailboxUidValidity(scope.accountId, scope.folder) != ticket.cacheGeneration) return@refreshTransaction false
+                val currentRequest = db.rawQuery("SELECT epoch,requestSequence FROM metadata_heads WHERE accountId=? AND folder=? AND pageSize=?",
+                    metadataKey(scope)).use { it.moveToFirst() && it.getString(0) == owner.epoch && it.getLong(1) == ticket.requestSequence }
+                if (!currentRequest) return@refreshTransaction false
+                write = applyCachePage(db, scope.accountId, scope.folder, page, proof.uids)
+                if (!write.accepted) return@refreshTransaction false
+                val updatedOwner = checkNotNull(state(db, scope.accountId))
+                val cv = ContentValues().apply {
+                    put("uidValidity", proof.validity); put("newestUid", proof.newestUid); put("totalCount", proof.totalCount)
+                    if (proof.nextBeforeUid == null) putNull("nextBeforeUid") else put("nextBeforeUid", proof.nextBeforeUid)
+                    if (proof.verifiedRange == null) { putNull("rangeFirst"); putNull("rangeLast") }
+                    else { put("rangeFirst", proof.verifiedRange.first); put("rangeLast", proof.verifiedRange.last) }
+                    put("uids", proof.uids.joinToString(",")); put("verifiedAtWallMillis", verifiedAtWallMillis)
+                    put("verifiedFence", updatedOwner.fence); put("epoch", updatedOwner.epoch)
+                    put("requestSequence", ticket.requestSequence + 1)
+                }
+                check(db.update("metadata_heads", cv, "accountId=? AND folder=? AND pageSize=?", metadataKey(scope)) == 1)
+                true
+            }
+            if (result) observations[scope.accountId to scope.folder] = page.mailboxObservation
+            result
+        }
+        if (accepted) {
+            if (write.unreadDirty) unreadSummaryEvents.tryEmit(scope.accountId)
+            metadataCacheEvents.tryEmit(scope.accountId to scope.folder)
+        }
+        return accepted
+    }
+
+    @androidx.annotation.WorkerThread
+    internal fun readMetadataHead(scope: MetadataHeadScope): MetadataHeadCheckpoint? {
+        requireRefreshWorker()
+        return synchronized(this) { refreshTransaction { db ->
+            if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision) return@refreshTransaction null
+            val owner = state(db, scope.accountId)?.takeIf { it.config == scope.configurationRevision } ?: return@refreshTransaction null
+            db.rawQuery("SELECT uidValidity,newestUid,totalCount,nextBeforeUid,rangeFirst,rangeLast,uids,verifiedAtWallMillis,verifiedFence,epoch " +
+                "FROM metadata_heads WHERE accountId=? AND folder=? AND pageSize=?", metadataKey(scope)).use { c ->
+                if (!c.moveToFirst() || c.isNull(0) || c.isNull(6) || c.isNull(7) || c.isNull(8) || c.getString(9) != owner.epoch)
+                    return@use null
+                val validity = c.getLong(0)
+                val newest = c.getLong(1)
+                val range = if (c.isNull(4) && c.isNull(5)) null
+                    else if (c.isNull(4) || c.isNull(5)) return@use null else c.getLong(4)..c.getLong(5)
+                val encoded = c.getString(6)
+                if (encoded.length > UidPaging.MAX_PAGE_SIZE * 12 ||
+                    validity !in 1..UidPaging.MAX_UID || newest !in 0..UidPaging.MAX_UID ||
+                    (range != null && (range.isEmpty() || range.first !in 1..UidPaging.MAX_UID ||
+                        range.last !in range.first..UidPaging.MAX_UID))) return@use null
+                val expected = if (encoded.isEmpty()) emptyList() else encoded.split(',').map { it.toLongOrNull() ?: return@use null }
+                val total = c.getInt(2)
+                val next = if (c.isNull(3)) null else c.getLong(3)
+                if (total < 0 || expected.size != minOf(total, scope.pageSize) ||
+                    expected != expected.distinct().sortedDescending() ||
+                    expected.any { it !in 1..UidPaging.MAX_UID || range == null || it !in range } ||
+                    (expected.firstOrNull() ?: 0L) != newest ||
+                    (total <= scope.pageSize && (next != null || (range != null && range.first != 1L))) ||
+                    (total > scope.pageSize && (range == null || next != range.first || next != expected.lastOrNull()))) return@use null
+                val current = mailboxUidValidity(scope.accountId, scope.folder)
+                val cacheNewest = if (current == validity) newestUid(scope.accountId, scope.folder, validity) else -1L
+                val covered = if (current != validity || cacheNewest != newest) false
+                else if (range == null) expected.isEmpty() && newest == 0L
+                else db.rawQuery("SELECT uid FROM messages WHERE accountId=? AND folder=? AND uidValidity=? AND uid>=? AND uid<=? ORDER BY uid DESC",
+                    arrayOf(scope.accountId, scope.folder, validity.toString(), range.first.toString(), range.last.toString())).use { rows ->
+                    val present = buildList { while (rows.moveToNext()) add(rows.getLong(0)) }
+                    present == expected
+                }
+                MetadataHeadCheckpoint(validity, newest, total, next, range,
+                    c.getLong(7), covered, c.getLong(8) != owner.fence)
+            }
+        } }
+    }
+
     private val observations = mutableMapOf<Pair<String, String>, Long>()
+    private val accountObservationFloors = mutableMapOf<String, Long>()
 
     fun mailboxUidValidity(accountId: String, folder: String): Long =
         readableDatabase.rawQuery("SELECT uidValidity FROM mailboxes WHERE accountId=? AND folder=?",
@@ -286,7 +620,8 @@ class MailDb internal constructor(context: Context) :
             .use { it.moveToFirst() }
 
     private fun canObserve(accountId: String, folder: String, uidValidity: Long, observedAt: Long): Boolean =
-        uidValidity > 0 && observedAt > 0 && observedAt >= (observations[accountId to folder] ?: 0L) &&
+        uidValidity > 0 && observedAt > 0 &&
+            observedAt >= maxOf(observations[accountId to folder] ?: 0L, accountObservationFloors[accountId] ?: 0L) &&
             !accountRemoved(accountId)
 
     private fun fenceConfirmedMutation(accountId: String, folder: String, uidValidity: Long): Boolean {
@@ -299,18 +634,48 @@ class MailDb internal constructor(context: Context) :
         return true
     }
 
-    private fun trimEnvelopeCache(db: SQLiteDatabase) {
-        // Newly browsed older mail remains usable: eviction follows cache insertion,
-        // not remote message date. Only the disposable messages table is affected.
-        db.execSQL("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages " +
-            "ORDER BY rowid DESC LIMIT -1 OFFSET $MAX_CACHE_ROWS)")
+    private fun cacheCounts(db: SQLiteDatabase, bodiesOnly: Boolean): Map<String, Int> =
+        db.rawQuery("SELECT accountId,COUNT(*) FROM messages" +
+            (if (bodiesOnly) " WHERE bodyFetched<>0" else "") + " GROUP BY accountId", null).use { c ->
+            buildMap { while (c.moveToNext()) put(c.getString(0), c.getInt(1)) }
+        }
+
+    private fun trimEnvelopeCache(db: SQLiteDatabase, headAccount: String? = null,
+                                  headFolder: String? = null, headUids: List<Long> = emptyList()) {
+        // Within the unchanged global cap, keep a fair share of disposable rows
+        // per account. Only evict oldest insertions from accounts above quota.
+        // A freshly verified head may pin its newest members *within* its share.
+        val counts = cacheCounts(db, bodiesOnly = false)
+        if (counts.values.sumOf { it.toLong() } <= MAX_CACHE_ROWS) return
+        for ((id, keep) in CacheFairShare.retain(counts, MAX_CACHE_ROWS, headAccount)) {
+            if (keep >= counts.getValue(id)) continue
+            if (id == headAccount && headFolder != null && headUids.isNotEmpty()) {
+                val pins = headUids.joinToString(",") { "?" }
+                val condition = "(folder=? AND uid IN ($pins))"
+                val args = mutableListOf<Any>(id, headFolder).apply {
+                    addAll(headUids); add(headFolder); addAll(headUids); add(keep)
+                }
+                db.execSQL("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE accountId=? " +
+                    "ORDER BY CASE WHEN $condition THEN 0 ELSE 1 END," +
+                    "CASE WHEN $condition THEN uid ELSE rowid END DESC LIMIT -1 OFFSET ?)", args.toTypedArray())
+            } else db.execSQL(
+                "DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE accountId=? " +
+                    "ORDER BY rowid DESC LIMIT -1 OFFSET ?)", arrayOf(id, keep))
+        }
     }
 
     private fun trimBodyCache(db: SQLiteDatabase, protectedRowId: Long) {
-        db.execSQL("UPDATE messages SET bodyPlain=NULL, bodyHtml=NULL, bodyFetched=0, blockedParts=0, " +
-            "attachmentsJson=NULL WHERE rowid IN (SELECT rowid FROM messages WHERE bodyFetched<>0 " +
-            "ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END, rowid DESC LIMIT -1 OFFSET $MAX_CACHE_BODIES)",
-            arrayOf(protectedRowId))
+        val counts = cacheCounts(db, bodiesOnly = true)
+        if (counts.values.sumOf { it.toLong() } <= MAX_CACHE_BODIES) return
+        val protectedAccount = db.rawQuery("SELECT accountId FROM messages WHERE rowid=? AND bodyFetched<>0",
+            arrayOf(protectedRowId.toString())).use { if (it.moveToFirst()) it.getString(0) else null }
+        for ((id, keep) in CacheFairShare.retain(counts, MAX_CACHE_BODIES, protectedAccount)) {
+            if (keep < counts.getValue(id)) db.execSQL(
+                "UPDATE messages SET bodyPlain=NULL,bodyHtml=NULL,bodyFetched=0,blockedParts=0,attachmentsJson=NULL " +
+                    "WHERE rowid IN (SELECT rowid FROM messages WHERE accountId=? AND bodyFetched<>0 " +
+                    "ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END,rowid DESC LIMIT -1 OFFSET ?)",
+                arrayOf(id, protectedRowId, keep))
+        }
     }
 
     private fun syncMailboxRow(db: SQLiteDatabase, accountId: String, folder: String, uidValidity: Long) {
@@ -329,16 +694,73 @@ class MailDb internal constructor(context: Context) :
     @Synchronized
     fun observeMailbox(accountId: String, folder: String, uidValidity: Long, observedAt: Long): Boolean {
         if (!canObserve(accountId, folder, uidValidity, observedAt)) return false
-        if (mailboxUidValidity(accountId, folder) != uidValidity) {
+        var dirty = false
+        val generationChanged = mailboxUidValidity(accountId, folder) != uidValidity
+        if (generationChanged) {
             val db = writableDatabase
             db.beginTransaction()
             try {
                 syncMailboxRow(db, accountId, folder, uidValidity)
+                dirty = dirtyUnreadInTransaction(db, accountId)
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
         }
         observations[accountId to folder] = observedAt
+        if (dirty) unreadSummaryEvents.tryEmit(accountId)
+        if (generationChanged) metadataCacheEvents.tryEmit(accountId to folder)
         return true
+    }
+
+    private data class CachePageWrite(val accepted: Boolean, val metadataChanged: Boolean, val unreadDirty: Boolean)
+
+    /** Called only under the DB monitor and an enclosing transaction. */
+    private fun applyCachePage(db: SQLiteDatabase, accountId: String, folder: String, page: ImapService.Page,
+                               pinnedHeadUids: List<Long> = emptyList()): CachePageWrite {
+        val validity = page.uidValidity
+        val stamp = page.mailboxObservation
+        if (!canObserve(accountId, folder, validity, stamp)) return CachePageWrite(false, false, false)
+        val range = page.verifiedRange
+        val uids = page.envelopes.map { it.uid }
+        if (uids.size > UidPaging.MAX_PAGE_SIZE || uids.toSet().size != uids.size ||
+            (range != null && (range.isEmpty() || range.first < 1 || range.last > UidPaging.MAX_UID)) ||
+            page.envelopes.any { it.uidValidity != validity || it.mailboxObservation != stamp ||
+                it.uid !in 1..UidPaging.MAX_UID || (range != null && it.uid !in range) }) return CachePageWrite(false, false, false)
+        val generationChanged = mailboxUidValidity(accountId, folder) != validity
+        val previousNewest = if (generationChanged) 0L else newestUid(accountId, folder, validity)
+        var dirty = generationChanged
+        var changed = generationChanged
+        syncMailboxRow(db, accountId, folder, validity)
+        for (envelope in page.envelopes) {
+            // Merely observing the same cached flags/head cannot dirty a verified
+            // count. A new UID beyond the prior head or verified flag/date change
+            // can. Older-cache filling below the head is not a new arrival.
+            db.rawQuery("SELECT seen,flagged,dateMillis FROM messages WHERE accountId=? AND folder=? AND uidValidity=? AND uid=?",
+                arrayOf(accountId, folder, validity.toString(), envelope.uid.toString())).use { old ->
+                if (!old.moveToFirst()) {
+                    changed = true
+                    if (envelope.uid > previousNewest) dirty = true
+                } else if ((old.getInt(0) != 0) != envelope.seen || (old.getInt(1) != 0) != envelope.flagged ||
+                    old.getLong(2) != envelope.dateMillis) {
+                    changed = true
+                    dirty = true
+                }
+            }
+            writeEnvelope(db, accountId, folder, envelope)
+        }
+        if (range != null) {
+            val present = if (uids.isEmpty()) "" else " AND uid NOT IN (" + uids.joinToString(",") { "?" } + ")"
+            val args = listOf(accountId, folder, validity.toString(), range.first.toString(), range.last.toString()) +
+                uids.map(Long::toString)
+            if (db.delete("messages", "accountId=? AND folder=? AND uidValidity=? AND uid>=? AND uid<=?$present",
+                    args.toTypedArray()) > 0) {
+                changed = true
+                dirty = true
+            }
+        }
+        // Eviction is cache-only, never a provider mutation/count adjustment.
+        trimEnvelopeCache(db, accountId.takeIf { pinnedHeadUids.isNotEmpty() }, folder, pinnedHeadUids)
+        return CachePageWrite(true, changed || page.envelopes.isNotEmpty(),
+            dirty && dirtyUnreadInTransaction(db, accountId))
     }
 
     /**
@@ -348,31 +770,17 @@ class MailDb internal constructor(context: Context) :
      */
     @Synchronized
     fun cachePage(accountId: String, folder: String, page: ImapService.Page): Boolean {
-        val validity = page.uidValidity
-        val stamp = page.mailboxObservation
-        if (!canObserve(accountId, folder, validity, stamp)) return false
-        val range = page.verifiedRange
-        val uids = page.envelopes.map { it.uid }
-        if (uids.size > UidPaging.MAX_PAGE_SIZE || uids.toSet().size != uids.size ||
-            (range != null && (range.isEmpty() || range.first < 1 || range.last > UidPaging.MAX_UID)) ||
-            page.envelopes.any { it.uidValidity != validity || it.mailboxObservation != stamp ||
-                it.uid !in 1..UidPaging.MAX_UID || (range != null && it.uid !in range) }) return false
         val db = writableDatabase
+        var write = CachePageWrite(false, false, false)
         db.beginTransaction()
         try {
-            syncMailboxRow(db, accountId, folder, validity)
-            for (envelope in page.envelopes) writeEnvelope(db, accountId, folder, envelope)
-            if (range != null) {
-                val present = if (uids.isEmpty()) "" else " AND uid NOT IN (" + uids.joinToString(",") { "?" } + ")"
-                val args = listOf(accountId, folder, validity.toString(), range.first.toString(), range.last.toString()) +
-                    uids.map(Long::toString)
-                db.delete("messages", "accountId=? AND folder=? AND uidValidity=? AND uid>=? AND uid<=?$present",
-                    args.toTypedArray())
-            }
-            trimEnvelopeCache(db)
-            db.setTransactionSuccessful()
+            write = applyCachePage(db, accountId, folder, page)
+            if (write.accepted) db.setTransactionSuccessful()
         } finally { db.endTransaction() }
-        observations[accountId to folder] = stamp
+        if (!write.accepted) return false
+        observations[accountId to folder] = page.mailboxObservation
+        if (write.unreadDirty) unreadSummaryEvents.tryEmit(accountId)
+        if (write.metadataChanged) metadataCacheEvents.tryEmit(accountId to folder)
         return true
     }
 
@@ -415,14 +823,8 @@ class MailDb internal constructor(context: Context) :
     /** Upsert envelope fields, preserving any cached body. */
     @Synchronized
     fun upsertEnvelope(accountId: String, folder: String, e: ImapService.Envelope) {
-        if (e.uid <= 0 || !observeMailbox(accountId, folder, e.uidValidity, e.mailboxObservation)) return
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            writeEnvelope(db, accountId, folder, e)
-            trimEnvelopeCache(db)
-            db.setTransactionSuccessful()
-        } finally { db.endTransaction() }
+        if (e.uid <= 0) return
+        cachePage(accountId, folder, ImapService.Page(listOf(e), 0, null, e.uidValidity, e.mailboxObservation))
     }
 
     private fun writeEnvelope(db: SQLiteDatabase, accountId: String, folder: String, e: ImapService.Envelope) {
@@ -765,28 +1167,48 @@ class MailDb internal constructor(context: Context) :
     @Synchronized
     private fun updateConfirmedFlags(accountId: String, folder: String, uids: Collection<Long>,
                                      column: String, value: Boolean, validity: Long) {
-        if (uids.isEmpty() || !fenceConfirmedMutation(accountId, folder, validity)) return
+        if (uids.isEmpty() || validity <= 0L || accountRemoved(accountId)) return
+        val compatible = fenceConfirmedMutation(accountId, folder, validity)
         val cv = ContentValues().apply { put(column, if (value) 1 else 0) }
         val db = writableDatabase
+        var dirty = false
+        var changed = false
         db.beginTransaction()
         try {
-            uids.distinct().chunked(200).forEach { ids ->
+            // A confirmed remote write may cover UIDs we have never cached,
+            // or another label of the same Inbox mail. Never infer its count delta.
+            dirty = column == "seen" && dirtyUnreadInTransaction(db, accountId)
+            if (compatible) uids.distinct().chunked(200).forEach { ids ->
                 val placeholders = ids.joinToString(",") { "?" }
-                db.update("messages", cv, "accountId=? AND folder=? AND uidValidity=? AND uid IN ($placeholders)",
-                    (listOf(accountId, folder, validity.toString()) + ids.map(Long::toString)).toTypedArray())
+                if (db.update("messages", cv, "accountId=? AND folder=? AND uidValidity=? AND uid IN ($placeholders)",
+                        (listOf(accountId, folder, validity.toString()) + ids.map(Long::toString)).toTypedArray()) > 0)
+                    changed = true
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        if (dirty) unreadSummaryEvents.tryEmit(accountId)
+        if (changed) metadataCacheEvents.tryEmit(accountId to folder)
     }
 
     /** Remove a local row (after verified server delete or move). */
     @Synchronized
     fun delete(accountId: String, folder: String, uid: Long, uidValidity: Long) {
-        if (!fenceConfirmedMutation(accountId, folder, uidValidity)) return
-        writableDatabase.delete(
-            "messages", "accountId=? AND folder=? AND uid=? AND uidValidity=?",
-            arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
-        )
+        if (uid <= 0L || uidValidity <= 0L || accountRemoved(accountId)) return
+        val compatible = fenceConfirmedMutation(accountId, folder, uidValidity)
+        val db = writableDatabase
+        var dirty = false
+        var changed = false
+        db.beginTransaction()
+        try {
+            dirty = dirtyUnreadInTransaction(db, accountId)
+            if (compatible) changed = db.delete(
+                "messages", "accountId=? AND folder=? AND uid=? AND uidValidity=?",
+                arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
+            ) > 0
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        if (dirty) unreadSummaryEvents.tryEmit(accountId)
+        if (changed) metadataCacheEvents.tryEmit(accountId to folder)
     }
 
     fun unreadCount(accountId: String, folder: String = "INBOX", cutoff: Long? = null): Int {
@@ -809,10 +1231,18 @@ class MailDb internal constructor(context: Context) :
             db.delete("messages", "accountId=?", onlyAccount)
             db.delete("mailboxes", "accountId=?", onlyAccount)
             db.delete("sent_responses", "accountId=?", onlyAccount)
-            if (accountRemoved) db.delete("unsubscribe_requests", "accountId=?", onlyAccount)
+            if (accountRemoved) {
+                db.delete("unsubscribe_requests", "accountId=?", onlyAccount)
+                db.delete("mailbox_cache_scopes", "accountId=?", onlyAccount)
+            }
+            clearRefreshRecords(db, accountId)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
-        if (accountRemoved) observations.keys.removeAll { it.first == accountId }
+        observations.keys.removeAll { it.first == accountId }
+        if (accountRemoved) accountObservationFloors.remove(accountId)
+        else accountObservationFloors[accountId] = ImapService.observationBarrier()
+        unreadSummaryEvents.tryEmit(accountId)
+        metadataCacheEvents.tryEmit(accountId to "INBOX")
     }
 
     fun unsentCounts(accountId: String): Pair<Int, Int> =

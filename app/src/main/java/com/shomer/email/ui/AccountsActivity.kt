@@ -2,7 +2,6 @@ package com.shomer.email.ui
 
 import android.content.Intent
 import android.os.Bundle
-import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -17,16 +16,10 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.email.R
-import com.shomer.email.Settings
-import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.AccountRemoval
-import com.shomer.email.mail.ImapService
-import com.shomer.email.mail.InboxOpenHandoff
-import com.shomer.email.mail.InboxOpenReceipt
-import com.shomer.email.mail.MailAccount
-import com.shomer.email.mail.MailboxMarkRead
-import com.shomer.email.mail.UnreadCountPeriod
+import com.shomer.email.mail.MailSyncEngine
+import com.shomer.email.security.AccountDirectory
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,9 +30,11 @@ import kotlinx.coroutines.withContext
 /** Account picker: every signed-in account with its unread count. */
 class AccountsActivity : SoftKeyActivity() {
 
-    private data class Row(val account: MailAccount, var unread: Int, var live: Boolean,
-                           var receipt: InboxOpenReceipt? = null)
+    private data class Row(val value: MailSyncEngine.AccountRow) {
+        val account: AccountDirectory.Summary get() = value.account
+    }
 
+    private companion object { const val COUNT_PAYLOAD = "count" }
     private val rows = ArrayList<Row>()
     private lateinit var adapter: Adapter
     private var list: RecyclerView? = null
@@ -48,13 +43,10 @@ class AccountsActivity : SoftKeyActivity() {
     private var lastAccountFocus: String? = null
     private var reloadVersion = 0L
     private var navigationVersion = 0L
-    private var counters: Job? = null
-    // Instance-local transport seam for the account-list Activity regression tests.
-    // The real path always uses the existing TLS-verifying ImapService on Dispatchers.IO.
-    internal var fetchInboxOverview: (MailAccount, Long, Long, Int, Long?, java.util.TimeZone) -> ImapService.InboxOverview =
-        { account, validity, newest, size, cutoff, zone ->
-            ImapService(account, "INBOX").inboxOverview(validity, newest, size, cutoff, zone)
-        }
+    private var loadingRoster: Job? = null
+    internal var syncEngineOverride: MailSyncEngine? = null
+    private val engine get() = syncEngineOverride ?: MailSyncEngine.get(applicationContext)
+    private var shown: MailSyncEngine.AccountsSnapshot? = null
 
     private fun accountAt(holder: RecyclerView.ViewHolder?): Row? {
         holder ?: return null
@@ -94,15 +86,17 @@ class AccountsActivity : SoftKeyActivity() {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
 
-        // A process-owned mark-read may finish while the account list is visible.
-        // Reload once for a new terminal operation, not for every progress batch.
+        // Snapshots contain no credentials, and the producer does all disk work on IO.
+        // Rebind only changed accounts; a slow socket cannot stall this collector.
         lifecycleScope.launch {
-            var completed = MailboxMarkRead.states.value.values.filterNot { it.running }.map { it.token }.toSet()
-            MailboxMarkRead.states.collect { states ->
-                val next = states.values.filterNot { it.running }.map { it.token }.toSet()
-                val changed = (next - completed).isNotEmpty()
-                completed = next
-                if (changed && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing) reload()
+            engine.accounts.collect { snapshot ->
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing) return@collect
+                if (snapshot == null) {
+                    if (loadingRoster?.isActive != true) reload()
+                } else if (engine.cachedAccounts() == snapshot) {
+                    render(snapshot)
+                    engine.requestCounts(snapshot, focusedId = lastAccountFocus)
+                }
             }
         }
 
@@ -124,121 +118,104 @@ class AccountsActivity : SoftKeyActivity() {
     }
 
     override fun onPause() {
-        counters?.cancel()
+        // Cancel only this screen's snapshot load. Count work belongs to the application.
+        loadingRoster?.cancel()
         ++reloadVersion
         ++navigationVersion
         super.onPause()
     }
 
     private fun reload(explicitFocus: String? = null) {
+        val revision = ++reloadVersion
+        loadingRoster?.cancel()
+        val cached = engine.cachedAccounts()
+        if (cached != null) {
+            render(cached, explicitFocus)
+            engine.requestCounts(cached, focusedId = lastAccountFocus)
+        } else if (shown != null) {
+            // Never label an old period or account route as the current count
+            // while credentials and the new precise scope are being loaded.
+            shown = null
+            for (i in rows.indices) {
+                val data = rows[i].value
+                rows[i] = Row(data.copy(summary = data.summary.copy(
+                    serverCount = null, verifiedAtWallMillis = null, dirty = true,
+                    serverUidValidity = null, localCachedCount = null),
+                    checking = false, failed = false))
+                adapter.notifyItemChanged(i, COUNT_PAYLOAD)
+            }
+        }
+        loadingRoster = lifecycleScope.launch {
+            val result = runCatching { engine.loadAccounts() }
+            if (revision != reloadVersion || isFinishing) return@launch
+            val snapshot = result.getOrElse {
+                // Do not pretend an unavailable account store is empty.
+                showUnavailable()
+                return@launch
+            }
+            if (snapshot.rows.isEmpty()) {
+                startActivity(Intent(this@AccountsActivity, SetupActivity::class.java))
+                finish()
+                return@launch
+            }
+            render(snapshot, explicitFocus)
+            engine.requestCounts(snapshot, focusedId = lastAccountFocus)
+        }
+    }
+
+    private fun render(snapshot: MailSyncEngine.AccountsSnapshot, explicitFocus: String? = null) {
         val recycler = list ?: return
         val focus = currentFocus
         val oldFocused = focus?.let(recycler::findContainingViewHolder)
         val restore = explicitFocus ?: accountAt(oldFocused)?.account?.id ?: lastAccountFocus
         val takeFocus = explicitFocus != null || focus == null || focus === recycler || oldFocused != null
-        val revision = ++reloadVersion
-        counters?.cancel()
-        val keyboard = navigationVersion
-        val accounts = runCatching { AccountStore.list(this) }.getOrElse {
+        val incoming = snapshot.rows.map(::Row)
+        val sameOrder = rows.map { it.account.id } == incoming.map { it.account.id }
+        shown = snapshot
+        if (sameOrder) {
+            for (i in incoming.indices) {
+                if (rows[i] != incoming[i]) {
+                    val sameIdentity = rows[i].account == incoming[i].account
+                    rows[i] = incoming[i]
+                    if (sameIdentity) adapter.notifyItemChanged(i, COUNT_PAYLOAD)
+                    else adapter.notifyItemChanged(i)
+                }
+            }
+            // A refreshed count must never move D-pad focus or scroll position.
+            if (explicitFocus == null) return
+        } else {
             rows.clear()
+            rows.addAll(incoming)
             adapter.notifyDataSetChanged()
-            showUnavailable()
-            return
         }
-        if (accounts.isEmpty()) {
-            startActivity(Intent(this, SetupActivity::class.java))
-            finish()
-            return
-        }
-        val db = MailDb.get(this)
-        rows.clear()
-        val countZone = java.util.TimeZone.getDefault()
-        val cutoff = UnreadCountPeriod.cutoff(Settings.unreadCountDays(this), zone = countZone)
-        for (a in accounts) rows.add(Row(a, db.unreadCount(a.id, "INBOX", cutoff), live = false))
-        adapter.notifyDataSetChanged()
-        if (takeFocus) {
+        if (takeFocus && rows.isNotEmpty()) {
             val position = rows.indexOfFirst { it.account.id == restore }.takeIf { it >= 0 } ?: 0
             val chosen = adapter.getItemId(position)
+            val revision = reloadVersion
+            val keyboard = navigationVersion
             recycler.doOnNextLayout {
-                if (revision == reloadVersion && keyboard == navigationVersion && !isFinishing) {
+                if (revision == reloadVersion && keyboard == navigationVersion && !isFinishing)
                     recycler.findViewHolderForItemId(chosen)?.itemView?.requestFocus()
-                }
             }
             recycler.scrollToPosition(position)
         }
-        // Responses from previous visits/settings cannot update the new adapter.
-        val snapshot = rows.toList()
-        counters = lifecycleScope.launch {
-            for (row in snapshot) launch {
-                val live = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val validity = db.mailboxUidValidity(row.account.id, "INBOX")
-                        val newest = if (validity > 0) db.newestUid(row.account.id, "INBOX", validity) else 0L
-                        val pageSize = Settings.pageSize(this@AccountsActivity)
-                        val result = fetchInboxOverview(row.account, validity, newest, pageSize, cutoff, countZone)
-                        AccountRemoval.withCurrentAccount(this@AccountsActivity, row.account) {
-                            // Cache before advertising the live count. Count alone is never
-                            // a receipt; failed, missing or superseded metadata does not qualify.
-                            val accepted = result.page?.let { page ->
-                                runCatching {
-                                    db.cacheInboxEnvelopes(row.account.id, page.uidValidity,
-                                        page.mailboxObservation, page.envelopes)
-                                }.getOrDefault(false)
-                            } ?: true
-                            val receipt = if (accepted) runCatching {
-                                result.head?.let { head ->
-                                    val cache = db.inboxMetadataCache(row.account.id)
-                                    val fetched = result.page?.envelopes?.map { it.uid }.orEmpty()
-                                    InboxOpenReceipt.create(row.account, head, accepted, cache, pageSize, fetched,
-                                        SystemClock.elapsedRealtime())
-                                }
-                            }.getOrNull() else null
-                            result.unread to receipt
-                        }
-                    }.getOrNull()
-                }
-                if (live != null && revision == reloadVersion &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                    val position = rows.indexOfFirst { it === row }
-                    if (position != RecyclerView.NO_POSITION) {
-                        row.live = live.first >= 0
-                        row.unread = if (row.live) live.first else db.unreadCount(row.account.id, "INBOX", cutoff)
-                        row.receipt = live.second
-                        adapter.notifyItemChanged(position)
-                    }
-                }
-            }
-        }
     }
 
-    private fun open(account: MailAccount) {
-        val live = runCatching { AccountStore.get(this, account.id) }.getOrElse {
-            showUnavailable()
-            return
-        }
-        if (live == null) {
-            reload()
+    private fun open(account: AccountDirectory.Summary) {
+        // The referenced account and opaque version must still be in the process
+        // roster. The destination independently prepares its exact remote cache.
+        if (engine.cachedRoster()?.entry(account.id)?.revision != account.revision) {
+            reload(account.id)
             return
         }
         lastAccountFocus = account.id
-        val row = rows.firstOrNull { it.account == live }
-        val receipt = row?.receipt?.takeIf {
-            val now = SystemClock.elapsedRealtime()
-            now >= it.completedAt && now - it.completedAt <= InboxOpenReceipt.FRESH_MS
-        }
-        // Only transfer a receipt from this completed visit, once.
-        row?.receipt = null
-        val token = InboxOpenHandoff.process.offer(receipt)
-        startActivity(
-            Intent(this, MessageListActivity::class.java)
-                .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
-                .putExtra(MessageListActivity.EXTRA_INBOX_OPEN_HANDOFF, token)
-                // Coming from an inbox's own menu, this replaces that inbox.
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        )
+        startActivity(Intent(this, MessageListActivity::class.java)
+            .putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, account.id)
+            .putExtra(MessageListActivity.EXTRA_OPENED_FROM_ACCOUNTS, true)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
     }
 
-    private fun longPress(account: MailAccount) {
+    private fun longPress(account: AccountDirectory.Summary) {
         val actions = accountMenuActions(rows.map { it.account.id }, account.id)
         if (actions.isEmpty()) return
         lastAccountFocus = account.id
@@ -249,6 +226,7 @@ class AccountsActivity : SoftKeyActivity() {
                 when (actions[which]) {
                     AccountMenuAction.MOVE_UP -> reorder(account.id, -1)
                     AccountMenuAction.MOVE_DOWN -> reorder(account.id, +1)
+                    AccountMenuAction.REFRESH -> shown?.let { engine.requestCounts(it, manualAccount = account.id) }
                     AccountMenuAction.EDIT -> startActivity(
                         Intent(this, SetupActivity::class.java)
                             .putExtra(SetupActivity.EXTRA_ACCOUNT_ID, account.id)
@@ -277,7 +255,7 @@ class AccountsActivity : SoftKeyActivity() {
 
     private var removalInProgress = false
 
-    private fun requestRemoval(account: MailAccount) {
+    private fun requestRemoval(account: AccountDirectory.Summary) {
         if (removalInProgress) return
         val dialog = AlertDialog.Builder(this)
             .setMessage(getString(R.string.confirm_remove_account, account.email))
@@ -343,18 +321,36 @@ class AccountsActivity : SoftKeyActivity() {
 
         override fun getItemCount(): Int = rows.size
 
+        override fun onBindViewHolder(holder: Holder, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isNotEmpty() && payloads.all { it == COUNT_PAYLOAD }) {
+                bindCount(holder, rows[position])
+            } else super.onBindViewHolder(holder, position, payloads)
+        }
+
+        private fun bindCount(holder: Holder, row: Row) {
+            val data = row.value
+            val label = data.count?.let { resources.getQuantityString(R.plurals.unread_count, it, it) }
+                ?: getString(R.string.unread_count_unknown)
+            val fresh = engine.isFresh(data)
+            holder.unread.text = when {
+                data.checking -> getString(R.string.unread_count_checking, label)
+                data.failed -> getString(R.string.unread_count_offline, label)
+                fresh -> label
+                data.summary.serverCount != null -> getString(R.string.unread_count_last_verified, label)
+                data.summary.localCachedCount != null -> getString(R.string.unread_count_cached, label)
+                else -> label
+            }
+            val light = (holder.itemView.resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK) != android.content.res.Configuration.UI_MODE_NIGHT_YES
+            holder.email.alpha = if (light) 0.85f else 0.7f
+            holder.unread.alpha = if (fresh) 1f else if (light) 0.95f else 0.6f
+        }
+
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val row = rows[position]
             holder.name.text = row.account.displayName.ifBlank { row.account.email }
             holder.email.text = row.account.email
-            val label = resources.getQuantityString(R.plurals.unread_count, row.unread, row.unread)
-            holder.unread.text = if (row.live) label else getString(R.string.unread_count_cached, label)
-            // Cached status is already explicit in its label. Keep the small
-            // email/count legible in Light/System-day; retain Night opacities.
-            val light = (holder.itemView.resources.configuration.uiMode and
-                android.content.res.Configuration.UI_MODE_NIGHT_MASK) != android.content.res.Configuration.UI_MODE_NIGHT_YES
-            holder.email.alpha = if (light) 0.85f else 0.7f
-            holder.unread.alpha = if (row.live) 1f else if (light) 0.95f else 0.6f
+            bindCount(holder, row)
             holder.itemView.setOnFocusChangeListener { _, focused ->
                 if (focused) accountAt(holder)?.account?.let { lastAccountFocus = it.id }
             }

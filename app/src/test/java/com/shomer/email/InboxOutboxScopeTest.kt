@@ -98,6 +98,11 @@ class InboxOutboxScopeTest {
             Settings.setLastRefresh(ctx, id, "INBOX")
         }
         return Robolectric.buildActivity(MessageListActivity::class.java,
-            Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, first)).setup()
+            Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, first)).setup().also { c ->
+            awaitSyncUi("Inbox account route and toolbar did not bind") {
+                c.get().findViewById<Button>(R.id.moreButton)?.isEnabled == true &&
+                    c.get().findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.messageList)?.adapter != null
+            }
+        }
     }
 }

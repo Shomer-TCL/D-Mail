@@ -118,7 +118,12 @@ class InboxRoundTwoTest {
         ))
         return Robolectric.buildActivity(MessageListActivity::class.java,
             Intent(ctx, MessageListActivity::class.java).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id))
-            .setup().get()
+            .setup().get().also { activity ->
+                awaitSyncUi("Inbox exact route and toolbar did not bind") {
+                    activity.findViewById<Button>(R.id.foldersButton)?.isEnabled == true &&
+                        activity.findViewById<RecyclerView>(R.id.messageList)?.adapter != null
+                }
+            }
     }
 
     private fun awaitRows(list: RecyclerView, expected: Int = 1) {

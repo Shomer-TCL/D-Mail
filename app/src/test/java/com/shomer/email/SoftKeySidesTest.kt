@@ -28,6 +28,7 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -43,6 +44,11 @@ import org.robolectric.shadows.ShadowDialog
 class SoftKeySidesTest {
     private val ctx get() = RuntimeEnvironment.getApplication()
     private val id = "sides"
+    private val accountFixtures = mutableListOf<AccountSyncUiFixture>()
+
+    @After fun closeFixtures() {
+        accountFixtures.forEach { it.close() }
+    }
 
     class FakeTclMenuBar(c: Context) : FrameLayout(c) {
         init { id = TclMenuBar.MENUBAR_ID }
@@ -59,8 +65,27 @@ class SoftKeySidesTest {
         Settings.setLastRefresh(ctx, id, "INBOX")
     }
 
-    private fun <T : Activity> open(type: Class<T>): T = Robolectric.buildActivity(type,
-        Intent(ctx, type).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id)).setup().get()
+    private fun <T : Activity> open(type: Class<T>): T {
+        val controller = Robolectric.buildActivity(type,
+            Intent(ctx, type).putExtra(MessageListActivity.EXTRA_ACCOUNT_ID, id))
+        val initial = controller.get()
+        if (initial is AccountsActivity) {
+            val fixture = AccountSyncUiFixture(ctx)
+            accountFixtures.add(fixture)
+            initial.syncEngineOverride = fixture.engine
+        }
+        val activity = controller.setup().get()
+        if (activity is AccountsActivity) {
+            awaitSyncUi("Accounts roster did not bind", { accountUiState(activity) }) {
+                accountList(activity).adapter?.itemCount == 1 && accountRow(activity, "me@example.test") != null
+            }
+        } else if (activity is MessageListActivity) {
+            awaitSyncUi("Inbox action controls did not bind after async entry") {
+                activity.findViewById<View>(R.id.composeButton)?.isEnabled == true
+            }
+        }
+        return activity
+    }
 
     private fun press(a: Activity, key: Int) {
         a.dispatchKeyEvent(KeyEvent(50L, 50L, KeyEvent.ACTION_DOWN, key, 0))

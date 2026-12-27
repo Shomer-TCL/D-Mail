@@ -11,7 +11,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.shomer.email.ui.ScaledActivity
-import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.AccountsActivity
 import com.shomer.email.ui.MessageListActivity
 import com.shomer.email.ui.SetupActivity
@@ -28,7 +27,7 @@ class LauncherActivity : ScaledActivity() {
         lifecycleScope.launch {
             val state = withContext(Dispatchers.IO) {
                 runCatching {
-                    val accounts = AccountStore.list(applicationContext)
+                    val accounts = com.shomer.email.security.AccountDirectory.get(applicationContext).load().summaries
                     accounts to AccountRemoval.retryCleanup(applicationContext)
                 }
             }

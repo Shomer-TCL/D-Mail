@@ -20,6 +20,15 @@ object AccountStore {
     private const val LEGACY_DONE = "legacy_migrated"
     private const val LEGACY_CLEANUP = "legacy_cleanup_pending"
     private const val CLEANUP = "removed_pending_cleanup"
+    private const val CONFIG_REVISIONS = "account_config_revisions"
+    private const val MAILBOX_REVISIONS = "account_mailbox_revisions"
+
+    // A process-only revision signal. Reading it never opens encrypted prefs or
+    // blocks behind a writer; it contains no account data or credentials.
+    private val rosterRevision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    internal val revisions: kotlinx.coroutines.flow.StateFlow<Long> = rosterRevision
+    internal fun revision(): Long = rosterRevision.value
+    private fun changed() { rosterRevision.value = rosterRevision.value + 1L }
 
     private fun prefs(context: Context, name: String = "dmail_accounts"): SharedPreferences {
         val key = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
@@ -50,6 +59,49 @@ object AccountStore {
     fun get(context: Context, id: String?): MailAccount? =
         id?.let { key -> list(context).firstOrNull { it.id == key } }
 
+    internal data class Versioned(val account: MailAccount, val configurationRevision: String, val mailboxRevision: String)
+
+    /**
+     * Worker-only roster: old installations receive opaque revision tokens
+     * without changing their credentials or account IDs. Each successful
+     * record edit writes the account and its token in the same prefs commit.
+     */
+    @Synchronized
+    internal fun versioned(context: Context): List<Versioned> = checked {
+        val p = prefs(context)
+        migrateLegacy(context, p)
+        val accounts = read(p)
+        val old = revisionMap(p)
+        val oldMailboxes = revisionMap(p, MAILBOX_REVISIONS)
+        val current = accounts.associate { it.id to (old[it.id] ?: newId()) }
+        val mailboxes = accounts.associate { it.id to (oldMailboxes[it.id] ?: newId()) }
+        if (current != old || mailboxes != oldMailboxes) {
+            val raw = p.getString(CONFIG_REVISIONS, null)
+            val mailboxRaw = p.getString(MAILBOX_REVISIONS, null)
+            if (!p.edit().putString(CONFIG_REVISIONS, encodeRevisions(current))
+                    .putString(MAILBOX_REVISIONS, encodeRevisions(mailboxes)).commit()) {
+                p.edit().putString(CONFIG_REVISIONS, raw)
+                    .putString(MAILBOX_REVISIONS, mailboxRaw).commit()
+                throw Unavailable()
+            }
+            changed()
+        }
+        accounts.map { Versioned(it, current.getValue(it.id), mailboxes.getValue(it.id)) }
+    }
+
+    private fun revisionMap(p: SharedPreferences, key: String = CONFIG_REVISIONS): Map<String, String> = runCatching {
+        val json = JSONObject(p.getString(key, null) ?: "{}")
+        require(json.length() <= 256)
+        json.keys().asSequence().mapNotNull { id ->
+            val token = json.optString(id, "")
+            val parsed = runCatching { UUID.fromString(token) }.getOrNull()
+            if (parsed != null && parsed.toString() == token) id to token else null
+        }.toMap()
+    }.getOrDefault(emptyMap()) // corrupted metadata can only invalidate cached totals, not credentials
+
+    private fun encodeRevisions(map: Map<String, String>) =
+        JSONObject().apply { map.forEach { (id, token) -> put(id, token) } }.toString()
+
     /** Insert or replace by id, preserving list order. Caller does durable writes off-main. */
     @Synchronized
     fun save(context: Context, account: MailAccount) = checked {
@@ -75,19 +127,22 @@ object AccountStore {
         val index = list.indexOfFirst { it.id == account.id }
         if (index >= 0) list[index] = account else list.add(account)
         decode(encode(list))
-        writeAccounts(p, list)
+        writeAccounts(p, list, previous)
+        changed()
     }
 
     @Synchronized
     fun move(context: Context, id: String, delta: Int) = checked {
         val p = prefs(context)
         migrateLegacy(context, p)
-        val current = read(p).toMutableList()
+        val previous = read(p)
+        val current = previous.toMutableList()
         val i = current.indexOfFirst { it.id == id }
         val j = i + delta
         if (i < 0 || j !in current.indices) return@checked
         val tmp = current[i]; current[i] = current[j]; current[j] = tmp
-        writeAccounts(p, current)
+        writeAccounts(p, current, previous)
+        changed()
     }
 
     /** Remove credentials and record a replayable cache purge in the same checked commit. */
@@ -98,13 +153,21 @@ object AccountStore {
         val oldRaw = p.getString(ACCOUNTS, null)
         val remaining = read(p).filter { it.id != id }
         val oldCleanup = cleanupIds(p)
+        val oldRevisions = p.getString(CONFIG_REVISIONS, null)
+        val oldMailboxes = p.getString(MAILBOX_REVISIONS, null)
+        val revisions = revisionMap(p).filterKeys { it != id }
+        val mailboxes = revisionMap(p, MAILBOX_REVISIONS).filterKeys { it != id }
         val ok = p.edit().putString(ACCOUNTS, encode(remaining))
+            .putString(CONFIG_REVISIONS, encodeRevisions(revisions))
+            .putString(MAILBOX_REVISIONS, encodeRevisions(mailboxes))
             .putStringSet(CLEANUP, oldCleanup + id).commit()
         if (!ok) {
             // A failed SharedPreferences commit can still update its in-memory map.
-            p.edit().putString(ACCOUNTS, oldRaw).putStringSet(CLEANUP, oldCleanup).commit()
+            p.edit().putString(ACCOUNTS, oldRaw).putString(CONFIG_REVISIONS, oldRevisions)
+                .putString(MAILBOX_REVISIONS, oldMailboxes).putStringSet(CLEANUP, oldCleanup).commit()
             throw Unavailable()
         }
+        changed()
     }
 
     @Synchronized
@@ -122,13 +185,32 @@ object AccountStore {
 
     private fun cleanupIds(p: SharedPreferences): Set<String> = p.getStringSet(CLEANUP, emptySet()).orEmpty().toSet()
 
-    private fun writeAccounts(p: SharedPreferences, accounts: List<MailAccount>) {
+    private fun writeAccounts(p: SharedPreferences, accounts: List<MailAccount>, previous: List<MailAccount>) {
         val old = p.getString(ACCOUNTS, null)
-        if (!p.edit().putString(ACCOUNTS, encode(accounts)).commit()) {
-            p.edit().putString(ACCOUNTS, old).commit()
+        val oldRevisions = p.getString(CONFIG_REVISIONS, null)
+        val oldMailboxes = p.getString(MAILBOX_REVISIONS, null)
+        val known = revisionMap(p)
+        val knownMailboxes = revisionMap(p, MAILBOX_REVISIONS)
+        val prior = previous.associateBy { it.id }
+        val revisions = accounts.associate { account ->
+            account.id to (known[account.id]?.takeIf { prior[account.id] == account } ?: newId())
+        }
+        val mailboxes = accounts.associate { account ->
+            account.id to (knownMailboxes[account.id]?.takeIf { sameMailbox(prior[account.id], account) } ?: newId())
+        }
+        if (!p.edit().putString(ACCOUNTS, encode(accounts))
+                .putString(CONFIG_REVISIONS, encodeRevisions(revisions))
+                .putString(MAILBOX_REVISIONS, encodeRevisions(mailboxes)).commit()) {
+            p.edit().putString(ACCOUNTS, old).putString(CONFIG_REVISIONS, oldRevisions)
+                .putString(MAILBOX_REVISIONS, oldMailboxes).commit()
             throw Unavailable()
         }
     }
+
+    private fun sameMailbox(before: MailAccount?, after: MailAccount): Boolean =
+        before != null && before.id == after.id && before.email == after.email &&
+            before.imapHost == after.imapHost && before.imapPort == after.imapPort &&
+            before.imapSsl == after.imapSsl && before.imapUsername == after.imapUsername
 
     private fun read(p: SharedPreferences) = p.getString(ACCOUNTS, null)?.let(::decode) ?: emptyList()
 
@@ -225,6 +307,7 @@ object AccountStore {
             p.edit().remove(ACCOUNTS).remove(LEGACY_DONE).remove(LEGACY_CLEANUP).commit()
             throw Unavailable()
         }
+        changed()
         migrateLegacy(context, p)
     }
 }

@@ -34,6 +34,8 @@ internal object UnreadCountPeriod {
         SimpleDateFormat("dd-MMM-yyyy", Locale.US).apply { timeZone = zone }.format(Date(cutoff))
 
     private const val WINDOW = 2048
+    private const val MAX_WINDOWS = 1024
+    private const val MAX_SCAN_NANOS = 45_000_000_000L
     private val countResponse = Regex("""\*\s+ESEARCH(?:\s+\(TAG\s+"[^"]+"\))?\s+UID\s+COUNT\s+([0-9]+)\s*""", RegexOption.IGNORE_CASE)
 
     /** ESEARCH avoids materializing UIDs. Older servers use bounded native
@@ -51,7 +53,16 @@ internal object UnreadCountPeriod {
             ?: if (folder.messageCount == 0) 0L else folder.getUID(folder.getMessage(folder.messageCount))
         check(through in 0..UidPaging.MAX_UID)
         var count = 0
+        val began = System.nanoTime()
+        val generation = folder.uidValidity
+        val originalNext = folder.uidNext
+        var windows = 0
         while (through > 0) {
+            // Fail closed rather than publish a silently truncated count on very
+            // large or stalled mailboxes. Connection I/O also has its own timeout.
+            check(++windows <= MAX_WINDOWS && System.nanoTime() - began < MAX_SCAN_NANOS) {
+                "Unread count incomplete"
+            }
             val end = UidPaging.lastBefore(folder.messageCount, through + 1) { folder.getUID(folder.getMessage(it)) }
             if (end == 0) break
             val start = maxOf(1, end - WINDOW + 1)
@@ -62,6 +73,9 @@ internal object UnreadCountPeriod {
             check(count <= Int.MAX_VALUE - chunk)
             count += chunk
             through = first - 1
+        }
+        check(folder.uidValidity == generation && folder.uidNext == originalNext) {
+            "Mailbox changed during count"
         }
         return count
     }
