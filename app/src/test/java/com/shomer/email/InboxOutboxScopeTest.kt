@@ -80,8 +80,19 @@ class InboxOutboxScopeTest {
         openItem()
         click(latestItems(), ctx.getString(R.string.outbox_view))
         val viewer = ShadowDialog.getLatestDialog() as AlertDialog
+        fun containsMessage(view: android.view.View): Boolean =
+            (view is android.widget.TextView && view.text.toString().contains("Test message")) ||
+                (view is android.view.ViewGroup && (0 until view.childCount).any { containsMessage(view.getChildAt(it)) })
+        assertTrue(containsMessage(checkNotNull(viewer.window).decorView))
         assertTrue(viewer.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick())
-        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+        val clipboard = controller.get().getSystemService(android.content.ClipboardManager::class.java)
+        // AlertDialog's positive button posts its listener to the main looper;
+        // observe the completed actual action instead of reading before it fires.
+        controller.windowFocusChanged(true)
+        awaitSyncUi("Copy button completed and exact body reached the clipboard",
+            diagnostics = { ShadowToast.getTextOfLatestToast().orEmpty() }) {
+            !viewer.isShowing && clipboard.primaryClip?.getItemAt(0)?.text?.toString() == "Test message"
+        }
         assertEquals("Test message", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
         assertEquals(OutboxState.UNCERTAIN, db.pending(PendingMail.OUTBOX, row)?.attempts)
         controller.windowFocusChanged(true)
