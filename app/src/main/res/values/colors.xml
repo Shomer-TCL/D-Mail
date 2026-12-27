@@ -1,13 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="colorPrimary">#3D6DB5</color>
+    <color name="colorPrimary">#2459A7</color>
     <color name="colorPrimaryDark">#123A6D</color>
-    <color name="colorAccent">#3D8BFF</color>
-    <color name="focusHighlight">#333D8BFF</color>
-    <color name="focusStroke">#3D8BFF</color>
+    <color name="colorAccent">#2459A7</color>
+    <color name="focusHighlight">#FFD2E3F5</color>
+    <color name="focusStroke">#1F56A5</color>
     <!-- list cards (Shomer modern look); dark values in values-night -->
-    <color name="cardBg">#FFF2F4F7</color>
-    <color name="cardFocus">#FFDCE8FB</color>
-    <color name="avatarBackground">#455A64</color>
+    <color name="cardBg">#FFE9E2D2</color>
+    <color name="cardFocus">#FFD2E3F5</color>
+    <color name="avatarBackground">#385779</color>
     <color name="ic_launcher_background">#1A4D8F</color>
+    <color name="mailLightBase">#F4EFE3</color>
+    <color name="mailLightContainerLow">#F0EADB</color>
+    <color name="mailLightContainer">#ECE5D6</color>
+    <color name="mailLightContainerHigh">#E2EAF2</color>
+    <color name="mailLightContainerHighest">#D8E3ED</color>
+    <color name="mailLightSurfaceVariant">#DFE7ED</color>
+    <color name="mailLightInk">#142A46</color>
+    <color name="mailLightMuted">#46576C</color>
+    <color name="mailLightOutline">#64748B</color>
+    <color name="mailLightSecondary">#365A7C</color>
+    <color name="mailLightError">#9B3430</color>
+    <color name="messageStar">#895000</color>
 </resources>

@@ -126,7 +126,11 @@ class MessageAdapter(
         val style = if (e.seen) Typeface.NORMAL else Typeface.BOLD
         holder.from.setTypeface(null, style)
         holder.subject.setTypeface(null, style)
-        val alpha = if (e.seen) 0.55f else 1f
+        // Keep read mail distinguishable without making small text too pale on
+        // the warm day palette. Night keeps its previous opacity exactly.
+        val light = (holder.itemView.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) != android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val alpha = if (e.seen) (if (light) 0.85f else 0.55f) else 1f
         holder.from.alpha = alpha
         holder.subject.alpha = alpha
         holder.date.alpha = alpha

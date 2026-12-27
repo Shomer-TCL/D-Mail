@@ -21,6 +21,8 @@ import com.shomer.email.Settings
 import com.shomer.email.db.MailDb
 import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.AccountRemoval
+import com.shomer.email.mail.AccountInboxUnreadSnapshot
+import com.shomer.email.mail.AccountListRefreshGate
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.InboxOpenHandoff
 import com.shomer.email.mail.InboxOpenReceipt
@@ -30,6 +32,8 @@ import com.shomer.email.mail.UnreadCountPeriod
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,8 +41,8 @@ import kotlinx.coroutines.withContext
 /** Account picker: every signed-in account with its unread count. */
 class AccountsActivity : SoftKeyActivity() {
 
-    private data class Row(val account: MailAccount, var unread: Int, var live: Boolean,
-                           var receipt: InboxOpenReceipt? = null)
+    private data class Row(val account: MailAccount, val scope: AccountListRefreshGate.Scope,
+                           val countZone: java.util.TimeZone, var unread: Int, var live: Boolean)
 
     private val rows = ArrayList<Row>()
     private lateinit var adapter: Adapter
@@ -49,6 +53,7 @@ class AccountsActivity : SoftKeyActivity() {
     private var reloadVersion = 0L
     private var navigationVersion = 0L
     private var counters: Job? = null
+    private val refreshGate = AccountListRefreshGate.process
 
     private fun accountAt(holder: RecyclerView.ViewHolder?): Row? {
         holder ?: return null
@@ -88,15 +93,44 @@ class AccountsActivity : SoftKeyActivity() {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
 
-        // A process-owned mark-read may finish while the account list is visible.
-        // Reload once for a new terminal operation, not for every progress batch.
+        // Local committed changes and prior in-flight account-list completions
+        // update the relevant visible row, never trigger an all-account request.
+        val db = MailDb.get(this)
         lifecycleScope.launch {
-            var completed = MailboxMarkRead.states.value.values.filterNot { it.running }.map { it.token }.toSet()
+            db.confirmedAccountUnreadChanges.collect { id -> refreshCachedRow(id, justCompleted = false) }
+        }
+        lifecycleScope.launch {
+            db.inboxEnvelopeChanges.collect { id -> refreshCachedRow(id, justCompleted = false) }
+        }
+        lifecycleScope.launch {
+            refreshGate.completions.collect { completion ->
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing) return@collect
+                val row = rows.firstOrNull { it.account.id == completion.scope.account.id } ?: return@collect
+                if (!scopeStillCurrent(row)) { reload(); return@collect }
+                refreshCachedRow(row.account.id, justCompleted = !completion.superseded && row.scope == completion.scope)
+                if (completion.superseded || row.scope != completion.scope) {
+                    // A settings/account change waited for the old socket to unwind.
+                    // A failed request in the SAME scope is retried on the next visit,
+                    // not in a completion-driven retry loop.
+                    val revision = reloadVersion
+                    launch { refreshRow(row, revision) }
+                }
+            }
+        }
+        // A process-owned mark-read may progress while the account list is visible.
+        // Refresh only cached displays during batches. On a terminal result reload
+        // through the same per-account gate, not an unconditional network sweep.
+        lifecycleScope.launch {
+            var known = MailboxMarkRead.states.value
             MailboxMarkRead.states.collect { states ->
-                val next = states.values.filterNot { it.running }.map { it.token }.toSet()
-                val changed = (next - completed).isNotEmpty()
-                completed = next
-                if (changed && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing) reload()
+                val changed = states.values.filter { known[it.key]?.token != it.token ||
+                    known[it.key]?.verified != it.verified || known[it.key]?.running != it.running }
+                known = states
+                for (progress in changed) {
+                    if (progress.verified > 0L) refreshGate.invalidateDisplay(progress.key.accountId)
+                    refreshCachedRow(progress.key.accountId, justCompleted = false)
+                }
+                if (changed.any { !it.running } && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing) reload()
             }
         }
 
@@ -134,12 +168,14 @@ class AccountsActivity : SoftKeyActivity() {
         counters?.cancel()
         val keyboard = navigationVersion
         val accounts = runCatching { AccountStore.list(this) }.getOrElse {
+            refreshGate.configure(emptyList(), SystemClock.elapsedRealtime())
             rows.clear()
             adapter.notifyDataSetChanged()
             showUnavailable()
             return
         }
         if (accounts.isEmpty()) {
+            refreshGate.configure(emptyList(), SystemClock.elapsedRealtime())
             startActivity(Intent(this, SetupActivity::class.java))
             finish()
             return
@@ -147,8 +183,17 @@ class AccountsActivity : SoftKeyActivity() {
         val db = MailDb.get(this)
         rows.clear()
         val countZone = java.util.TimeZone.getDefault()
-        val cutoff = UnreadCountPeriod.cutoff(Settings.unreadCountDays(this), zone = countZone)
-        for (a in accounts) rows.add(Row(a, db.unreadCount(a.id, "INBOX", cutoff), live = false))
+        val days = Settings.unreadCountDays(this)
+        val cutoff = UnreadCountPeriod.cutoff(days, zone = countZone)
+        val pageSize = Settings.pageSize(this)
+        val scopes = accounts.map { AccountListRefreshGate.Scope(it, days, cutoff, countZone.id, pageSize) }
+        refreshGate.configure(scopes, SystemClock.elapsedRealtime())
+        for (scope in scopes) {
+            val snapshot = countSnapshot(db, scope)
+            val display = refreshGate.display(scope, snapshot, SystemClock.elapsedRealtime())
+            // Reused successful counts and local fallback both use the cached label.
+            rows.add(Row(scope.account, scope, countZone, display.unread, live = false))
+        }
         adapter.notifyDataSetChanged()
         if (takeFocus) {
             val position = rows.indexOfFirst { it.account.id == restore }.takeIf { it >= 0 } ?: 0
@@ -160,49 +205,101 @@ class AccountsActivity : SoftKeyActivity() {
             }
             recycler.scrollToPosition(position)
         }
-        // Responses from previous visits/settings cannot update the new adapter.
+        // Each account independently admits a socket request. Fresh successful
+        // accounts skip it; failures and unvisited/new accounts remain eligible.
         val snapshot = rows.toList()
         counters = lifecycleScope.launch {
-            for (row in snapshot) launch {
-                val live = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val validity = db.mailboxUidValidity(row.account.id, "INBOX")
-                        val newest = if (validity > 0) db.newestUid(row.account.id, "INBOX", validity) else 0L
-                        val pageSize = Settings.pageSize(this@AccountsActivity)
-                        val result = ImapService(row.account, "INBOX").inboxOverview(validity, newest, pageSize, cutoff, countZone)
-                        AccountRemoval.withCurrentAccount(this@AccountsActivity, row.account) {
-                            // Cache before advertising the live count. Count alone is never
-                            // a receipt; failed, missing or superseded metadata does not qualify.
-                            val accepted = result.page?.let { page ->
-                                runCatching {
-                                    db.cacheInboxEnvelopes(row.account.id, page.uidValidity,
-                                        page.mailboxObservation, page.envelopes)
-                                }.getOrDefault(false)
-                            } ?: true
-                            val receipt = if (accepted) runCatching {
-                                result.head?.let { head ->
-                                    val cache = db.inboxMetadataCache(row.account.id)
-                                    val fetched = result.page?.envelopes?.map { it.uid }.orEmpty()
-                                    InboxOpenReceipt.create(row.account, head, accepted, cache, pageSize, fetched,
-                                        SystemClock.elapsedRealtime())
-                                }
-                            }.getOrNull() else null
-                            result.unread to receipt
-                        }
-                    }.getOrNull()
-                }
-                if (live != null && revision == reloadVersion &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                    val position = rows.indexOfFirst { it === row }
-                    if (position != RecyclerView.NO_POSITION) {
-                        row.live = live.first >= 0
-                        row.unread = if (row.live) live.first else db.unreadCount(row.account.id, "INBOX", cutoff)
-                        row.receipt = live.second
-                        adapter.notifyItemChanged(position)
+            for (row in snapshot) launch { refreshRow(row, revision) }
+        }
+    }
+
+    private fun countSnapshot(db: MailDb, scope: AccountListRefreshGate.Scope): AccountInboxUnreadSnapshot {
+        val cached = db.accountInboxUnreadSnapshot(scope.account.id, scope.cutoff)
+        // All Mail and Inbox may share flags. Include any verified process-owned
+        // mark-read in this account, without assuming a particular provider layout.
+        val marks = MailboxMarkRead.states.value.values.filter { it.key.accountId == scope.account.id && it.verified > 0L }
+        return cached.copy(markReadToken = marks.maxOfOrNull { it.token } ?: 0L,
+            markReadVerified = marks.sumOf { it.verified })
+    }
+
+    private fun scopeStillCurrent(row: Row): Boolean {
+        val now = runCatching { AccountStore.get(this, row.account.id) }.getOrNull()
+        val zone = java.util.TimeZone.getDefault()
+        val days = Settings.unreadCountDays(this)
+        return now == row.account && row.scope.days == days && row.scope.zoneId == zone.id &&
+            row.scope.cutoff == UnreadCountPeriod.cutoff(days, zone = zone) &&
+            row.scope.pageSize == Settings.pageSize(this)
+    }
+
+    private fun refreshCachedRow(id: String, justCompleted: Boolean) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing) return
+        val position = rows.indexOfFirst { it.account.id == id }
+        if (position == RecyclerView.NO_POSITION) return
+        val row = rows[position]
+        if (!scopeStillCurrent(row)) return
+        val display = refreshGate.display(row.scope, countSnapshot(MailDb.get(this), row.scope), SystemClock.elapsedRealtime())
+        val live = display.recentServerCount && (justCompleted || row.live)
+        if (row.unread != display.unread || row.live != live) {
+            row.unread = display.unread
+            row.live = live
+            adapter.notifyItemChanged(position)
+        }
+    }
+
+    private suspend fun refreshRow(row: Row, revision: Long) {
+        if (revision != reloadVersion || !scopeStillCurrent(row)) return
+        val db = MailDb.get(this)
+        val didRequest = withContext(Dispatchers.IO) {
+            // Admission happens on IO so a coroutine cancelled before starting cannot
+            // strand a ticket. An already-running request finishes its memo in IO,
+            // even when its original Activity is no longer visible.
+            val ticket = refreshGate.begin(row.scope, SystemClock.elapsedRealtime()) ?: return@withContext false
+            var completed: AccountListRefreshGate.Result? = null
+            try {
+                if (!currentCoroutineContext().isActive) return@withContext false
+                val initial = countSnapshot(db, row.scope)
+                val validity = initial.validity
+                val newest = if (validity > 0) db.newestUid(row.account.id, "INBOX", validity) else 0L
+                val result = ImapService(row.account, "INBOX").inboxOverview(
+                    validity, newest, row.scope.pageSize, row.scope.cutoff, row.countZone)
+                completed = AccountRemoval.withCurrentAccount(this@AccountsActivity, row.account) {
+                    // Hold the same short DB monitor for comparison + optional metadata
+                    // commit; no network in the account/DB ownership locks.
+                    synchronized(db) {
+                        val beforeCommit = countSnapshot(db, row.scope)
+                        val accepted = result.page?.let { page ->
+                            runCatching {
+                                db.cacheInboxEnvelopes(row.account.id, page.uidValidity,
+                                    page.mailboxObservation, page.envelopes)
+                            }.getOrDefault(false)
+                        } ?: true
+                        val receipt = if (accepted) runCatching {
+                            result.head?.let { head ->
+                                val cache = db.inboxMetadataCache(row.account.id)
+                                val fetched = result.page?.envelopes?.map { it.uid }.orEmpty()
+                                InboxOpenReceipt.create(row.account, head, accepted, cache, row.scope.pageSize, fetched,
+                                    SystemClock.elapsedRealtime())
+                            }
+                        }.getOrNull() else null
+                        val after = countSnapshot(db, row.scope)
+                        val trustworthy = initial == beforeCommit &&
+                            beforeCommit.markReadToken == after.markReadToken &&
+                            beforeCommit.markReadVerified == after.markReadVerified &&
+                            after.unread <= result.unread
+                        AccountListRefreshGate.Result(result.unread, after, trustworthy, receipt)
                     }
                 }
+            } catch (_: Exception) {
+                // A failed request has no success TTL. Keep explicit local fallback.
+            } finally {
+                refreshGate.finish(ticket, completed, SystemClock.elapsedRealtime())
             }
+            true
         }
+        // Also re-read an admitted-as-fresh row: a previous visit may have
+        // completed between the initial cached render and this IO admission.
+        if (revision == reloadVersion && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+            refreshCachedRow(row.account.id, justCompleted = didRequest)
     }
 
     private fun open(account: MailAccount) {
@@ -216,12 +313,8 @@ class AccountsActivity : SoftKeyActivity() {
         }
         lastAccountFocus = account.id
         val row = rows.firstOrNull { it.account == live }
-        val receipt = row?.receipt?.takeIf {
-            val now = SystemClock.elapsedRealtime()
-            now >= it.completedAt && now - it.completedAt <= InboxOpenReceipt.FRESH_MS
-        }
-        // Only transfer a receipt from this completed visit, once.
-        row?.receipt = null
+        // The memo does not renew receipt age or allow a second transfer on Back.
+        val receipt = row?.takeIf(::scopeStillCurrent)?.let { refreshGate.takeReceipt(it.scope, SystemClock.elapsedRealtime()) }
         val token = InboxOpenHandoff.process.offer(receipt)
         startActivity(
             Intent(this, MessageListActivity::class.java)
@@ -343,7 +436,12 @@ class AccountsActivity : SoftKeyActivity() {
             holder.email.text = row.account.email
             val label = resources.getQuantityString(R.plurals.unread_count, row.unread, row.unread)
             holder.unread.text = if (row.live) label else getString(R.string.unread_count_cached, label)
-            holder.unread.alpha = if (row.live) 1f else 0.6f
+            // Cached status is already explicit in its label. Keep the small
+            // email/count legible in Light/System-day; retain Night opacities.
+            val light = (holder.itemView.resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK) != android.content.res.Configuration.UI_MODE_NIGHT_YES
+            holder.email.alpha = if (light) 0.85f else 0.7f
+            holder.unread.alpha = if (row.live) 1f else if (light) 0.95f else 0.6f
             holder.itemView.setOnFocusChangeListener { _, focused ->
                 if (focused) accountAt(holder)?.account?.let { lastAccountFocus = it.id }
             }

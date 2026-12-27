@@ -227,7 +227,7 @@ class SafeWebView @JvmOverloads constructor(
         val choice = Settings.readBg(context)
         if (choice == "default") {
             return if (isNight()) Triple("#121212", "#E4E4E4", "#8AB8FF")
-            else Triple("#FFFFFF", "#1A1A1A", "#1A66CC")
+            else Triple("#F4EFE3", "#142A46", "#2459A7")
         }
         val c = runCatching { Color.parseColor(choice) }.getOrDefault(Color.WHITE)
         val lum = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) / 255.0

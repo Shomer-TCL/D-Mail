@@ -1,12 +1,86 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Material 3, day/night, and NO action bar — screens use their own compact headers. -->
+    <!-- Warm Shomer light palette. The existing values-night Theme.DMail
+         remains independent, so dark and System-night retain their exact colors. -->
     <style name="Theme.DMail" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/colorPrimary</item>
-        <item name="colorSecondary">@color/colorAccent</item>
-        <item name="android:statusBarColor">?attr/colorSurface</item>
-        <item name="android:navigationBarColor">?attr/colorSurface</item>
-        <item name="android:windowLightStatusBar">?attr/isLightTheme</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">@color/cardFocus</item>
+        <item name="colorOnPrimaryContainer">@color/mailLightInk</item>
+        <item name="colorSecondary">@color/mailLightSecondary</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">@color/mailLightContainerHigh</item>
+        <item name="colorOnSecondaryContainer">@color/mailLightInk</item>
+        <item name="colorTertiary">@color/mailLightSecondary</item>
+        <item name="colorOnTertiary">#FFFFFF</item>
+        <item name="colorTertiaryContainer">@color/mailLightContainerHigh</item>
+        <item name="colorOnTertiaryContainer">@color/mailLightInk</item>
+        <item name="colorError">@color/mailLightError</item>
+        <item name="android:windowBackground">@color/mailLightBase</item>
+        <item name="android:colorBackground">@color/mailLightBase</item>
+        <item name="colorSurface">@color/mailLightBase</item>
+        <item name="colorSurfaceBright">@color/mailLightBase</item>
+        <item name="colorSurfaceDim">@color/cardBg</item>
+        <item name="colorSurfaceContainerLowest">@color/mailLightBase</item>
+        <item name="colorSurfaceContainerLow">@color/mailLightContainerLow</item>
+        <item name="colorSurfaceContainer">@color/mailLightContainer</item>
+        <item name="colorSurfaceContainerHigh">@color/mailLightContainerHigh</item>
+        <item name="colorSurfaceContainerHighest">@color/mailLightContainerHighest</item>
+        <item name="colorSurfaceVariant">@color/mailLightSurfaceVariant</item>
+        <item name="colorOnSurface">@color/mailLightInk</item>
+        <item name="colorOnBackground">@color/mailLightInk</item>
+        <item name="colorOnSurfaceVariant">@color/mailLightMuted</item>
+        <item name="colorOutline">@color/mailLightOutline</item>
+        <item name="colorOutlineVariant">@color/mailLightOutline</item>
+        <item name="android:textColorPrimary">@color/light_text_primary</item>
+        <item name="android:textColorSecondary">@color/light_text_secondary</item>
+        <item name="android:textColorHint">@color/mailLightMuted</item>
+        <item name="android:textColorLink">@color/colorPrimary</item>
+        <item name="android:textColorHighlight">@color/cardFocus</item>
+        <item name="colorControlNormal">@color/mailLightOutline</item>
+        <item name="colorControlActivated">@color/focusStroke</item>
+        <item name="colorControlHighlight">@color/cardFocus</item>
+        <item name="android:colorControlNormal">@color/mailLightOutline</item>
+        <item name="android:colorControlActivated">@color/focusStroke</item>
+        <item name="android:colorControlHighlight">@color/cardFocus</item>
+        <item name="android:listSelector">@drawable/light_list_focus</item>
+        <item name="android:listChoiceBackgroundIndicator">@drawable/light_list_focus</item>
+        <item name="listChoiceBackgroundIndicator">@drawable/light_list_focus</item>
+        <item name="materialButtonStyle">@style/DMail.LightFilledButton</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.DMail.LightDialog</item>
+        <item name="android:statusBarColor">@color/mailLightBase</item>
+        <item name="android:navigationBarColor">@color/mailLightBase</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <!-- Keep Material's existing size/shape/typography; only the focused
+         filled button receives a contrasting inner ring. -->
+    <style name="DMail.LightFilledButton" parent="Widget.Material3.Button">
+        <item name="strokeColor">@color/light_filled_focus_stroke</item>
+        <item name="strokeWidth">2dp</item>
+    </style>
+
+    <style name="DMail.LightDialogButton" parent="Widget.Material3.Button.TextButton.Dialog.Flush">
+        <item name="strokeColor">@color/focus_stroke</item>
+        <item name="strokeWidth">2dp</item>
+    </style>
+
+    <style name="ThemeOverlay.DMail.LightDialog" parent="ThemeOverlay.Material3.Dialog.Alert">
+        <item name="colorSurface">@color/mailLightContainer</item>
+        <item name="colorOnSurface">@color/mailLightInk</item>
+        <item name="android:colorBackground">@color/mailLightContainer</item>
+        <item name="android:textColorPrimary">@color/light_text_primary</item>
+        <item name="android:textColorSecondary">@color/light_text_secondary</item>
+        <item name="android:textColorAlertDialogListItem">@color/light_text_primary</item>
+        <item name="textColorAlertDialogListItem">@color/light_text_primary</item>
+        <item name="android:listSelector">@drawable/light_list_focus</item>
+        <item name="android:listChoiceBackgroundIndicator">@drawable/light_list_focus</item>
+        <item name="listChoiceBackgroundIndicator">@drawable/light_list_focus</item>
+        <item name="colorControlHighlight">@color/cardFocus</item>
+        <item name="android:colorControlHighlight">@color/cardFocus</item>
+        <item name="buttonBarButtonStyle">@style/DMail.LightDialogButton</item>
     </style>
 
     <!-- Compact text button for button bars on small screens. The stroke

@@ -6,4 +6,8 @@
     <color name="cardFocus">#FF1E2A3C</color>
     <color name="focusHighlight">#4D3D8BFF</color>
     <color name="avatarBackground">#2A313C</color>
+    <!-- Preserve the exact pre-preview dark values formerly inherited from values/. -->
+    <color name="colorAccent">#3D8BFF</color>
+    <color name="focusStroke">#3D8BFF</color>
+    <color name="messageStar">#F5B301</color>
 </resources>

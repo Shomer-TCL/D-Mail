@@ -777,6 +777,12 @@ class MailDb internal constructor(context: Context) :
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        if (column == "seen") {
+            // Some providers share flags across folder labels (e.g. All Mail and Inbox).
+            // Do not keep an old exact account-list count after any confirmed read change.
+            com.shomer.email.mail.AccountListRefreshGate.process.invalidateDisplay(accountId)
+            confirmedAccountUnreadChanges.tryEmit(accountId)
+        }
     }
 
     /** Remove a local row (after verified server delete or move). */
@@ -787,6 +793,9 @@ class MailDb internal constructor(context: Context) :
             "messages", "accountId=? AND folder=? AND uid=? AND uidValidity=?",
             arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
         )
+        // A move/delete may also remove an Inbox label on providers with shared folders.
+        com.shomer.email.mail.AccountListRefreshGate.process.invalidateDisplay(accountId)
+        confirmedAccountUnreadChanges.tryEmit(accountId)
     }
 
     fun unreadCount(accountId: String, folder: String = "INBOX", cutoff: Long? = null): Int {
@@ -796,6 +805,15 @@ class MailDb internal constructor(context: Context) :
             if (cutoff == null) arrayOf(accountId, folder) else arrayOf(accountId, folder, cutoff.toString())
         ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
     }
+
+    /** Exact local count/fence comparison for the account-list-only throttle. */
+    @Synchronized
+    internal fun accountInboxUnreadSnapshot(accountId: String, cutoff: Long?): com.shomer.email.mail.AccountInboxUnreadSnapshot =
+        com.shomer.email.mail.AccountInboxUnreadSnapshot(mailboxUidValidity(accountId, "INBOX"),
+            observations[accountId to "INBOX"] ?: 0L, unreadCount(accountId, "INBOX", cutoff))
+
+    /** Only committed local read/delete changes; this signal never starts network work. */
+    internal val confirmedAccountUnreadChanges = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 64)
 
     /** Unsent work is never removed by cache cleanup. */
     @Synchronized
