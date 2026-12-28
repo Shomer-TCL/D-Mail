@@ -453,16 +453,19 @@ class MailDb internal constructor(context: Context) :
         return synchronized(this) { refreshTransaction { db ->
             if (accountRemoved(scope.accountId) || route(db, scope.accountId) != scope.mailboxRevision)
                 return@refreshTransaction UnreadSummaryView(null, null, true, null, null)
-            val local = if (mailboxUidValidity(scope.accountId, "INBOX") > 0L)
-                unreadCount(scope.accountId, "INBOX", scope.cutoffMillis) else null
+            val generation = mailboxUidValidity(scope.accountId, "INBOX")
+            val local = if (generation > 0L) unreadCount(scope.accountId, "INBOX", scope.cutoffMillis) else null
             val owner = state(db, scope.accountId)?.takeIf { it.config == scope.configurationRevision }
                 ?: return@refreshTransaction UnreadSummaryView(null, null, true, null, local)
+            // Exact current route and generation, read within the same local
+            // snapshot. An older generation's pending intent cannot defer this total.
+            val pending = generation.takeIf { it > 0L && hasPendingInbox(db, scope.accountId, it) }
             db.rawQuery("SELECT serverCount,verifiedAtWallMillis,serverUidValidity,verifiedEpoch,verifiedFence,localDelta " +
                 "FROM unread_summaries WHERE accountId=? AND days=? AND cutoffKey=? AND zoneId=?",
                 arrayOf(scope.accountId, scope.days.toString(), scope.cutoffKey.toString(), scope.zoneId)).use { c ->
-                if (!c.moveToFirst()) UnreadSummaryView(null, null, true, null, local)
+                if (!c.moveToFirst()) UnreadSummaryView(null, null, true, null, local, pendingSeenGeneration = pending)
                 else UnreadSummaryView(c.getInt(0), c.getLong(1), c.getString(3) != owner.epoch || c.getLong(4) != owner.fence,
-                    if (c.isNull(2)) null else c.getLong(2), local, c.getLong(5))
+                    if (c.isNull(2)) null else c.getLong(2), local, c.getLong(5), pending)
             }
         } }
     }

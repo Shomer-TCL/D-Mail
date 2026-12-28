@@ -407,10 +407,12 @@ class OneCopyDeviceTest {
         home()
         pressIcon()
         opened("icon")
-        val uid = newMail()
         val inbox = on(MessageListActivity::class.java)
         home()
-        // The saved list is read again when D-Mail comes back.
+        // An actual visible inbox now correctly acknowledges a newly rendered
+        // arrival. Generate the shade fixture only after Home is verified, so
+        // it cannot legitimately disappear before we press its notification.
+        val uid = newMail()
         val shown = checkNotNull(notice()).extras.getCharSequence(Notification.EXTRA_TEXT).toString()
         // On 320 lines Android's own shade has room for the notifications' icons only, not for a row to press.
         // So the screen is taller for this one press. (Shomer Launcher shows them in its own Alerts instead.)
@@ -558,13 +560,8 @@ class OneCopyDeviceTest {
         val primaryUid = newMail()
         val other = account(second, "other")
         AccountStore.save(ctx, other)
-        icon()
-        on(AccountsActivity::class.java)
-        tap("me@example.test")
-        on(MessageListActivity::class.java)
-        waitFor("primary mail on screen") { find("New mail $primaryUid") != null }
-        tap("New mail $primaryUid")
-        waitFor("reader remains open") { resumed() is ReadActivity }
+        val priorDays = Settings.unreadCountDays(ctx)
+        Settings.setUnreadCountDays(ctx, 0)
         val wall = AtomicLong(System.currentTimeMillis())
         val elapsed = AtomicLong(10_000L)
         val calls = ConcurrentHashMap<String, Int>()
@@ -577,10 +574,12 @@ class OneCopyDeviceTest {
                 val tick = calls.merge(account.id, 1) { x, y -> x + y }!!
                 val uid = if (account.id == id) primaryUid else tick.toLong()
                 val stamp = observation.incrementAndGet()
-                val e = ImapService.Envelope(uid, "Fixture", "fixture@example.test", "Scheduled $uid",
-                    uid, account.id == id, false, false, uidValidity = 7L, mailboxObservation = stamp)
+                val seen = account.id == id && tick > 1
+                val e = ImapService.Envelope(uid, "Fixture", "fixture@example.test",
+                    if (account.id == id) "New mail $uid" else "Scheduled $uid",
+                    wall.get(), seen, false, false, uidValidity = 7L, mailboxObservation = stamp)
                 val page = ImapService.Page(listOf(e), 1, null, 7L, stamp, verifiedRange = 1L..uid)
-                return ImapService.InboxOverview(ImapService.InboxUnreadTotal(if (account.id == id) 0 else 1, 7L), page)
+                return ImapService.InboxOverview(ImapService.InboxUnreadTotal(if (seen) 0 else 1, 7L), page)
             }
             override fun page(account: MailAccount, folder: String, before: Long?, size: Int, validity: Long?): ImapService.Page =
                 error("separate page not expected")
@@ -588,13 +587,42 @@ class OneCopyDeviceTest {
                 error("scheduled refresh never fetches bodies")
         }, wall::get, elapsed::get)
         try {
-            runBlocking(Dispatchers.IO) { assertTrue(engine.scheduledAccounts(60_000L, wait = true)) }
+            // Prewarm actual durable exact heads and cached reader body before
+            // entering the activity. The real UI can reuse these, rather than
+            // racing an unrelated offline socket against this synthetic engine.
+            runBlocking(Dispatchers.IO) {
+                assertTrue("initial overview", engine.scheduledAccounts(60_000L, wait = true))
+                assertTrue(MailDb.get(ctx).saveBody(id, "INBOX", primaryUid, "Fixture reader body", null, 0, "[]", 7L))
+            }
             assertEquals(1, calls[id] ?: 0)
             assertEquals(1, calls[second] ?: 0)
-            assertTrue(resumed() is ReadActivity)
+            icon()
+            on(AccountsActivity::class.java)
+            tap("me@example.test")
+            on(MessageListActivity::class.java)
+            waitFor("primary mail on screen") { find("New mail $primaryUid") != null }
+            tap("New mail $primaryUid")
+            waitFor("reader remains open") { resumed() is ReadActivity }
+            waitFor("reader's exact read flag is durable before scheduled sweep") {
+                MailDb.get(ctx).seenIntents().any { it.accountId == id && it.folder == "INBOX" &&
+                    it.generation == 7L && it.uid == primaryUid && it.seen }
+            }
             wall.addAndGet(60_000L); elapsed.addAndGet(60_000L)
-            runBlocking(Dispatchers.IO) { assertTrue(engine.scheduledAccounts(60_000L, wait = true)) }
+            runBlocking(Dispatchers.IO) {
+                assertTrue("metadata refresh while local flag is pending", engine.scheduledAccounts(60_000L, wait = true))
+                val row = engine.cachedAccounts()!!.rows.single { it.account.id == id }
+                assertEquals(7L, row.summary.pendingSeenGeneration ?: -1L)
+                assertEquals(1, row.summary.serverCount)
+                assertEquals(0, row.count)
+                assertTrue("authoritative server count must still be stale", row.summary.dirty)
+                assertEquals(wall.get(), row.head?.verifiedAtWallMillis ?: -1L)
+                repeat(3) {
+                    wall.addAndGet(10_000L); elapsed.addAndGet(10_000L)
+                    assertTrue(engine.scheduledAccounts(60_000L, wait = true))
+                }
+            }
             assertEquals(2, calls[id] ?: 0); assertEquals(2, calls[second] ?: 0)
+            assertTrue(resumed() is ReadActivity)
             // New arrival on another account, while reading primary, posts an
             // exact distinct shade surface. Home/End-like backgrounding must
             // not acknowledge it (physical TCL End mapping is handset-specific).
@@ -605,13 +633,14 @@ class OneCopyDeviceTest {
             val manager = ctx.getSystemService(NotificationManager::class.java)
             assertTrue(manager.activeNotifications.any { it.tag == second })
             home()
-            wall.addAndGet(60_000L); elapsed.addAndGet(60_000L)
-            runBlocking(Dispatchers.IO) { assertTrue(engine.scheduledAccounts(60_000L, wait = true)) }
+            wall.addAndGet(30_000L); elapsed.addAndGet(30_000L)
+            runBlocking(Dispatchers.IO) { assertTrue("due after home", engine.scheduledAccounts(60_000L, wait = true)) }
             assertEquals(3, calls[id] ?: 0); assertEquals(3, calls[second] ?: 0)
             assertTrue(manager.activeNotifications.any { it.tag == second })
         } finally {
             engine.closeForTests()
             lane.shutdown()
+            Settings.setUnreadCountDays(ctx, priorDays)
         }
     }
 

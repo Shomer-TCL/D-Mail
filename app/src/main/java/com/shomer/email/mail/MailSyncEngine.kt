@@ -77,7 +77,8 @@ internal class MailSyncEngine(
         fun fresh(now: Long): Boolean = coherentFresh(summary, head, now)
         // An evicted window is visibly stale, but must not cause an endless
         // background refresh storm when the global cache cannot hold all heads.
-        fun recentlyVerified(now: Long): Boolean = verifiedTogether(summary, head, now)
+        fun recentlyVerified(now: Long): Boolean = verifiedTogether(summary, head, now) ||
+            pendingHeadTime(summary, head)?.let { !AutoRefreshCadence.due(it, now, COUNT_FRESH_MS) } == true
     }
     data class AccountsSnapshot(val rosterRevision: Long, val period: CountPeriod, val rows: List<AccountRow>)
     data class HeadResult(val uidValidity: Long, val nextBeforeUid: Long?, val totalCount: Int,
@@ -303,10 +304,16 @@ internal class MailSyncEngine(
     /** Tick from the process-level clock, not an Activity. Every account uses
      * its exact last verified overview; due work cannot be satisfied by an old
      * cached head. Existing visible/manual callers still join the same task. */
-    private fun scheduledDue(row: AccountRow, interval: Long) =
-        AutoRefreshCadence.due(row.summary.verifiedAtWallMillis?.takeIf {
-            row.summary.serverUidValidity == row.head?.uidValidity && row.head?.verifiedAtWallMillis == it
-        }, wallNow(), interval)
+    private fun scheduledDue(row: AccountRow, interval: Long): Boolean {
+        // A valid metadata observation still owns its deadline while pending
+        // local STOREs deliberately prevent an exact authoritative unread total.
+        // As soon as the last flag resolves, a dirty/missing count is due again.
+        val baseline = pendingHeadTime(row.summary, row.head) ?: row.summary.verifiedAtWallMillis?.takeIf {
+            !row.summary.dirty && row.head?.dirtySinceVerification == false &&
+                row.summary.serverUidValidity == row.head?.uidValidity && row.head?.verifiedAtWallMillis == it
+        }
+        return AutoRefreshCadence.due(baseline, wallNow(), interval)
+    }
 
     suspend fun scheduledAccounts(interval: Long, wait: Boolean = false): Boolean {
         val snapshot = cachedAccounts() ?: loadAccounts()
@@ -369,7 +376,10 @@ internal class MailSyncEngine(
         readCache(entry) { db ->
             val count = db.readUnreadSummary(scope(entry, requested))
             val head = db.readMetadataHead(headScope(entry, requested.pageSize))
-            if (head != null && coherentFresh(count, head, wallNow()))
+            if (head != null && (coherentFresh(count, head, wallNow()) ||
+                    (head.cacheCoverageValid && pendingHeadTime(count, head)?.let {
+                        !AutoRefreshCadence.due(it, wallNow(), COUNT_FRESH_MS)
+                    } == true)))
                 HeadResult(head.uidValidity, head.nextBeforeUid, head.totalCount, null, head.verifiedAtWallMillis)
             else null
         }
@@ -605,6 +615,11 @@ internal class MailSyncEngine(
                 summary.verifiedAtWallMillis == head.verifiedAtWallMillis
         private fun coherentFresh(summary: UnreadSummaryView, head: MetadataHeadCheckpoint?, now: Long): Boolean =
             verifiedTogether(summary, head, now) && head?.cacheCoverageValid == true
+
+        /** This is metadata timing only, not unread-count verification. The
+         * generation must match the pending journal's exact current mailbox. */
+        private fun pendingHeadTime(summary: UnreadSummaryView, head: MetadataHeadCheckpoint?): Long? =
+            head?.takeIf { it.uidValidity == summary.pendingSeenGeneration }?.verifiedAtWallMillis
         @Volatile private var instance: Pair<Context, MailSyncEngine>? = null
         fun get(context: Context): MailSyncEngine {
             val app = context.applicationContext
