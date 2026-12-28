@@ -4,7 +4,11 @@ import android.content.Intent
 import android.view.KeyEvent
 import android.os.SystemClock
 import com.shomer.email.input.SoftKeys
-import android.view.accessibility.AccessibilityNodeInfo
+import android.view.View
+import android.view.ViewGroup
+import android.view.inspector.WindowInspector
+import android.widget.Button
+import android.widget.ListView
 import android.widget.EditText
 import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
@@ -45,6 +49,68 @@ class ComposeHistoryDeviceTest {
         Thread.sleep(60)
         inst.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0))
         inst.waitForIdleSync()
+    }
+
+    private fun <T> ui(block: () -> T): T {
+        var value: T? = null
+        var failure: Throwable? = null
+        inst.runOnMainSync {
+            try { value = block() } catch (t: Throwable) { failure = t }
+        }
+        failure?.let { throw it }
+        @Suppress("UNCHECKED_CAST")
+        return value as T
+    }
+
+    private fun views(root: View): Sequence<View> = sequence {
+        yield(root)
+        if (root is ViewGroup) for (i in 0 until root.childCount) yieldAll(views(root.getChildAt(i)))
+    }
+
+    /** Inspect the native focused window on our API 30 QA device, then navigate
+     * entirely by physical D-pad presses. Do not click an accessibility proxy:
+     * its row can exist before the real list acquires focus or while detached. */
+    private fun chooseReaderAction(label: String) {
+        val replyAll = ctx.getString(R.string.action_reply_all)
+        val forward = ctx.getString(R.string.action_forward)
+        fun menuList(): ListView? = WindowInspector.getGlobalWindowViews().asSequence()
+            .flatMap(::views).filterIsInstance<ListView>().firstOrNull { list ->
+                list.isShown && list.hasWindowFocus() && list.adapter?.let { adapter ->
+                    val labels = (0 until adapter.count).map { adapter.getItem(it).toString() }
+                    replyAll in labels && forward in labels
+                } == true
+            }
+        data class Selection(val target: Int, val selected: Int, val focused: Boolean,
+                             val focusOnButton: Boolean, val rowShown: Boolean, val rowEnabled: Boolean)
+        fun state(): Selection? = ui {
+            menuList()?.let { list ->
+                val adapter = list.adapter
+                Selection((0 until adapter.count).indexOfFirst { adapter.getItem(it).toString() == label },
+                    list.selectedItemPosition, list.hasFocus(),
+                    list.rootView.findFocus() is Button,
+                    list.selectedView?.isShown == true, list.selectedView?.isEnabled == true)
+            }
+        }
+        waitFor("focused native reader action window ($label)") { state() != null }
+        repeat(12) {
+            val before = checkNotNull(state()) { "Reader action window disappeared while choosing $label" }
+            assertTrue("Requested native row exists: $label ($before)", before.target >= 0)
+            if (before.focused && before.selected == before.target) {
+                waitFor("selected reader action visibly ready ($label)") {
+                    state()?.let { it.focused && it.selected == it.target && it.rowShown && it.rowEnabled } == true
+                }
+                press(KeyEvent.KEYCODE_DPAD_CENTER)
+                return
+            }
+            val key = when {
+                !before.focused && before.focusOnButton -> KeyEvent.KEYCODE_DPAD_UP
+                !before.focused || before.selected < before.target -> KeyEvent.KEYCODE_DPAD_DOWN
+                before.selected > before.target -> KeyEvent.KEYCODE_DPAD_UP
+                else -> error("No physical navigation from $before to reader action $label")
+            }
+            press(key)
+        }
+        fail("Could not focus native reader action $label: ${state()}")
     }
 
     private fun verifyDirect(action: String) {
@@ -100,15 +166,7 @@ class ComposeHistoryDeviceTest {
             } else {
                 press(KeyEvent.KEYCODE_SOFT_LEFT) // the existing Actions menu
                 val label = ctx.getString(if (action == "all") R.string.action_reply_all else R.string.action_forward)
-                waitFor("existing reader action") {
-                    inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label).orEmpty()
-                        .any { it.isVisibleToUser && it.text?.toString() == label }
-                }
-                val row = checkNotNull(inst.uiAutomation.rootInActiveWindow).findAccessibilityNodeInfosByText(label)
-                    .first { it.isVisibleToUser && it.text?.toString() == label }
-                var clickable: AccessibilityNodeInfo? = row
-                while (clickable != null && !clickable.isClickable) clickable = clickable.parent
-                assertTrue("Select reader action", clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+                chooseReaderAction(label)
             }
             // Nothing else is clicked or dismissed. A quote-history or warning
             // dialog here would block the activity monitor and fail this test.
