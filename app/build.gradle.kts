@@ -11,8 +11,8 @@ android {
         // minSdk 23: androidx.security-crypto (encrypted credential storage) requires API 23+.
         minSdk = 23
         targetSdk = 34
-        versionCode = 16
-        versionName = "0.2.2"
+        versionCode = 17
+        versionName = "0.2.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

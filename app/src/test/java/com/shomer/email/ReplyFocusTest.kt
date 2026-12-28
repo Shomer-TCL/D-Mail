@@ -45,8 +45,8 @@ class ReplyFocusTest {
         val owner = Robolectric.buildActivity(Activity::class.java).setup()
         try {
             runBlocking {
-                if (reply) assertNull(MessageComposeActions.reply(owner.get(), account, source, all))
-                else assertNull(MessageComposeActions.forward(owner.get(), account, source))
+                if (reply) assertTrue(MessageComposeActions.reply(owner.get(), account, source, all))
+                else assertTrue(MessageComposeActions.forward(owner.get(), account, source))
             }
             return checkNotNull(shadowOf(owner.get()).nextStartedActivity)
         } finally {

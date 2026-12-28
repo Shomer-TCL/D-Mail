@@ -1224,8 +1224,8 @@ class StructuredSearchActivity : SoftKeyActivity() {
             repeat(8) { if (valid() && !hasWindowFocus()) delay(25) }
             if (!valid() || !hasWindowFocus()) return@launch
             if (message == null) MessageComposeActions.unavailable(this@StructuredSearchActivity)
-            else if (which == 5) MessageComposeActions.forward(this@StructuredSearchActivity, row.account, message, ::valid)
-            else MessageComposeActions.reply(this@StructuredSearchActivity, row.account, message, which == 4, ::valid)
+            else if (which == 5) MessageComposeActions.forward(this@StructuredSearchActivity, row.account, message) { valid() && hasWindowFocus() }
+            else MessageComposeActions.reply(this@StructuredSearchActivity, row.account, message, which == 4) { valid() && hasWindowFocus() }
         }
     }
 

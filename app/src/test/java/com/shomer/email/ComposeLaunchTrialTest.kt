@@ -46,7 +46,7 @@ class ComposeLaunchTrialTest {
     private fun launch(text: String): Intent {
         val owner = Robolectric.buildActivity(Activity::class.java).setup()
         try {
-            runBlocking { assertNull(MessageComposeActions.reply(owner.get(), account, source(text), true)) }
+            runBlocking { assertTrue(MessageComposeActions.reply(owner.get(), account, source(text), true)) }
             return checkNotNull(shadowOf(owner.get()).nextStartedActivity)
         } finally { owner.pause().stop().destroy() }
     }
@@ -111,60 +111,42 @@ class ComposeLaunchTrialTest {
             ComposeSeed.formatForDraft("\n\n", normal, true, "David")!!.first.full)
     }
 
-    @Test fun actualOmissionDialogDefaultsContinueAndOnlyFreshPhysicalPressContinues() {
+    @Test fun unavailableOriginalOpensReplyDirectlyWithInformationalNotice() {
         seed()
-        com.shomer.email.input.SoftKeys.setMode(ctx, "custom")
-        com.shomer.email.input.SoftKeys.setCustomCodes(ctx, android.view.KeyEvent.KEYCODE_SOFT_LEFT,
-            android.view.KeyEvent.KEYCODE_SOFT_RIGHT)
-        val owner = Robolectric.buildActivity(Activity::class.java).setup().windowFocusChanged(true)
+        val owner = Robolectric.buildActivity(Activity::class.java).setup()
         try {
-            fun show() = runBlocking {
-                checkNotNull(MessageComposeActions.reply(owner.get(), account,
+            runBlocking {
+                assertTrue(MessageComposeActions.reply(owner.get(), account,
                     source("unused").copy(bodyFetched = false, bodyPlain = null), false))
             }
-            fun focus(dialog: androidx.appcompat.app.AlertDialog) {
-                val decor = checkNotNull(dialog.window).decorView
-                // Dialog.show() can return before Robolectric lays out and attaches
-                // the window. Deliver focus only to the actual attached root.
-                fun viewRoot(): Any? = org.robolectric.util.ReflectionHelpers.callInstanceMethod<Any?>(
-                    decor, "getViewRootImpl")
-                awaitComposeCondition("Omission dialog window did not attach") {
-                    dialog.isShowing && decor.isAttachedToWindow && viewRoot() != null
-                }
-                val root = checkNotNull(viewRoot())
-                org.robolectric.shadow.api.Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root)
-                    .callWindowFocusChanged(true)
-                awaitComposeCondition("Omission dialog did not acquire window focus") {
-                    dialog.isShowing && decor.hasWindowFocus()
-                }
-            }
-            fun key(dialog: androidx.appcompat.app.AlertDialog, code: Int, action: Int, time: Long, repeat: Int = 0) {
-                dialog.dispatchKeyEvent(android.view.KeyEvent(time, time + action + repeat, action, code, repeat))
-            }
-            val cancel = show()
-            focus(cancel)
-            assertTrue(cancel.getButton(android.content.DialogInterface.BUTTON_POSITIVE).hasFocus())
-            assertEquals("Continue", cancel.getButton(android.content.DialogInterface.BUTTON_POSITIVE).text.toString())
-            key(cancel, android.view.KeyEvent.KEYCODE_SOFT_LEFT, android.view.KeyEvent.ACTION_DOWN, 1)
-            key(cancel, android.view.KeyEvent.KEYCODE_SOFT_LEFT, android.view.KeyEvent.ACTION_UP, 1)
-            awaitComposeCondition("Cancel did not dismiss omission dialog") { !cancel.isShowing }
-            assertFalse(cancel.isShowing)
-            assertNull(shadowOf(owner.get()).nextStartedActivity)
-            val proceed = show()
-            focus(proceed)
-            key(proceed, android.view.KeyEvent.KEYCODE_SOFT_RIGHT, android.view.KeyEvent.ACTION_UP, 2)
-            key(proceed, android.view.KeyEvent.KEYCODE_SOFT_RIGHT, android.view.KeyEvent.ACTION_DOWN, 3)
-            key(proceed, android.view.KeyEvent.KEYCODE_SOFT_RIGHT, android.view.KeyEvent.ACTION_DOWN, 3, 1)
-            key(proceed, android.view.KeyEvent.KEYCODE_SOFT_RIGHT, android.view.KeyEvent.ACTION_UP, 3)
-            assertTrue(proceed.isShowing)
-            assertNull(shadowOf(owner.get()).nextStartedActivity)
-            key(proceed, android.view.KeyEvent.KEYCODE_SOFT_RIGHT, android.view.KeyEvent.ACTION_DOWN, 4)
-            key(proceed, android.view.KeyEvent.KEYCODE_SOFT_RIGHT, android.view.KeyEvent.ACTION_UP, 4)
-            shadowOf(android.os.Looper.getMainLooper()).idle()
             val launched = checkNotNull(shadowOf(owner.get()).nextStartedActivity)
             val token = checkNotNull(launched.getStringExtra(ComposeLaunchSeed.EXTRA))
             assertEquals("\n\n-- \nDavid", ComposeLaunchSeed(ctx).load(token, account.id)?.pending?.body)
             assertFalse(launched.hasExtra(ComposeActivity.EXTRA_BODY))
+            assertNull(shadowOf(owner.get()).nextStartedActivity)
+        } finally { owner.pause().stop().destroy() }
+    }
+
+    @Test fun certifiedHistoryAndPartialOriginalBothOpenDirectlyWithOneSeed() {
+        seed()
+        val text = "Current\n" + (1..6).joinToString("\n") { ">".repeat(it) + " History-$it" } + "\n"
+        val owner = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            for (partial in listOf(false, true)) {
+                runBlocking {
+                    assertTrue(MessageComposeActions.reply(owner.get(), account,
+                        MessageComposeActions.PreparedSource(source(text), text, partial), false))
+                }
+                val launched = checkNotNull(shadowOf(owner.get()).nextStartedActivity)
+                val token = checkNotNull(launched.getStringExtra(ComposeLaunchSeed.EXTRA))
+                val staged = checkNotNull(ComposeLaunchSeed(ctx).load(token, account.id)).pending.body
+                assertTrue(staged.contains("Current"))
+                (1..3).forEach { assertTrue(staged.contains("History-$it")) }
+                (4..6).forEach { assertFalse(staged.contains("History-$it")) }
+                assertNull(shadowOf(owner.get()).nextStartedActivity)
+                assertEquals(1, java.io.File(ctx.noBackupFilesDir, "compose-launch").listFiles()!!.size)
+                ComposeLaunchSeed(ctx).retire(token)
+            }
         } finally { owner.pause().stop().destroy() }
     }
 

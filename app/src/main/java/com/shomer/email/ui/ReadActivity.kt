@@ -666,7 +666,7 @@ class ReadActivity : SoftKeyActivity() {
         if (hasFocus && ::web.isInitialized) maybeLoadAutomaticImages()
         if (!hasFocus) {
             attachmentAction.windowLost()
-            if (composeReaderOwned && composeDialog == null && composeJob?.isCompleted == false) cancelCompose()
+            if (composeReaderOwned && composeJob?.isCompleted == false) cancelCompose()
         }
     }
 
@@ -1615,7 +1615,6 @@ class ReadActivity : SoftKeyActivity() {
 
     private var composeRequest = 0L
     private var composeJob: Job? = null
-    private var composeDialog: AlertDialog? = null
     private var composeReaderOwned = false
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
@@ -1632,7 +1631,6 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun cancelCompose() {
         composeRequest++
-        composeDialog?.dismiss()
         composeJob?.cancel()
         composeReaderOwned = false
     }
@@ -1689,7 +1687,7 @@ class ReadActivity : SoftKeyActivity() {
             deferredAction = messageScope.token to DeferredReaderAction.Compose(replying, all)
             return
         }
-        if (composeJob?.isCompleted == false || composeDialog != null) return
+        if (composeJob?.isCompleted == false) return
         val source = current() ?: return MessageComposeActions.unavailable(this)
         val route = entry ?: return MessageComposeActions.unavailable(this)
         val token = messageScope.token
@@ -1724,11 +1722,9 @@ class ReadActivity : SoftKeyActivity() {
                 return@launch
             currentRow = message.message
             composeReaderOwned = false // a successful continuation may itself take the window
-            composeDialog = if (replying) MessageComposeActions.reply(this@ReadActivity, route.account, message, all, ::valid)
-            else MessageComposeActions.forward(this@ReadActivity, route.account, message, ::valid)
-            composeDialog?.let { dialog ->
-                dialog.setOnDismissListener { if (composeDialog === dialog) composeDialog = null }
-            }
+            fun ownsEditorLaunch() = valid() && hasWindowFocus()
+            if (replying) MessageComposeActions.reply(this@ReadActivity, route.account, message, all, ::ownsEditorLaunch)
+            else MessageComposeActions.forward(this@ReadActivity, route.account, message, ::ownsEditorLaunch)
         }
     }
 

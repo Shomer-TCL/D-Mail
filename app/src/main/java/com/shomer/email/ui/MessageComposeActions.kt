@@ -3,7 +3,6 @@ package com.shomer.email.ui
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import com.shomer.email.R
 import com.shomer.email.attach.AttachmentOps
 import com.shomer.email.db.MailDb
@@ -73,17 +72,17 @@ internal object MessageComposeActions {
         ReaderCachePolicy.prepareCompose(source)
 
     suspend fun reply(context: Context, account: MailAccount, source: MailDb.CachedMessage, all: Boolean,
-              valid: () -> Boolean = { true }): AlertDialog? = reply(context, account, prepare(source), all, valid)
+              valid: () -> Boolean = { true }): Boolean = reply(context, account, prepare(source), all, valid)
 
     suspend fun reply(context: Context, account: MailAccount, prepared: PreparedSource, all: Boolean,
-              valid: () -> Boolean = { true }): AlertDialog? {
+              valid: () -> Boolean = { true }): Boolean {
         val source = prepared.message
-        if (!source.hasReplyHeaders || !valid()) { unavailable(context); return null }
+        if (!source.hasReplyHeaders || !valid()) { unavailable(context); return false }
         val recipients = ReplyRouting.pick(account.email, source.fromEmail, source.replyToAddresses.orEmpty(),
             source.originalToAddresses.orEmpty(), source.originalCcAddresses.orEmpty(), all)
         if (recipients == null) {
             Toast.makeText(context, R.string.reply_recipient_missing, Toast.LENGTH_LONG).show()
-            return null
+            return false
         }
         val original = if (source.bodyTooLarge || !source.bodyFetched) null
             else prepared.bodyText?.takeIf { it.isNotBlank() }
@@ -95,7 +94,7 @@ internal object MessageComposeActions {
         if (listOf(recipients.to, recipients.cc, prefixed(source.subject, "Re:"), source.messageId, refs)
                 .sumOf { it.toByteArray(Charsets.UTF_8).size.toLong() } > com.shomer.email.mail.PendingTextBudget.MAX_HEADER_BYTES) {
             headerTooLarge(context)
-            return null
+            return false
         }
         val draft = composer(context, account)
             .putExtra(ComposeActivity.EXTRA_FOCUS_REPLY_BODY, true)
@@ -109,22 +108,22 @@ internal object MessageComposeActions {
     }
 
     suspend fun forward(context: Context, account: MailAccount, source: MailDb.CachedMessage,
-                valid: () -> Boolean = { true }): AlertDialog? = forward(context, account, prepare(source), valid)
+                valid: () -> Boolean = { true }): Boolean = forward(context, account, prepare(source), valid)
 
     suspend fun forward(context: Context, account: MailAccount, prepared: PreparedSource,
-                valid: () -> Boolean = { true }): AlertDialog? {
+                valid: () -> Boolean = { true }): Boolean {
         val source = prepared.message
-        if (needsFetch(source, false) || !valid()) { unavailable(context); return null }
+        if (needsFetch(source, false) || !valid()) { unavailable(context); return false }
         val metadata = listOf(account.id, source.subject, source.fromName, source.fromEmail)
         if (metadata.sumOf { it.length.toLong() } > ComposeSeed.MAX_HEADER_CHARS) {
             headerTooLarge(context)
-            return null
+            return false
         }
         val body = prepared.bodyText
         if (body.isNullOrBlank()) {
             val notice = if (prepared.shortened) R.string.forward_no_text_after_shortening else R.string.forward_no_text
             Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
-            return null
+            return false
         }
         val header = context.getString(R.string.forward_header, source.fromName, source.fromEmail, source.subject)
         val draft = composer(context, account).putExtra(ComposeActivity.EXTRA_SUBJECT, prefixed(source.subject, "Fwd:"))
@@ -136,105 +135,47 @@ internal object MessageComposeActions {
 
     private suspend fun launch(context: Context, account: MailAccount, draft: Intent, prefix: String, text: String,
                        quote: Boolean, attachmentsExcluded: Boolean, unquoted: Boolean,
-                       sourceShortened: Boolean, valid: () -> Boolean): AlertDialog? {
-        if (!valid()) return null
+                       sourceShortened: Boolean, valid: () -> Boolean): Boolean {
+        if (!valid()) return false
         val store = ComposeLaunchSeed(context)
-        val staged = ArrayList<ComposeLaunchSeed.Prepared>()
-        var extraMore: ComposeLaunchSeed.Prepared? = null
-        var extraNone: ComposeLaunchSeed.Prepared? = null
-        var withoutAnyQuote = false
+        var staged: ComposeLaunchSeed.Prepared? = null
         val prepared = try {
             withContext(Dispatchers.IO) {
-                fun stage(history: ComposeSeed.History): ComposeLaunchSeed.Prepared? =
-                    store.stage(draft, account, prefix, text, quote, history,
-                        completeSource = !sourceShortened)?.also(staged::add)
-                val normal = stage(ComposeSeed.History.LATEST) ?: return@withContext null
-                if (normal.retainedOlder < normal.knownOlder) {
-                    extraMore = stage(ComposeSeed.History.MORE)?.takeIf { it.retainedOlder > normal.retainedOlder }
-                    if (normal.retainedOlder > 0)
-                        extraNone = stage(ComposeSeed.History.CURRENT_ONLY)
-                }
-                if (extraNone == null && quote && (normal.currentShortened || sourceShortened)) {
-                    // Current text alone may not fit or be complete. A reply
-                    // without a quotation remains useful and preserves original mail.
-                    extraNone = stage(ComposeSeed.History.NONE)
-                    withoutAnyQuote = extraNone != null
-                }
-                normal
+                // Prepare just the natural default; opening a reply never
+                // requires choosing or precomputing alternative quote histories.
+                store.stage(draft, account, prefix, text, quote, ComposeSeed.History.LATEST,
+                    completeSource = !sourceShortened).also { staged = it }
             }
-        } catch (e: CancellationException) { staged.forEach { store.retireSoon(it.token) }; throw e }
-        catch (_: Exception) { null }
+        } catch (e: CancellationException) {
+            staged?.let { store.retireSoon(it.token) }
+            throw e
+        } catch (_: Exception) { null }
         if (prepared == null) {
-            staged.forEach { store.retireSoon(it.token) }
+            staged?.let { store.retireSoon(it.token) }
+            if (valid()) unavailable(context)
+            return false
+        }
+        if (!valid()) {
+            store.retireSoon(prepared.token)
+            return false
+        }
+        draft.putExtra(ComposeLaunchSeed.EXTRA, prepared.token)
+        if (runCatching { context.startActivity(draft) }.isFailure) {
+            store.retireSoon(prepared.token)
             unavailable(context)
-            return null
+            return false
         }
-        var started: String? = null
-        fun retireUnused() = staged.filter { it.token != started }.forEach { store.retireSoon(it.token) }
-        fun open(choice: ComposeLaunchSeed.Prepared): Boolean {
-            if (!valid() || started != null) { retireUnused(); return false }
-            draft.putExtra(ComposeLaunchSeed.EXTRA, choice.token)
-            val opened = runCatching { context.startActivity(draft) }.isSuccess
-            if (opened) started = choice.token
-            retireUnused()
-            return opened
-        }
-        if (!valid()) { retireUnused(); return null }
-        fun notes(choice: ComposeLaunchSeed.Prepared): List<String> = buildList {
-            if (unquoted) add(context.getString(R.string.compose_original_not_available))
-            if (sourceShortened && !(withoutAnyQuote && choice == extraNone))
-                add(context.getString(R.string.compose_quote_partial_source))
-            if (choice.currentShortened) add(context.getString(R.string.compose_quote_truncated))
-            if (choice.retainedOlder < choice.knownOlder)
-                add(context.getString(R.string.compose_quote_older_omitted, choice.knownOlder - choice.retainedOlder))
-            if (attachmentsExcluded) add(context.getString(R.string.forward_text_only_explanation))
-        }
-        val warning = notes(prepared)
-        if (warning.isEmpty()) {
-            open(prepared)
-            return null
-        }
-
-        val choices = buildList {
-            if (extraMore != null || extraNone != null) {
-                val normalLabel = if (prepared.knownOlder > 0)
-                    context.getString(R.string.compose_quote_keep_recent, prepared.retainedOlder)
-                    else context.getString(R.string.compose_quote_keep_available)
-                add(normalLabel to prepared)
-                extraMore?.let { add(context.getString(R.string.compose_quote_include_more, it.retainedOlder) to it) }
-                extraNone?.let {
-                    val label = if (withoutAnyQuote) R.string.compose_quote_no_quote else R.string.compose_quote_current_only
-                    add(context.getString(label) to it)
-                }
-            }
-        }
-        // Dismiss listener belongs to the caller. All inactive alternatives are
-        // retired on cancellation/ownership loss. Only the selected exact seed
-        // reaches the new editor and its durable recovery checkpoint.
-        val dialog = if (choices.isEmpty()) AlertDialog.Builder(context).setMessage(warning.joinToString("\n\n"))
-            .setPositiveButton(R.string.compose_continue) { _, _ -> open(prepared) }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> retireUnused() }
-            .setOnCancelListener { retireUnused() }
-            .show().apply { wireExplicitConfirmationKeys(focusPositive = true) }
-        else AlertDialog.Builder(context).setTitle(R.string.compose_quote_history_options)
-            .setItems(choices.mapIndexed { index, pair ->
-                val details = if (index == 0) warning else notes(pair.second)
-                (listOf(pair.first) + details).joinToString("\n")
-            }.toTypedArray()) { _, index -> choices.getOrNull(index)?.second?.let(::open) }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> retireUnused() }
-            .setOnCancelListener { retireUnused() }
-            .showWithSoftKeys().apply {
-                listView?.apply { isFocusableInTouchMode = true; requestFocus(); setSelection(0) }
-            }
-        return dialog.apply {
-            window?.decorView?.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(v: android.view.View) = Unit
-                override fun onViewDetachedFromWindow(v: android.view.View) {
-                    v.removeOnAttachStateChangeListener(this)
-                    if (started == null) retireUnused()
-                }
-            })
-        }
+        // Ordinary automatic history shortening is not an error or decision.
+        // Only incomplete current text / unavailable original / omitted files
+        // need an informational, non-blocking notice. The editor stays editable.
+        val notice = buildList {
+            if (unquoted) add(context.getString(R.string.compose_original_missing_short))
+            else if (sourceShortened || prepared.currentShortened)
+                add(context.getString(R.string.compose_original_partial_short))
+            if (attachmentsExcluded) add(context.getString(R.string.compose_forward_files_short))
+        }.joinToString("\n")
+        if (notice.isNotEmpty()) Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
+        return true
     }
 
     private fun headerTooLarge(context: Context) =

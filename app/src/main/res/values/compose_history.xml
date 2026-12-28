@@ -1,10 +1,5 @@
 <resources>
-    <string name="compose_quote_history_options">Quoted messages</string>
-    <string name="compose_quote_older_omitted">%1$d older available quoted sections left out. The original email is unchanged.</string>
-    <string name="compose_quote_keep_recent">Keep the message and %1$d recent quoted sections</string>
-    <string name="compose_quote_partial_source">Only the available part of the original message is included. The original email is unchanged.</string>
-    <string name="compose_quote_keep_available">Keep available message text</string>
-    <string name="compose_quote_include_more">Include more history (%1$d quoted sections)</string>
-    <string name="compose_quote_current_only">Keep only the message (no older history)</string>
-    <string name="compose_quote_no_quote">Reply without quoted text</string>
+    <string name="compose_original_missing_short">Original text not included.</string>
+    <string name="compose_original_partial_short">Only part of the original text is included.</string>
+    <string name="compose_forward_files_short">Attachments not included.</string>
 </resources>

@@ -1,8 +1,10 @@
 package com.shomer.email
 
 import android.content.Intent
+import android.view.KeyEvent
+import android.os.SystemClock
+import com.shomer.email.input.SoftKeys
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
@@ -19,7 +21,7 @@ import com.shomer.email.ui.ReadActivity
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Real cached Reader -> Reply -> history choice -> Composer -> recovery journal.
+/** Cached Reader -> direct Reply/Reply all/Forward -> Composer -> recovery journal.
  * Never opens a transport or sends mail. Shared fixture across all four editions. */
 class ComposeHistoryDeviceTest {
     private val inst = InstrumentationRegistry.getInstrumentation()
@@ -33,7 +35,23 @@ class ComposeHistoryDeviceTest {
         fail("Timed out: $label")
     }
 
-    @Test fun newReplyKeepsCurrentAndThreeNewestWhileTypingAndLegacyDraftRemainIntact() {
+    @Test fun newReplyKeepsCurrentAndThreeNewestWhileTypingAndLegacyDraftRemainIntact() = verifyDirect("reply")
+    @Test fun replyAllOpensDirectlyAfterSelectingReaderAction() = verifyDirect("all")
+    @Test fun forwardOpensDirectlyAfterSelectingReaderAction() = verifyDirect("forward")
+
+    private fun press(code: Int) {
+        val down = SystemClock.uptimeMillis()
+        inst.sendKeySync(KeyEvent(down, down, KeyEvent.ACTION_DOWN, code, 0))
+        Thread.sleep(60)
+        inst.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0))
+        inst.waitForIdleSync()
+    }
+
+    private fun verifyDirect(action: String) {
+        val priorMode = SoftKeys.mode(ctx)
+        val priorCodes = SoftKeys.customCodes(ctx)
+        SoftKeys.setCustomCodes(ctx, KeyEvent.KEYCODE_SOFT_LEFT, KeyEvent.KEYCODE_SOFT_RIGHT)
+        SoftKeys.setMode(ctx, "custom")
         val id = "history-fixture-${System.nanoTime()}"
         val account = MailAccount(id, "History fixture", "mine@example.test", "unused",
             "imap.example.test", 993, true, "smtp.example.test", 465, true)
@@ -55,7 +73,7 @@ class ComposeHistoryDeviceTest {
         assertTrue(db.observeMailbox(id, folder, validity, stamp))
         db.upsertEnvelope(id, folder, ImapService.Envelope(uid, "Synthetic", "sender@example.test", "Reply history fixture",
             1234L, true, false, false, uidValidity = validity, mailboxObservation = stamp,
-            replyToAddresses = "", originalToAddresses = account.email, originalCcAddresses = "",
+            replyToAddresses = "", originalToAddresses = account.email, originalCcAddresses = "other@example.test",
             messageId = "<history@example.test>"))
         db.saveBody(id, folder, uid, body, null, 0, "[]", validity)
         val originalDraft = "Saved editor text\n\n> HISTORY-1-UNIQUE\n> HISTORY-6-UNIQUE"
@@ -77,17 +95,23 @@ class ComposeHistoryDeviceTest {
                 }
                 ready
             }
-            inst.runOnMainSync { reader.findViewById<Button>(R.id.replyButton).performClick() }
-            val label = ctx.getString(R.string.compose_quote_keep_recent, 3)
-            waitFor("history omission choice") {
-                inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label).orEmpty()
-                    .any { it.isVisibleToUser }
+            if (action == "reply") {
+                press(KeyEvent.KEYCODE_SOFT_RIGHT) // the real physical Reply softkey
+            } else {
+                press(KeyEvent.KEYCODE_SOFT_LEFT) // the existing Actions menu
+                val label = ctx.getString(if (action == "all") R.string.action_reply_all else R.string.action_forward)
+                waitFor("existing reader action") {
+                    inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label).orEmpty()
+                        .any { it.isVisibleToUser && it.text?.toString() == label }
+                }
+                val row = checkNotNull(inst.uiAutomation.rootInActiveWindow).findAccessibilityNodeInfosByText(label)
+                    .first { it.isVisibleToUser && it.text?.toString() == label }
+                var clickable: AccessibilityNodeInfo? = row
+                while (clickable != null && !clickable.isClickable) clickable = clickable.parent
+                assertTrue("Select reader action", clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
             }
-            val choice = checkNotNull(inst.uiAutomation.rootInActiveWindow).findAccessibilityNodeInfosByText(label)
-                .first { it.isVisibleToUser }
-            var clickable: AccessibilityNodeInfo? = choice
-            while (clickable != null && !clickable.isClickable) clickable = clickable.parent
-            assertTrue("Select default recent history", clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+            // Nothing else is clicked or dismissed. A quote-history or warning
+            // dialog here would block the activity monitor and fail this test.
             composer = inst.waitForMonitorWithTimeout(monitor, 15000) as? ComposeActivity
             val editor = checkNotNull(composer)
             waitFor("real composer loaded") {
@@ -99,6 +123,10 @@ class ComposeHistoryDeviceTest {
             val typed = "T".repeat(ComposeSeed.REPLY_ROOM_BYTES)
             inst.runOnMainSync {
                 val field = editor.findViewById<EditText>(R.id.composeBody)
+                if (action != "forward") {
+                    assertTrue("Reply starts ready to type", field.hasFocus())
+                    assertEquals(0, field.selectionStart)
+                }
                 field.text.insert(0, typed)
                 assertTrue("Input filter must keep reply text", field.text.toString().startsWith(typed))
                 assertTrue(field.text.toString().contains("Synthetic signature"))
@@ -109,6 +137,9 @@ class ComposeHistoryDeviceTest {
             }
             journal.awaitWrites()
             val actual = checkNotNull(journal.get(token)?.draft?.body)
+            val pending = checkNotNull(journal.get(token)?.draft)
+            assertEquals(if (action == "all") "other@example.test" else "", pending.cc)
+            assertEquals(if (action == "forward") "" else "sender@example.test", pending.to)
             assertTrue(actual.contains("CURRENT MESSAGE EXACT"))
             (1..3).forEach { assertTrue(actual.contains("HISTORY-$it-UNIQUE")) }
             (4..6).forEach { assertFalse(actual.contains("HISTORY-$it-UNIQUE")) }
@@ -126,6 +157,9 @@ class ComposeHistoryDeviceTest {
             }
             AccountStore.remove(ctx, id)
             db.clearMailboxCache(id, accountRemoved = true)
+            if (priorCodes == null) SoftKeys.prefs(ctx).edit().remove("softLeftCode").remove("softRightCode").apply()
+            else SoftKeys.setCustomCodes(ctx, priorCodes.first, priorCodes.second)
+            SoftKeys.setMode(ctx, priorMode)
         }
     }
 }

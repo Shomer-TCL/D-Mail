@@ -1865,15 +1865,11 @@ class MessageListActivity : SoftKeyActivity() {
 
     private var composeRequest = 0L
     private var composeLoading = false
-    private var composeConfirm: AlertDialog? = null
 
     private fun cancelOwnedRequests() {
         ++composeRequest
         ++movePickerRequest
         ++pendingDraftRequest
-        val confirm = composeConfirm
-        composeConfirm = null
-        confirm?.dismiss()
         cancelFolderRequest()
         if (composeLoading && ::status.isInitialized && status.text == getString(R.string.list_loading)) hideStatus()
         composeLoading = false
@@ -1881,7 +1877,7 @@ class MessageListActivity : SoftKeyActivity() {
 
     private fun withBody(
         source: MailDb.CachedMessage, replying: Boolean,
-        block: suspend (MessageComposeActions.PreparedSource, () -> Boolean) -> AlertDialog?
+        block: suspend (MessageComposeActions.PreparedSource, () -> Boolean) -> Boolean
     ) {
         if (source.folder != folder) return
         cancelOwnedRequests()
@@ -1906,9 +1902,7 @@ class MessageListActivity : SoftKeyActivity() {
             if (message == null) {
                 MessageComposeActions.unavailable(this@MessageListActivity)
             } else {
-                composeConfirm = block(message, ::current)?.also { confirm ->
-                    confirm.setOnDismissListener { if (composeConfirm === confirm) composeConfirm = null }
-                }
+                block(message) { current() && hasWindowFocus() }
             }
         }
     }
