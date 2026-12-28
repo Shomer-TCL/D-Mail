@@ -58,7 +58,12 @@ class SafeWebView @JvmOverloads constructor(
     private data class CenterPress(val code: Int, val device: Int, val downTime: Long,
                                    val page: Map<String, ReaderMarkup.Action>)
     private var centerPress: CenterPress? = null
+    private data class VerticalPress(val code: Int, val device: Int, val source: Int, val downTime: Long)
+    private var verticalPress: VerticalPress? = null
     private var readerPage: String? = null
+    internal var readerRenderSequence = 0L
+        private set
+    internal fun readerLayoutSettled(): Boolean = pendingScroll == null && progress == 100 && contentHeight > 0
     private var pendingScroll: Pair<Int, Int>? = null
     private var quoteFocusEnabled = false
     private var quoteFocusOnLightBackground = false
@@ -88,32 +93,60 @@ class SafeWebView @JvmOverloads constructor(
     // consume either half of a physical press. The fallback is useful if this
     // local reader view is ever embedded elsewhere.
     internal fun handleReaderKey(event: KeyEvent): Boolean {
-        if (!hasFocus() || !hasWindowFocus()) {
-            centerPress = null
-            return false
-        }
         val code = event.keyCode
         if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            val press = VerticalPress(code, event.deviceId, event.source, event.downTime)
+            // Up at the top can return focus to native controls on Down.
+            // The matching repeat/release still belongs to this reader press.
+            if (event.action == KeyEvent.ACTION_UP && verticalPress == press) {
+                verticalPress = null
+                return true
+            }
+            if (!hasWindowFocus()) {
+                verticalPress = null
+                centerPress = null
+                return false
+            }
+            if (!hasFocus()) return verticalPress == press && event.repeatCount > 0
             centerPress = null
             if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.isCanceled) { verticalPress = null; return true }
+                if (event.repeatCount == 0) verticalPress = press
                 val up = code == KeyEvent.KEYCODE_DPAD_UP
-                if (up && !canScrollVertically(-1)) {
+                val step = (height / 3).coerceAtLeast(1)
+                val restore = pendingScroll
+                if (restore != null) {
+                    // A local page replacement is still measuring its content.
+                    // Apply the *newest user-requested* position on visual-ready,
+                    // not the stale pre-render anchor that would undo key presses.
+                    val y = (restore.second.toLong() + if (up) -step else step)
+                        .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                    pendingScroll = restore.first to y
+                }
+                if (up && scrollY <= 0 && (restore?.second ?: 0) <= 0) {
                     if (event.repeatCount == 0) {
-                        // FocusFinder searches the native reader layout, not HTML links.
                         val target = focusSearch(View.FOCUS_UP)
                         if (target != null && target !== this) target.requestFocus()
                     }
                 } else {
-                    val step = (height / 3).coerceAtLeast(1)
+                    val before = scrollY
                     val limit = (computeVerticalScrollRange() - computeVerticalScrollExtent()).coerceAtLeast(0)
-                    val target = (scrollY.toLong() + if (up) -step else step)
-                        .coerceIn(0L, limit.toLong()).toInt()
-                    scrollTo(scrollX, target)
+                    val target = if (up) (before - step).coerceAtLeast(0)
+                        else (before.toLong() + step).coerceIn(before.toLong(), maxOf(before, limit).toLong()).toInt()
+                    if (target != before) scrollTo(scrollX, target)
+                    // Chromium's exposed range can be zero/stale around a plain
+                    // document load. Ask WebView's own page scroller when the
+                    // reported range would swallow Down; at the true bottom it
+                    // is a no-op. Never give the key back to its link traversal.
+                    else if (!up) pageDown(false)
                 }
             }
-            // Never pass either vertical edge or a repeated key through Chromium's
-            // directional anchor traversal.
             return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) verticalPress = null
+        if (!hasFocus() || !hasWindowFocus()) {
+            centerPress = null
+            return false
         }
         if (code in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)) {
             if (actions.isEmpty() && centerPress == null) return false
@@ -195,7 +228,10 @@ class SafeWebView @JvmOverloads constructor(
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        if (!hasWindowFocus) centerPress = null
+        if (!hasWindowFocus) {
+            centerPress = null
+            verticalPress = null
+        }
         super.onWindowFocusChanged(hasWindowFocus)
         if (quoteFocusEnabled) invalidate()
     }
@@ -231,14 +267,14 @@ class SafeWebView @JvmOverloads constructor(
             override fun onPageFinished(view: WebView, url: String?) {
                 if (quoteFocusEnabled) invalidate()
                 if (url == null || url != readerPage || pendingScroll == null) return
-                val anchor = pendingScroll ?: return
                 // The document is still local; wait for its layout rather than applying
                 // the old scroll offset to a placeholder or another message.
                 postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
                     override fun onComplete(requestId: Long) {
-                        if (readerPage == url && pendingScroll == anchor) {
+                        if (readerPage == url) {
+                            val newest = pendingScroll ?: return
                             pendingScroll = null
-                            scrollTo(anchor.first, anchor.second)
+                            scrollTo(newest.first, newest.second)
                             if (quoteFocusEnabled) invalidate()
                         }
                     }
@@ -272,6 +308,7 @@ class SafeWebView @JvmOverloads constructor(
         actions = emptyMap()
         actionLabels = emptyMap()
         centerPress = null
+        verticalPress = null
         quoteFocusEnabled = false
         invalidate()
         settings.blockNetworkLoads = true
@@ -356,6 +393,7 @@ class SafeWebView @JvmOverloads constructor(
         val notice = prepared.sourceNotice?.let { "<p><i>${ReaderMarkup.escape(it)}</i></p>" }.orEmpty()
         val doc = "<html><head>${headMeta(prepared.resources.isNotEmpty())}<style>${baseCss()}</style></head>" +
             "<body>$notice$body$footer</body></html>"
+        readerRenderSequence++
         loadDataWithBaseURL(page, doc, "text/html", "utf-8", null)
     }
 
@@ -370,7 +408,7 @@ class SafeWebView @JvmOverloads constructor(
         val (bg, fg, link) = textColors()
         val font = fontFamily()
         return "body{background:$bg;color:$fg;font-family:$font;font-size:16px;margin:8px;overflow-wrap:anywhere;}" +
-            "pre{white-space:pre-wrap;word-wrap:break-word;font-family:$font;margin:0;}" +
+            "pre{white-space:pre-wrap;line-height:1.22;word-wrap:break-word;font-family:$font;margin:0;}" +
             "a{color:$link;text-decoration:underline;}img{max-width:100%;height:auto;display:inline-block;}" +
             ".dmail-image-action,.dmail-image-status{display:block;padding:6px;margin:3px 0;" +
             "border:1px solid currentColor;border-radius:3px;white-space:normal;overflow-wrap:anywhere;}" +

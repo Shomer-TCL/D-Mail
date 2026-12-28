@@ -204,8 +204,8 @@ internal object ReaderMarkup {
         }
         if (!markup) {
             val plan = if (!limited && !original) ReaderQuotes.plain(truncated, checkActive) else null
-            if (plan == null) { openPart(); text(truncated, linkify = true) }
-            else compact(plan) { text(it, linkify = true) }
+            if (plan == null) { openPart(); text(ReaderPlainLayout.plain(truncated), linkify = true) }
+            else compact(plan) { text(ReaderPlainLayout.plain(it), linkify = true) }
             if (plan == null) closePart()
         } else {
             val root = MailText.parsedBody(truncated, maxDepth = ReaderQuotes.HTML_PARSE_DEPTH)
@@ -215,43 +215,61 @@ internal object ReaderMarkup {
                 // plaintext message. No placement is invented: render that
                 // part first, then the separately supplied visual document.
                 output.append("<pre>")
-                text(truncateUtf16(plainInput, MAX_INPUT), linkify = true)
+                text(ReaderPlainLayout.plain(truncateUtf16(plainInput, MAX_INPUT)), linkify = true)
                 output.append("</pre>")
                 if (plainInput.length > MAX_INPUT) limited = true
                 if (plainPartial) sourcePartial = true
             }
             data class Frame(val node: Node, val insideAnchor: Boolean, val anchor: String? = null,
-                             val close: String? = null)
+                             val close: String? = null, val boundary: Int = 0, val preformatted: Boolean = false)
             var count = 0
-            fun lineBreak() {
-                if (output.isNotEmpty() && output.last() != '\n') output.append('\n')
-            }
             fun renderNodes(nodes: List<Node>) {
+                val flow = ReaderPlainLayout.Flow { output.append(it) }
                 val stack = ArrayDeque<Frame>()
                 nodes.asReversed().forEach { stack.addLast(Frame(it, false)) }
                 while (stack.isNotEmpty()) {
                     if (count++ % 64 == 0) checkActive()
-                    val (node, insideAnchor, anchor, close) = stack.removeLast()
+                    val (node, insideAnchor, anchor, close, boundary, preformatted) = stack.removeLast()
                     if (close != null) { output.append(close); continue }
+                    if (boundary > 0) { flow.boundary(boundary); continue }
                     if (count > MAX_NODES || output.length >= MAX_OUTPUT) { limited = true; break }
                     when (node) {
                         is TextNode -> {
                             // Link only the text itself, not an enclosing sender subtree.
-                            // Images within <a> have a separate deliberate image action:
-                            // generating nested anchors produces invalid HTML and focus loops.
-                            if (anchor != null && node.wholeText.isNotBlank()) {
-                                output.append("<a href=\"$anchor\">")
-                                text(node.wholeText, false)
-                                output.append("</a>")
-                            } else text(node.wholeText, !insideAnchor)
+                            // Images within <a> have a separate deliberate image action.
+                            fun emit(value: String) {
+                                if (anchor != null && value.isNotBlank()) {
+                                    output.append("<a href=\"$anchor\">")
+                                    text(value, false)
+                                    output.append("</a>")
+                                } else text(value, !insideAnchor)
+                            }
+                            if (rich) emit(node.wholeText)
+                            else flow.text(node.wholeText, preformatted, ::emit)
                         }
                         is Element -> {
                             val tag = node.normalName()
                             if (tag in hidden) continue
-                            if (tag == "img") { image(node.attr("src"), anchor); continue }
-                            if (tag == "br" || tag == "hr") { output.append("<br>"); continue }
-                            if (!rich && (tag in blocks || tag in setOf("td", "th"))) lineBreak()
-                            if (!rich && tag == "li") output.append("• ")
+                            if (tag == "img") {
+                                if (rich) image(node.attr("src"), anchor)
+                                else if (mode.images) flow.atomic {
+                                    val before = output.length
+                                    image(node.attr("src"), anchor)
+                                    output.length > before
+                                }
+                                continue
+                            }
+                            if (tag == "br" || tag == "hr") {
+                                if (rich) output.append("<br>") else flow.hardBreak()
+                                continue
+                            }
+                            val breakLines = if (rich) 0 else when (tag) {
+                                "p", "h1", "h2", "h3", "h4", "blockquote" -> 2
+                                in blocks, "td", "th" -> 1
+                                else -> 0
+                            }
+                            if (breakLines > 0) flow.boundary(breakLines)
+                            if (!rich && tag == "li") flow.text("• ", false) { text(it, false) }
                             val nextAnchor = if (tag == "a" && !insideAnchor) {
                                 safeLink(node.attr("href"), showLinks, contacts)?.let {
                                     href(Action.Link(it), anchorLabel(node))
@@ -259,10 +277,10 @@ internal object ReaderMarkup {
                             } else anchor
                             val actual = if (rich && tag in styles) tag.also { output.append("<$it>") } else null
                             if (actual != null) stack.addLast(Frame(node, insideAnchor, anchor, "</$actual>"))
-                            else if (!rich && (tag in blocks || tag in setOf("td", "th")))
-                                stack.addLast(Frame(node, insideAnchor, anchor, "\n"))
+                            else if (breakLines > 0) stack.addLast(Frame(node, insideAnchor, anchor, boundary = breakLines))
                             node.childNodes().asReversed().forEach {
-                                stack.addLast(Frame(it, insideAnchor || tag == "a", nextAnchor))
+                                stack.addLast(Frame(it, insideAnchor || tag == "a", nextAnchor,
+                                    preformatted = preformatted || tag == "pre"))
                             }
                         }
                     }

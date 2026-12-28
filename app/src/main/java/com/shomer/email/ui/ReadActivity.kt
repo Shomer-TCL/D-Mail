@@ -143,6 +143,7 @@ class ReadActivity : SoftKeyActivity() {
 
     // ---- Pro view state (unused when FlavorConfig.IMAGES is false) ----
     private var viewMode: SafeWebView.RenderMode = SafeWebView.RenderMode.TEXT
+    private var modeReturnFocusToken: Long? = null
     private var imageSources = ReaderImages.Sources()
     private val loadedImages = linkedMapOf<String, ReaderImages.Raster>()
     private val blockedImages = linkedMapOf<String, ReaderImages.Failure>()
@@ -271,6 +272,7 @@ class ReadActivity : SoftKeyActivity() {
 
     private fun load(mayRetryRoute: Boolean = true) {
         val requestToken = messageScope.next()
+        modeReturnFocusToken = null
         cacheJob?.cancel()
         actionsJob?.cancel()
         cacheDelivery = null
@@ -347,6 +349,7 @@ class ReadActivity : SoftKeyActivity() {
         updateDateLine(message)
         metaText.text = getString(R.string.read_loading)
         setMetaModeShortcut(false)
+        if (attachmentsLine.hasFocus() || imagesLine.hasFocus()) web.requestFocus()
         attachmentsLine.visibility = View.GONE
         imagesLine.visibility = View.GONE
         findViewById<ProgressBar>(R.id.readProgress).progress = 0
@@ -516,6 +519,7 @@ class ReadActivity : SoftKeyActivity() {
         metaText.text = ""
         setMetaModeShortcut(false)
         metaText.visibility = View.GONE
+        if (attachmentsLine.hasFocus() || imagesLine.hasFocus()) web.requestFocus()
         attachmentsLine.visibility = View.GONE
         imagesLine.visibility = View.GONE
         findViewById<ProgressBar>(R.id.readProgress).progress = 0
@@ -577,6 +581,7 @@ class ReadActivity : SoftKeyActivity() {
 
     /** Date/status text is not a keypad stop unless it actually offers a view-mode action. */
     private fun setMetaModeShortcut(active: Boolean) {
+        if (!active && metaText.hasFocus()) web.requestFocus()
         metaText.isClickable = active
         metaText.isFocusable = active
         metaText.visibility = if (active || bodyAwaiting || cacheAwaiting || bodyFailure != null) View.VISIBLE else View.GONE
@@ -652,6 +657,7 @@ class ReadActivity : SoftKeyActivity() {
         if (showFileProgress(attachmentsLine, false)) return
         val metas = AttachmentOps.metasFromJson(msg.attachmentsJson)
         if (!FlavorConfig.ATTACHMENTS || metas.isEmpty()) {
+            if (attachmentsLine.hasFocus()) web.requestFocus()
             attachmentsLine.visibility = View.GONE
             return
         }
@@ -663,7 +669,15 @@ class ReadActivity : SoftKeyActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ::web.isInitialized) maybeLoadAutomaticImages()
+        if (hasFocus && ::web.isInitialized) {
+            // Some WebView/Window combinations restore the opener's focus
+            // when a modal finally detaches, after chooseViewMode returned.
+            val requested = modeReturnFocusToken
+            modeReturnFocusToken = null
+            if (requested != null && messageScope.isCurrent(requested) &&
+                readerInForeground && !isFinishing && web.isShown) web.requestFocus()
+            maybeLoadAutomaticImages()
+        }
         if (!hasFocus) {
             attachmentAction.windowLost()
             if (composeReaderOwned && composeJob?.isCompleted == false) cancelCompose()
@@ -698,6 +712,7 @@ class ReadActivity : SoftKeyActivity() {
 
     override fun onPause() {
         readerInForeground = false
+        modeReturnFocusToken = null
         deferredAction = null
         actionsJob?.cancel()
         modeDialog?.dismiss()
@@ -917,7 +932,10 @@ class ReadActivity : SoftKeyActivity() {
     private fun chooseViewMode(mode: SafeWebView.RenderMode) {
         if (!FlavorConfig.IMAGES) return
         val message = current()?.takeIf { it.bodyFetched && !it.bodyTooLarge } ?: return
-        if (viewMode == mode) return
+        if (viewMode == mode) {
+            returnToReadingAfterModeChoice()
+            return
+        }
         cancelImages()
         imageLoadingSources = emptySet()
         imageNeedsRefresh = false
@@ -926,6 +944,15 @@ class ReadActivity : SoftKeyActivity() {
         imageSources = ReaderImages.Sources()
         viewMode = mode
         show(message, preserveScroll = true)
+        // Selecting a reading mode is an explicit return to reading.
+        // Don't strand keypad focus on the mode row after its dialog closes.
+        returnToReadingAfterModeChoice()
+    }
+
+    private fun returnToReadingAfterModeChoice() {
+        if (!hasWindowFocus()) modeReturnFocusToken = messageScope.token
+        else modeReturnFocusToken = null
+        web.requestFocus()
     }
 
     private fun canLoadImage(src: String) = src !in loadedImages && src !in blockedImages
@@ -1625,7 +1652,22 @@ class ReadActivity : SoftKeyActivity() {
         // The focused reader body owns vertical reading and complete OK presses.
         // Route before Window/WebView dispatch: Chromium can otherwise consume or
         // reroute the release independently of the native Down event.
-        if (::web.isInitialized && web.handleReaderKey(event)) return true
+        if (::web.isInitialized) {
+            if (web.handleReaderKey(event)) return true
+            if (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN &&
+                event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                !event.isCanceled && readerInForeground && hasWindowFocus() && web.isShown) {
+                val focused = currentFocus
+                val fromLastControlRow = focused?.id in setOf(R.id.replyButton, R.id.deleteButton,
+                    R.id.forwardButton, R.id.prevButton, R.id.nextButton)
+                // The body is the only lower focus stop below the toolbar.
+                // Repair absent/hidden native focus or explicitly cross that
+                // boundary without asking Chromium to navigate text anchors.
+                if (fromLastControlRow || focused == null || !focused.isShown || !focused.isFocusable) {
+                    if (web.requestFocus() && web.handleReaderKey(event)) return true
+                }
+            }
+        }
         return super.dispatchKeyEvent(event)
     }
 

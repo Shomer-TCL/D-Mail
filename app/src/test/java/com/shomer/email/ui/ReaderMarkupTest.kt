@@ -115,4 +115,46 @@ class ReaderMarkupTest {
         assertTrue(result.limited)
         assertTrue(result.body.length < input.length)
     }
+    @Test fun textOnlyCompactsOnlyExcessiveBlankLinesWithoutRewritingContent() {
+        val original = "Start\r\n  indented continuation\r\n" +
+            "\r\n \t\r\n\r\n\r\nNext paragraph\r\n"
+        val prepared = ReaderMarkup.prepare(original, null, SafeWebView.RenderMode.TEXT,
+            false, false, emptyMap())
+        assertEquals("<pre>Start\r\n  indented continuation\r\n\r\nNext paragraph\r\n</pre>", prepared.body)
+        val ordinary = "A\nB\n\nC\n"
+        assertEquals("<pre>$ordinary</pre>", ReaderMarkup.prepare(ordinary, null,
+            SafeWebView.RenderMode.TEXT, false, false, emptyMap()).body)
+        assertFalse(prepared.limited)
+    }
+
+    @Test fun htmlTextFlowIgnoresSourceIndentAndNestedEmptyBlocksButKeepsParagraphsAndPre() {
+        val source = """
+            <div>
+              <div><p>Opening <b>sentence</b> here.</p></div>
+              <div><p>&nbsp;</p><br><br><br><p> </p></div>
+              <div><p>Next paragraph<br>Intentional next line</p></div>
+              <pre>  code line
+                more code</pre>
+              <p>End marker</p>
+            </div>
+        """.trimIndent()
+        val result = ReaderMarkup.prepare(null, source, SafeWebView.RenderMode.TEXT, false, false, emptyMap())
+        assertEquals("<pre>Opening sentence here.\n\nNext paragraph\nIntentional next line\n\n  code line\n    more code\n\nEnd marker</pre>",
+            result.body)
+        val rich = ReaderMarkup.prepare(null, source, SafeWebView.RenderMode.HTML, false, false, emptyMap())
+        assertTrue(rich.body.contains("<b>sentence</b>"))
+        assertTrue(rich.body.contains("<br><br><br>"))
+    }
+
+    @Test fun htmlTextFlowRetainsInlineLinkTextAndQuoteSeparators() {
+        val source = "<p>Current <a href='https://example.com/one'>action</a> after.</p>" +
+            "<blockquote><p>Old paragraph<br>Old line</p></blockquote>"
+        val result = ReaderMarkup.prepare(null, source, SafeWebView.RenderMode.TEXT, true, false,
+            emptyMap(), original = true)
+        assertEquals(ReaderMarkup.Action.Link("https://example.com/one"), result.actions.values.single())
+        assertTrue(result.body.contains("Current <a href="))
+        assertTrue(result.body.contains(">action</a> after.\n\nOld paragraph\nOld line"))
+        assertFalse(result.body.contains("https://example.com/one"))
+    }
+
 }
