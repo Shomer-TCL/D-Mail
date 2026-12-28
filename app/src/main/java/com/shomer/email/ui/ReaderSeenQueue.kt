@@ -13,6 +13,7 @@ internal class ReaderSeenQueue<K> {
     private companion object {
         val ALWAYS: () -> Boolean = { true }
         val IGNORE: (Throwable) -> Unit = {}
+        val IGNORE_COMMIT: (Boolean) -> Unit = {}
     }
     private data class Entry(var running: Change, var latest: Change? = null)
     private val changes = HashMap<K, Entry>()
