@@ -22,6 +22,13 @@ import com.shomer.email.db.MailDb
 import com.shomer.email.input.SoftKeys
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.MailSyncEngine
+import com.shomer.email.mail.MailSyncCoordinator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import com.shomer.email.notify.Notifier
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.AccountsActivity
@@ -32,6 +39,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -303,15 +311,17 @@ class OneCopyDeviceTest {
             ImapService.NotificationBatch(7L, through, through, false, uids, emptyMap())) { true })
     }
 
+    private fun listMail(uid: Long) {
+        MailDb.get(ctx).upsertEnvelope(id, "INBOX", ImapService.Envelope(uid = uid, fromName = "New sender",
+            fromEmail = "new@example.test", subject = "New mail $uid", dateMillis = System.currentTimeMillis(),
+            seen = false, flagged = false, hasAttachment = false, uidValidity = 7L, mailboxObservation = uid,
+            replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = ""))
+    }
+
     /** One new unread mail as the background check announces it. [listed]: the saved list has it too. */
     private fun newMail(listed: Boolean = true): Long {
         val uid = ++nextUid
-        if (listed) {
-            MailDb.get(ctx).upsertEnvelope(id, "INBOX", ImapService.Envelope(uid = uid, fromName = "New sender",
-                fromEmail = "new@example.test", subject = "New mail $uid", dateMillis = System.currentTimeMillis(),
-                seen = false, flagged = false, hasAttachment = false, uidValidity = 7L, mailboxObservation = uid,
-                replyToAddresses = "", originalToAddresses = "me@example.test", originalCcAddresses = ""))
-        }
+        if (listed) listMail(uid)
         accept(listOf(uid))
         waitFor("the new-mail notification") { notice() != null }
         return uid
@@ -515,7 +525,7 @@ class OneCopyDeviceTest {
         home()
 
         // The next one notifies again, also with D-Mail still open behind the home screen.
-        newMail(listed = false)
+        val secondUid = newMail(listed = false)
         assertNotNull(notice())
         assertEquals("one new mail, not the seen one too", ctx.resources.getQuantityString(R.plurals.new_messages, 1, 1),
             notice()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
@@ -523,6 +533,16 @@ class OneCopyDeviceTest {
         assertEquals(1, dot())
         log.append("next mail: notified again, dot=${dot()}\n")
         icon()
+        on(MessageListActivity::class.java)
+        // Arrival has not actually reached the displayed list; opening and
+        // leaving the inbox must not erase it. No real mailbox is contacted.
+        assertNull(find("New mail $secondUid"))
+        assertNotNull("uncovered notice remains", notice())
+        home()
+        assertNotNull("leaving before refresh keeps the notice", notice())
+        listMail(secondUid)
+        icon()
+        waitFor("the previously uncovered mail to be rendered") { find("New mail $secondUid") != null }
         waitFor("the second notification to go") { notice() == null && dot() == 0 }
         home()
 
@@ -530,6 +550,69 @@ class OneCopyDeviceTest {
         notification()
         waitFor("the third notification to go when opened itself") { notice() == null && dot() == 0 }
         oneBackLeaves()
+    }
+
+    @Test fun scheduledAccountsUpdateWhileReadingAndAfterLeavingWithoutLosingOtherNotice() {
+        // This fixture invokes the same process-owned due admission with a
+        // test clock and synthetic transport, never any real IMAP server.
+        val primaryUid = newMail()
+        val other = account(second, "other")
+        AccountStore.save(ctx, other)
+        icon()
+        on(AccountsActivity::class.java)
+        tap("me@example.test")
+        on(MessageListActivity::class.java)
+        waitFor("primary mail on screen") { find("New mail $primaryUid") != null }
+        tap("New mail $primaryUid")
+        waitFor("reader remains open") { resumed() is ReadActivity }
+        val wall = AtomicLong(System.currentTimeMillis())
+        val elapsed = AtomicLong(10_000L)
+        val calls = ConcurrentHashMap<String, Int>()
+        val observation = AtomicLong(nextUid + 100L)
+        val lane = MailSyncCoordinator(Dispatchers.IO)
+        val engine = MailSyncEngine(ctx, lane, object : MailSyncEngine.Transport {
+            override fun unread(account: MailAccount, cutoff: Long?, zone: TimeZone): ImapService.InboxUnreadTotal =
+                error("scheduled refresh must use a combined exact overview")
+            override fun overview(account: MailAccount, cutoff: Long?, zone: TimeZone, pageSize: Int): ImapService.InboxOverview {
+                val tick = calls.merge(account.id, 1) { x, y -> x + y }!!
+                val uid = if (account.id == id) primaryUid else tick.toLong()
+                val stamp = observation.incrementAndGet()
+                val e = ImapService.Envelope(uid, "Fixture", "fixture@example.test", "Scheduled $uid",
+                    uid, account.id == id, false, false, uidValidity = 7L, mailboxObservation = stamp)
+                val page = ImapService.Page(listOf(e), 1, null, 7L, stamp, verifiedRange = 1L..uid)
+                return ImapService.InboxOverview(ImapService.InboxUnreadTotal(if (account.id == id) 0 else 1, 7L), page)
+            }
+            override fun page(account: MailAccount, folder: String, before: Long?, size: Int, validity: Long?): ImapService.Page =
+                error("separate page not expected")
+            override fun body(account: MailAccount, folder: String, validity: Long, uid: Long): ImapService.FullMessage? =
+                error("scheduled refresh never fetches bodies")
+        }, wall::get, elapsed::get)
+        try {
+            runBlocking(Dispatchers.IO) { assertTrue(engine.scheduledAccounts(60_000L, wait = true)) }
+            assertEquals(1, calls[id] ?: 0)
+            assertEquals(1, calls[second] ?: 0)
+            assertTrue(resumed() is ReadActivity)
+            wall.addAndGet(60_000L); elapsed.addAndGet(60_000L)
+            runBlocking(Dispatchers.IO) { assertTrue(engine.scheduledAccounts(60_000L, wait = true)) }
+            assertEquals(2, calls[id] ?: 0); assertEquals(2, calls[second] ?: 0)
+            // New arrival on another account, while reading primary, posts an
+            // exact distinct shade surface. Home/End-like backgrounding must
+            // not acknowledge it (physical TCL End mapping is handset-specific).
+            assertTrue(Notifier.acceptBatch(ctx, other, Notifier.begin(ctx, second),
+                ImapService.NotificationBatch(7L, observation.incrementAndGet(), 2L, false, emptyList(), emptyMap())) { true })
+            assertTrue(Notifier.acceptBatch(ctx, other, Notifier.begin(ctx, second),
+                ImapService.NotificationBatch(7L, observation.incrementAndGet(), 3L, false, listOf(3L), emptyMap())) { true })
+            val manager = ctx.getSystemService(NotificationManager::class.java)
+            assertTrue(manager.activeNotifications.any { it.tag == second })
+            home()
+            wall.addAndGet(60_000L); elapsed.addAndGet(60_000L)
+            runBlocking(Dispatchers.IO) { assertTrue(engine.scheduledAccounts(60_000L, wait = true)) }
+            assertEquals(3, calls[id] ?: 0); assertEquals(3, calls[second] ?: 0)
+            assertTrue(manager.activeNotifications.any { it.tag == second })
+        } finally {
+            engine.closeForTests()
+            lane.shutdown()
+        }
     }
 
     @Test fun switchingAccountsDoesNotStackInboxes() {

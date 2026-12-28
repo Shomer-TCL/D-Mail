@@ -31,6 +31,14 @@ internal data class PendingMailNotice(
         return copy(acknowledgedThrough = through, previews = retained)
     }
 
+    /** The retained five UIDs map back to exact arrival ordinals. */
+    fun acknowledgeRendered(newestUid: Long): PendingMailNotice {
+        val index = previews.indexOfLast { it <= newestUid }
+        if (index < 0) return this
+        val through = deliveredThrough - previews.size + index + 1
+        return acknowledge(epoch, through)
+    }
+
     fun encode(): String = JSONObject().put("validity", validity).put("epoch", epoch)
         .put("delivered", deliveredThrough).put("acknowledged", acknowledgedThrough)
         .put("previews", JSONArray(previews)).toString()

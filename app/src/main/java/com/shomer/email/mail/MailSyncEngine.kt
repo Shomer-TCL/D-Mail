@@ -12,10 +12,16 @@ import com.shomer.email.db.UnreadSummaryView
 import com.shomer.email.security.AccountDirectory
 import com.shomer.email.security.AccountStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -40,6 +46,13 @@ internal class MailSyncEngine(
         fun unread(account: MailAccount, cutoff: Long?, zone: TimeZone): ImapService.InboxUnreadTotal
         fun page(account: MailAccount, folder: String, before: Long?, size: Int, validity: Long?): ImapService.Page
         fun body(account: MailAccount, folder: String, validity: Long, uid: Long): ImapService.FullMessage?
+        fun bodies(account: MailAccount, folder: String, validity: Long, uids: List<Long>,
+                   shouldContinue: () -> Boolean, onBody: (ImapService.FullMessage) -> Unit) {
+            for (uid in uids) {
+                if (!shouldContinue()) break
+                body(account, folder, validity, uid)?.takeIf { shouldContinue() }?.let(onBody)
+            }
+        }
     }
 
     private object RealTransport : Transport {
@@ -51,6 +64,9 @@ internal class MailSyncEngine(
             ImapService(account, folder, validity).fetchPage(before, size)
         override fun body(account: MailAccount, folder: String, validity: Long, uid: Long) =
             ImapService(account, folder, validity).fetchMessage(uid, markSeen = false)
+        override fun bodies(account: MailAccount, folder: String, validity: Long, uids: List<Long>,
+                            shouldContinue: () -> Boolean, onBody: (ImapService.FullMessage) -> Unit) =
+            ImapService(account, folder, validity).fetchBodies(uids, shouldContinue, onBody)
     }
 
     data class CountPeriod(val days: Int, val cutoff: Long?, val zoneId: String, val pageSize: Int)
@@ -73,11 +89,17 @@ internal class MailSyncEngine(
     private val stateLock = Mutex()
     private val state = MutableStateFlow<AccountsSnapshot?>(null)
     val accounts: StateFlow<AccountsSnapshot?> = state
+    data class HeadUpdate(val entry: AccountDirectory.Entry, val folder: String, val page: ImapService.Page)
+    private val headEvents = MutableSharedFlow<HeadUpdate>(extraBufferCapacity = 8)
+    val headUpdates = headEvents.asSharedFlow()
     private val retry = ConcurrentHashMap<UnreadSummaryScope, Retry>()
     private val scheduledCounts = ConcurrentHashMap<UnreadSummaryScope, Int>()
+    private val scheduledFolders = ConcurrentHashMap<MetadataHeadScope, Long>()
+    private val folderRetry = ConcurrentHashMap<MetadataHeadScope, Long>()
     private val headOp = coordinator.operation<HeadResult>(MailSyncCoordinator.Kind.HEAD)
     private val olderOp = coordinator.operation<ImapService.Page>(MailSyncCoordinator.Kind.OLDER)
     private val bodyOp = coordinator.operation<MailDb.CachedMessage?>(MailSyncCoordinator.Kind.BODY)
+    private val prefetchOp = coordinator.operation<Unit>(MailSyncCoordinator.Kind.PREFETCH)
     private val noticeOp = coordinator.operation<Boolean>(MailSyncCoordinator.Kind.NOTICE)
 
     init {
@@ -219,13 +241,17 @@ internal class MailSyncEngine(
 
     /** Account screen admissions are independent. Manual bypasses freshness/backoff.
      * Run in application scope so Back never cancels an already useful count. */
-    fun requestCounts(snapshot: AccountsSnapshot, manualAccount: String? = null, focusedId: String? = null) {
-        if (snapshot.rosterRevision != AccountStore.revision() || snapshot.period != period()) return
+    fun requestCounts(snapshot: AccountsSnapshot, manualAccount: String? = null, focusedId: String? = null,
+                      scheduledInterval: Long? = null): List<Job> {
+        if (snapshot.rosterRevision != AccountStore.revision() || snapshot.period != period()) return emptyList()
+        val jobs = mutableListOf<Job>()
+        fun due(row: AccountRow): Boolean = if (scheduledInterval == null) !row.recentlyVerified(wallNow())
+            else scheduledDue(row, scheduledInterval)
         val rows = snapshot.rows.sortedBy { if (it.account.id == focusedId) 0 else 1 }
         for (row in rows) {
             if (manualAccount != null && row.account.id != manualAccount) continue
             val manual = manualAccount != null
-            if (!manual && (row.recentlyVerified(wallNow()) || retry[row.scope]?.nextAt?.let { elapsedNow() < it } == true)) continue
+            if (!manual && (!due(row) || retry[row.scope]?.nextAt?.let { elapsedNow() < it } == true)) continue
             // The scheduler deduplicates exact work. This display-side set also
             // prevents accumulating one waiter for every repeated Back visit.
             val admitted = synchronized(scheduledCounts) {
@@ -236,20 +262,21 @@ internal class MailSyncEngine(
                 // A queued UI collector may hold a pre-commit snapshot after
                 // the worker has completed. Recheck the authoritative row while
                 // serializing admission; it cannot schedule a duplicate count.
-                if (latest == null || (!manual && (n > 0 || latest.recentlyVerified(wallNow()) ||
+                if (latest == null || (!manual && (n > 0 || !due(latest) ||
                         retry[row.scope]?.nextAt?.let { elapsedNow() < it } == true))) false
                 else { scheduledCounts[row.scope] = n + 1; true }
             }
             if (!admitted) continue
-            applicationScope.launch {
-                val entry = runCatching { loadRoster().entry(row.account.id) }.getOrNull()
-                    ?.takeIf { it.revision == row.scope.configurationRevision && it.mailboxRevision == row.scope.mailboxRevision }
+            jobs += applicationScope.launch {
                 try {
+                    val entry = runCatching { loadRoster().entry(row.account.id) }.getOrNull()
+                        ?.takeIf { it.revision == row.scope.configurationRevision && it.mailboxRevision == row.scope.mailboxRevision }
                     updateOne(row.account.id)
                     if (entry == null || snapshot.period != period()) return@launch
                     val result = submitInbox(entry, snapshot.period, manual,
                         if (manual) MailSyncCoordinator.Priority.MANUAL else
-                            if (row.account.id == focusedId) MailSyncCoordinator.Priority.VISIBLE else MailSyncCoordinator.Priority.BACKGROUND)
+                            if (row.account.id == focusedId && scheduledInterval == null) MailSyncCoordinator.Priority.VISIBLE else MailSyncCoordinator.Priority.BACKGROUND,
+                        allowCached = scheduledInterval == null)
                     if (result is MailSyncCoordinator.Outcome.Success) retry.remove(row.scope)
                     else {
                         val n = ((retry[row.scope]?.failures ?: 0) + 1).coerceAtMost(3)
@@ -269,6 +296,65 @@ internal class MailSyncEngine(
                     updateOne(row.account.id)
                 }
             }
+        }
+        return jobs
+    }
+
+    /** Tick from the process-level clock, not an Activity. Every account uses
+     * its exact last verified overview; due work cannot be satisfied by an old
+     * cached head. Existing visible/manual callers still join the same task. */
+    private fun scheduledDue(row: AccountRow, interval: Long) =
+        AutoRefreshCadence.due(row.summary.verifiedAtWallMillis?.takeIf {
+            row.summary.serverUidValidity == row.head?.uidValidity && row.head?.verifiedAtWallMillis == it
+        }, wallNow(), interval)
+
+    suspend fun scheduledAccounts(interval: Long, wait: Boolean = false): Boolean {
+        val snapshot = cachedAccounts() ?: loadAccounts()
+        val jobs = requestCounts(snapshot, scheduledInterval = interval)
+        if (!wait) return true
+        jobs.joinAll()
+        // A worker must not claim successful sync on a rejected/stalled
+        // account. Re-read exact durable checkpoints and retry within limits.
+        return loadAccounts().rows.none { scheduledDue(it, interval) }
+    }
+
+    /** The current non-INBOX folder may also be refreshed in foreground,
+     * independently of other account inboxes. No Activity retained. */
+    suspend fun scheduledFolder(entry: AccountDirectory.Entry, folder: String, interval: Long) =
+        withContext(Dispatchers.IO) {
+            if (folder.equals("INBOX", true) || !isCurrent(entry)) return@withContext
+            val key = MetadataHeadScope(entry.account.id, entry.revision, entry.mailboxRevision, folder, period().pageSize)
+            if (folderRetry.size > 64) folderRetry.entries.removeAll { it.value <= elapsedNow() }
+            val previous = readCache(entry) { it.readMetadataHead(key) }
+            val now = elapsedNow()
+            if (!AutoRefreshCadence.due(previous?.verifiedAtWallMillis, wallNow(), interval) ||
+                (folderRetry[key] ?: 0L) > now || scheduledFolders.putIfAbsent(key, now) != null)
+                return@withContext
+            applicationScope.launch {
+                try {
+                    head(entry, folder, key.pageSize, manual = false, allowCached = false,
+                        priority = MailSyncCoordinator.Priority.BACKGROUND)
+                    folderRetry.remove(key)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { folderRetry[key] = elapsedNow() + 30_000L }
+                finally { scheduledFolders.remove(key) }
+            }
+            Unit
+        }
+
+    /** One exact IO/cache gate for the reader's first paint. */
+    data class ReaderCacheVisit(val entry: AccountDirectory.Entry, val database: MailDb,
+                                val validity: Long, val row: MailDb.CachedMessage?)
+    suspend fun readerCache(id: String?, folder: String, uid: Long,
+                            expectedValidity: Long?, expectedMailboxRevision: String? = null): ReaderCacheVisit? = withContext(Dispatchers.IO) {
+        val roster = directory.current() ?: loadRoster()
+        val entry = (if (id == null) roster.entries.firstOrNull() else roster.entry(id)) ?: return@withContext null
+        if (expectedMailboxRevision != null && entry.mailboxRevision != expectedMailboxRevision)
+            throw ImapService.MailboxChanged()
+        readCache(entry) { db ->
+            val validity = db.mailboxUidValidity(entry.account.id, folder)
+            if (expectedValidity != null && expectedValidity != validity) throw ImapService.MailboxChanged()
+            ReaderCacheVisit(entry, db, validity, db.message(entry.account.id, folder, uid, validity))
         }
     }
 
@@ -310,7 +396,9 @@ internal class MailSyncEngine(
             withCache(entry) {
                 if (!it.commitInboxRefresh(ticket, overview.count.unread, overview.page,
                         verifiedAt, overview.count.uidValidity ?: throw ImapService.MailboxChanged())) throw ImapService.MailboxChanged()
+                Settings.setLastRefresh(context, entry.account.id, "INBOX")
             }
+            headEvents.tryEmit(HeadUpdate(entry, "INBOX", overview.page))
             HeadResult(overview.page.uidValidity, overview.page.nextBeforeUid, overview.page.totalCount,
                 overview.page, verifiedAt)
         }
@@ -318,14 +406,15 @@ internal class MailSyncEngine(
     /** Reuse only an exact, still-covered recent head; every manual call requests
      * a new server check. A real check reconciles the bounded visible UID range. */
     suspend fun head(entry: AccountDirectory.Entry, folder: String, size: Int, manual: Boolean,
-                     allowCached: Boolean = true): HeadResult = withContext(Dispatchers.IO) {
+                     allowCached: Boolean = true,
+                     priority: MailSyncCoordinator.Priority = if (manual) MailSyncCoordinator.Priority.MANUAL else MailSyncCoordinator.Priority.VISIBLE): HeadResult = withContext(Dispatchers.IO) {
         loadRoster()
         val pageSize = size.coerceIn(1, UidPaging.MAX_PAGE_SIZE)
         if (folder.equals("INBOX", true)) {
             val requested = period().copy(pageSize = pageSize)
             if (!manual && allowCached) cachedInbox(entry, requested)?.let { return@withContext it }
             val outcome = submitInbox(entry, requested, manual,
-                if (manual) MailSyncCoordinator.Priority.MANUAL else MailSyncCoordinator.Priority.VISIBLE, allowCached)
+                priority, allowCached)
             val key = scope(entry, requested)
             if (outcome is MailSyncCoordinator.Outcome.Success) retry.remove(key)
             else if (!scheduledCounts.containsKey(key)) {
@@ -344,7 +433,7 @@ internal class MailSyncEngine(
         }
         requireResult(coordinator.submit(headOp, MailSyncCoordinator.Request(identity(entry), folder,
             MailSyncCoordinator.Parameters.Head(pageSize),
-            priority = if (manual) MailSyncCoordinator.Priority.MANUAL else MailSyncCoordinator.Priority.VISIBLE,
+            priority = priority,
             forceFresh = manual)) { lease ->
             val ticket = withCache(entry) { it.beginMetadataHead(key) } ?: throw ImapService.MailboxChanged()
             val page = transport.page(entry.account, folder, null, pageSize, null)
@@ -352,7 +441,9 @@ internal class MailSyncEngine(
             val verifiedAt = wallNow()
             withCache(entry) {
                 if (!it.commitMetadataHead(ticket, page, verifiedAt)) throw ImapService.MailboxChanged()
+                Settings.setLastRefresh(context, entry.account.id, folder)
             }
+            headEvents.tryEmit(HeadUpdate(entry, folder, page))
             HeadResult(page.uidValidity, page.nextBeforeUid, page.totalCount, page, verifiedAt)
         })
     }
@@ -440,31 +531,56 @@ internal class MailSyncEngine(
                 if (current?.bodyFetched == true && !current.bodyTooLarge) return@submit current
                 val full = transport.body(entry.account, folder, validity, uid) ?: return@submit null
                 lease.ensureCurrent()
-                withCache(entry) { db ->
-                    if (db.mailboxUidValidity(entry.account.id, folder) != validity || full.envelope.uid != uid ||
-                        full.envelope.uidValidity != validity) throw ImapService.MailboxChanged()
-                    db.upsertEnvelope(entry.account.id, folder, full.envelope)
-                    if (!db.saveBody(entry.account.id, folder, uid, full.body.plain, full.body.html,
-                        full.body.blockedParts, AttachmentOps.metasToJson(full.body.attachments), validity,
-                        full.body.plainPartial, full.body.htmlPartial, full.body.attachmentsPartial))
-                        throw ImapService.MailboxChanged()
-                    db.message(entry.account.id, folder, uid, validity)
-                }
+                storeBody(entry, folder, validity, uid, full)
             })
         }
 
-    /** Small batches allow visible/manual work to take priority between messages.
-     * Leaving a screen cancels its remaining caller-side batch admissions. */
+    private fun storeBody(entry: AccountDirectory.Entry, folder: String, validity: Long, uid: Long,
+                          full: ImapService.FullMessage): MailDb.CachedMessage? = withCache(entry) { db ->
+        if (db.mailboxUidValidity(entry.account.id, folder) != validity || full.envelope.uid != uid ||
+            full.envelope.uidValidity != validity) throw ImapService.MailboxChanged()
+        db.upsertEnvelope(entry.account.id, folder, full.envelope)
+        if (!db.saveBody(entry.account.id, folder, uid, full.body.plain, full.body.html,
+                full.body.blockedParts, AttachmentOps.metasToJson(full.body.attachments), validity,
+                full.body.plainPartial, full.body.htmlPartial, full.body.attachmentsPartial))
+            throw ImapService.MailboxChanged()
+        db.message(entry.account.id, folder, uid, validity)
+    }
+
+    /** Short read-only batches avoid a TLS login for every envelope. Yield at
+     * each body boundary when an interactive request is waiting for this account.
+     * No overlapping same-account socket or speculative body publication. */
     suspend fun prefetch(entry: AccountDirectory.Entry, folder: String, page: ImapService.Page, cap: Int) =
         withContext(Dispatchers.IO) {
-            var remaining = cap.coerceIn(0, 25)
+            val caller = currentCoroutineContext()
+            val pending = mutableListOf<Long>()
             for (uid in page.envelopes.map { it.uid }.distinct()) {
-                if (remaining == 0) break
+                if (pending.size >= cap.coerceIn(0, 25) || !caller.isActive) break
+                val cached = cachedMessage(entry, folder, page.uidValidity, uid)
+                if (cached == null || !cached.bodyFetched || cached.bodyTooLarge) pending.add(uid)
+            }
+            for (batch in pending.chunked(3)) {
+                if (!caller.isActive) break
                 try {
-                    val cached = cachedMessage(entry, folder, page.uidValidity, uid)
-                    if (cached?.bodyFetched == true && !cached.bodyTooLarge) continue
-                    remaining--
-                    body(entry, folder, page.uidValidity, uid, MailSyncCoordinator.Priority.BACKGROUND)
+                    requireResult(coordinator.submit(prefetchOp, MailSyncCoordinator.Request(identity(entry), folder,
+                        MailSyncCoordinator.Parameters.Prefetch(page.uidValidity, batch),
+                        MailSyncCoordinator.Priority.BACKGROUND)) { lease ->
+                        fun continuing() = caller.isActive && lease.isCurrent() &&
+                            !coordinator.busy.value.items.any {
+                                !it.running && it.identity.accountId == entry.account.id &&
+                                    it.priority != MailSyncCoordinator.Priority.BACKGROUND
+                            }
+                        val missing = batch.filter { uid ->
+                            val cached = cachedMessage(entry, folder, page.uidValidity, uid)
+                            cached == null || !cached.bodyFetched || cached.bodyTooLarge
+                        }
+                        transport.bodies(entry.account, folder, page.uidValidity, missing, ::continuing) { full ->
+                            if (continuing() && full.envelope.uid in missing) {
+                                lease.ensureCurrent()
+                                storeBody(entry, folder, page.uidValidity, full.envelope.uid, full)
+                            }
+                        }
+                    })
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                 catch (_: BodyExtractor.LimitExceeded) { continue }
                 catch (_: Exception) { break }

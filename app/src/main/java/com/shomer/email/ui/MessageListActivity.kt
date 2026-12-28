@@ -3,8 +3,6 @@ package com.shomer.email.ui
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
@@ -24,6 +22,7 @@ import com.shomer.email.dpad.stepRow
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.InboxOpenHandoff
 import com.shomer.email.mail.MailSyncEngine
+import com.shomer.email.mail.AutoRefreshScheduler
 import com.shomer.email.security.AccountDirectory
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.notify.Notifier
@@ -121,6 +120,7 @@ class MessageListActivity : SoftKeyActivity() {
     )
     private var index = ListSnapshot(0L, emptyList(), emptyList())
     private var renderRevision = 0L
+    private var lastRenderedRevision = -1L
     private var renderJob: Job? = null
     private var initialFocusPending = true
     /** Digits typed on the keypad: filters the list by T9 (sender, address, subject). */
@@ -158,12 +158,12 @@ class MessageListActivity : SoftKeyActivity() {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
-    private val autoRefreshHandler = Handler(Looper.getMainLooper())
-    private val autoRefreshRunnable = object : Runnable {
-        override fun run() {
-            refresh(silent = true)
-            scheduleAutoRefresh()
-        }
+    private val refreshFolderOwner = Any()
+    private var lastUncovered: Notifier.UncoveredNotice? = null
+
+    private fun registerRefreshFolder() {
+        if (::syncEntry.isInitialized && engine.isCurrent(syncEntry))
+            AutoRefreshScheduler.selectFolder(refreshFolderOwner, syncEntry, folder)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -273,7 +273,29 @@ class MessageListActivity : SoftKeyActivity() {
         lifecycleScope.launch {
             db.metadataCacheChanges.collect { (accountId, mailbox) ->
                 if (account.id == accountId && folder == mailbox && engine.isCurrent(syncEntry) &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) renderCache(focusFirst = false)
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    renderCache(focusFirst = false)
+                    val owner = syncEntry
+                    val visit = folderVisit
+                    val head = runCatching { engine.cachedHead(owner, mailbox, Settings.pageSize(applicationContext)) }.getOrNull()
+                    if (head != null && visit == folderVisit && engine.isCurrent(owner) &&
+                        (!windowLoaded || windowValidity != head.uidValidity)) {
+                        beforeUid = head.nextBeforeUid
+                        windowLoaded = true
+                        windowValidity = head.uidValidity
+                        updateLoadOlderVisibility()
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            engine.headUpdates.collect { update ->
+                // Scheduled heads use the same optional visible-list prefetch,
+                // not an all-account background body download.
+                if (!loading && update.entry.account.id == account.id && update.entry.revision == syncEntry.revision &&
+                    update.entry.mailboxRevision == syncEntry.mailboxRevision && update.folder == folder &&
+                    engine.isCurrent(syncEntry) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                    startPrefetch(syncEntry, folder, update.page)
             }
         }
         lifecycleScope.launch {
@@ -300,6 +322,7 @@ class MessageListActivity : SoftKeyActivity() {
         normalSoftKeys()
 
         if (searchQuery != null) searchCompletion = SearchCompletion.Restored
+        registerRefreshFolder()
         renderCache(focusFirst = true)
         if (searchQuery == null) {
             // Restore a proved cached paging boundary; never substitute a stale
@@ -385,6 +408,7 @@ class MessageListActivity : SoftKeyActivity() {
                 openThread = null
                 searchReturn = null
                 renderedValidity = 0L
+                lastUncovered = null
                 cachedOffset = 0
                 t9.clear()
                 index = ListSnapshot(0L, emptyList(), emptyList())
@@ -400,9 +424,12 @@ class MessageListActivity : SoftKeyActivity() {
     private fun resumeBound() {
         if (!::syncEntry.isInitialized || !engine.isCurrent(syncEntry) || isFinishing) return
         updateTitle()
+        lastUncovered = null
         renderCache(focusFirst = false)
-        inboxOnScreen()
-        scheduleAutoRefresh()
+        registerRefreshFolder()
+        if (Settings.autoRefreshMinutes(this) == -1 && searchQuery == null &&
+            shouldAutoRefresh(-1, Settings.lastRefresh(this, account.id, folder), System.currentTimeMillis()))
+            refresh(silent = true)
         // Local database repair never runs on the reader's main thread.
         val active = syncEntry
         lifecycleScope.launch(Dispatchers.IO) {
@@ -442,44 +469,49 @@ class MessageListActivity : SoftKeyActivity() {
         cancelOwnedRequests()
         prefetchJob?.cancel()
         super.onPause()
-        autoRefreshHandler.removeCallbacks(autoRefreshRunnable)
     }
 
-    /** Seeing the inbox, however it was opened, clears this account's new-mail notification. */
-    private fun inboxOnScreen() {
-        if (!folder.equals("INBOX", true) || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-        val shown = account.id
-        val owner = syncEntry
-        val visit = folderVisit
-        Notifier.inboxShownAsync(this, shown) { uncovered ->
-            if (uncovered != null) runOnUiThread {
-                if (!isFinishing && !isDestroyed && visit == folderVisit && engine.isCurrent(owner) &&
-                    account.id == shown && folder.equals("INBOX", true) &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) lifecycleScope.launch {
-                    // A genuinely unseen announcement invalidates the exact
-                    // cached proof. A refresh observing a pre-signal ticket
-                    // cannot publish through this fence. Already cached mail
-                    // merely clears the notification, not the server freshness.
-                    val invalidated = runCatching { engine.invalidateInbox(owner, uncovered.validity, uncovered.newestUid) }
-                    if (invalidated.getOrDefault(false) && visit == folderVisit && engine.isCurrent(owner))
-                        refresh(silent = true, forceServer = true)
+    /** Acknowledge only the exact generation and newest row submitted to the
+     * visible unfiltered head, never a later database snapshot after leaving. */
+    private fun inboxRendered(snapshot: ListSnapshot, revision: Long, visit: Long, owner: AccountDirectory.Entry) {
+        if (!folder.equals("INBOX", true) || cachedOffset != 0 || !inOlderMailboxView() ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        val newest = snapshot.rows.maxOfOrNull { it.mail.uid } ?: 0L
+        val acknowledge = Runnable {
+            if (isFinishing || isDestroyed || !hasWindowFocus() ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                revision != renderRevision || visit != folderVisit || !engine.isCurrent(owner) ||
+                !folder.equals("INBOX", true) || cachedOffset != 0 || !inOlderMailboxView()) return@Runnable
+            Notifier.inboxShownAsync(applicationContext, owner, snapshot.validity, newest) { uncovered ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && visit == folderVisit && engine.isCurrent(owner) &&
+                        folder.equals("INBOX", true) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                        hasWindowFocus()) {
+                        if (uncovered == null) lastUncovered = null
+                        else if (lastUncovered != uncovered) {
+                            lastUncovered = uncovered
+                            lifecycleScope.launch {
+                                // Do not clear an uncovered arrival. Invalidate its head,
+                                // request one real check and wait for actual rendering.
+                                val invalidated = runCatching { engine.invalidateInbox(owner,
+                                    uncovered.validity, uncovered.newestUid) }
+                                if (invalidated.getOrDefault(false) && visit == folderVisit &&
+                                    engine.isCurrent(owner) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                                    refresh(silent = true, forceServer = true)
+                            }
+                        }
+                    }
                 }
             }
         }
+        if (list.isLayoutRequested) list.doOnNextLayout { list.post(acknowledge) }
+        else list.post(acknowledge)
     }
 
     private fun autoOpen(justRefreshed: Boolean = false) {
-        // The receipt only suppresses this entry decision, not a full refresh timestamp or paging boundary.
+        registerRefreshFolder()
         if (shouldAutoRefresh(Settings.autoRefreshMinutes(this),
                 Settings.lastRefresh(this, account.id, folder), System.currentTimeMillis(), justRefreshed)) refresh(silent = true)
-    }
-
-    private fun scheduleAutoRefresh() {
-        autoRefreshHandler.removeCallbacks(autoRefreshRunnable)
-        val minutes = Settings.autoRefreshMinutes(this)
-        if (minutes > 0) {
-            autoRefreshHandler.postDelayed(autoRefreshRunnable, minutes * 60_000L)
-        }
     }
 
     private fun updateTouchBar() {
@@ -700,6 +732,7 @@ class MessageListActivity : SoftKeyActivity() {
             val fallback = pendingReaderFocus
             pendingReaderFocus = null
             index = snapshot
+            lastRenderedRevision = revision
             updateTitle()
             cachedHasMore = snapshot.hasMore
             show()
@@ -718,6 +751,7 @@ class MessageListActivity : SoftKeyActivity() {
                 }
             }
             if (adapter.itemCount > 0) initialFocusPending = false
+            inboxRendered(snapshot, revision, visit, owner)
             after?.invoke()
         }
     }
@@ -774,6 +808,7 @@ class MessageListActivity : SoftKeyActivity() {
     }
 
     override fun onDestroy() {
+        AutoRefreshScheduler.clearFolder(refreshFolderOwner)
         if (::list.isInitialized && list.viewTreeObserver.isAlive)
             list.viewTreeObserver.removeOnGlobalFocusChangeListener(inboxFocusChanges)
         super.onDestroy()
@@ -784,6 +819,11 @@ class MessageListActivity : SoftKeyActivity() {
         if (!hasFocus) {
             navigationRevision++
             cancelFolderRequest()
+        } else if (::list.isInitialized && lastRenderedRevision == renderRevision &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            // The first asynchronous render may precede window focus. Use
+            // only the already submitted snapshot; don't steal focus by rebinding.
+            inboxRendered(index, lastRenderedRevision, folderVisit, syncEntry)
         }
     }
 
@@ -971,7 +1011,7 @@ class MessageListActivity : SoftKeyActivity() {
         }
         lifecycleScope.launch {
             val pageSize = Settings.pageSize(this@MessageListActivity)
-            val result = runCatching { engine.head(owner, source, pageSize, manual = !silent, allowCached = !forceServer || source.equals("INBOX", true)) }
+            val result = runCatching { engine.head(owner, source, pageSize, manual = !silent, allowCached = !forceServer) }
             if (visit != folderVisit || !engine.isCurrent(owner)) return@launch
             loading = false
             result.onSuccess { head ->
@@ -983,7 +1023,6 @@ class MessageListActivity : SoftKeyActivity() {
                         Settings.setLastRefresh(applicationContext, owner.account.id, source)
                 }
                 if (visit != folderVisit || !engine.isCurrent(owner)) return@onSuccess
-                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) inboxOnScreen()
                 renderCache(focusFirst = false) {
                     if (!loading && inOlderMailboxView() && !folderLoading && !renderOlderStatus()) {
                         if (adapter.itemCount == 0) showStatus(getString(R.string.list_empty)) else hideStatus()
@@ -1019,7 +1058,7 @@ class MessageListActivity : SoftKeyActivity() {
             forcedRefreshVisit = null
             // Re-evaluate durable dirty proof: the just-finished joined head
             // may already cover the signal. No unconditional second socket.
-            refresh(silent = true)
+            refresh(silent = true, forceServer = true)
         }
     }
 
@@ -1430,8 +1469,8 @@ class MessageListActivity : SoftKeyActivity() {
                 show()
                 updateTitle()
                 renderCache(focusFirst = true)
+                lastUncovered = null
                 autoOpen()
-                inboxOnScreen()
             }
             .setNegativeButton(android.R.string.cancel, null)
         if (cachedOnly || choices.limited) dialog.setNeutralButton(R.string.folders_refresh_choices) { _, _ ->

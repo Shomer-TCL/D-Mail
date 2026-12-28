@@ -78,11 +78,11 @@ class PendingMailNoticeTest {
         assertTrue(accept(batch(15, 22, listOf(21, 22))))
         assertNotNull(active())
         cache(22, 15)
-        assertTrue(Notifier.inboxShown(ctx, account.id))
+        assertTrue(Notifier.inboxShown(ctx, account.id, 15L, 22L))
         assertNull(active())
         assertEquals(0L, notice().count)
         assertEquals(false, MailDb.get(ctx).message(account.id, "INBOX", 22, 15)?.seen)
-        assertFalse(Notifier.inboxShown(ctx, account.id))
+        assertFalse(Notifier.inboxShown(ctx, account.id, 15L, 22L))
         assertTrue(accept(batch(15, 22, emptyList())))
         assertNull(active())
         assertTrue(accept(batch(15, 23, listOf(23))))
@@ -94,7 +94,7 @@ class PendingMailNoticeTest {
         start()
         assertTrue(accept(batch(16, 30, emptyList())))
         cache(32, 16)
-        assertFalse(Notifier.inboxShown(ctx, account.id))
+        assertFalse(Notifier.inboxShown(ctx, account.id, 16L, 32L))
         assertTrue(accept(batch(16, 33, listOf(31, 32, 33))))
         assertEquals(1L, notice().count)
         assertEquals(listOf(33L), notice().previews)
@@ -102,6 +102,28 @@ class PendingMailNoticeTest {
         assertTrue(accept(batch(17, 1, emptyList()).copy(mailboxObservation = 50)))
         assertTrue(accept(batch(17, 2, listOf(2)).copy(mailboxObservation = 51)))
         assertEquals(1L, notice().count)
+    }
+
+    @Test fun staleRenderedReceiptCannotClearNewArrivalAfterLeavingOrGenerationChange() {
+        start()
+        assertTrue(accept(batch(15, 20, emptyList())))
+        assertTrue(accept(batch(15, 21, listOf(21))))
+        cache(21, 15)
+        // The screen submitted UID 21. A new check and cache commit occur before
+        // its asynchronous receipt reaches the notification worker.
+        assertTrue(accept(batch(15, 22, listOf(22))))
+        cache(22, 15)
+        assertTrue(Notifier.inboxShown(ctx, account.id, 15L, 21L))
+        assertEquals(1L, notice().count)
+        assertEquals(listOf(22L), notice().previews)
+        assertNotNull(active())
+        assertFalse(Notifier.inboxShown(ctx, account.id, 15L, 21L))
+        assertEquals(1L, notice().count)
+        assertTrue(accept(batch(16, 1, emptyList()).copy(mailboxObservation = 50)))
+        assertTrue(accept(batch(16, 2, listOf(2)).copy(mailboxObservation = 51)))
+        assertFalse(Notifier.inboxShown(ctx, account.id, 15L, 22L))
+        assertEquals(listOf(2L), notice().previews)
+        assertNotNull(active())
     }
 
     @Test fun mailboxResetAndOptOutInvalidateOldNoticeKeysWithoutReplayingMail() {

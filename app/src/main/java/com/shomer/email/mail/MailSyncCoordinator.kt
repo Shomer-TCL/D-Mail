@@ -182,6 +182,7 @@ internal class MailSyncCoordinator(
         internal fun reserve() { check(queued); status = State.RUNNING }
         internal fun done() { status = State.DONE }
         var priority = initialPriority
+        var queuedNanos: Long = 0L
         var startedNanos: Long = 0L
         var worker: Job? = null
         var watchdog: Job? = null
@@ -408,6 +409,7 @@ internal class MailSyncCoordinator(
                 discardQueuedLocked(victim, Outcome.Rejected(RejectReason.QUEUE_FULL), e)
             }
             val task = Task(operation, exact, ++nextSequence, request.priority, work)
+            task.queuedNanos = clockNanos()
             task.add(waiter)
             operation.tasks.getOrPut(exact) { mutableListOf() }.add(task)
             waiting.add(task)
@@ -469,8 +471,17 @@ internal class MailSyncCoordinator(
     private fun pumpLocked(e: Effects) {
         if (closed || !supervisor.isActive) return
         while (running.size < maxAccounts) {
+            val now = clockNanos()
+            // A visible/body request wins promptly, but repeated foreground
+            // work cannot indefinitely starve a due independent account.
+            // Age only admission, never preempt an already-owned socket.
+            fun effective(task: BaseTask): Int {
+                val age = (now - task.queuedNanos).coerceAtLeast(0L)
+                val bonus = (age / 30_000_000_000L).coerceAtMost(2L).toInt()
+                return (task.priority.ordinal + bonus).coerceAtMost(Priority.MANUAL.ordinal)
+            }
             val next = waiting.filter { it.key.identity.accountId !in running }
-                .minWithOrNull(compareByDescending<BaseTask> { it.priority }.thenBy { it.sequence })
+                .minWithOrNull(compareByDescending<BaseTask> { effective(it) }.thenBy { it.sequence })
                 ?: return
             check(waiting.remove(next))
             next.reserve()

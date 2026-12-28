@@ -36,7 +36,7 @@ internal data class SearchCachePage(val rows: List<MailDb.CachedMessage>, val ne
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 12) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 13) {
 
     data class CachedMessage(
         val accountId: String,
@@ -143,6 +143,7 @@ class MailDb internal constructor(context: Context) :
         migrateUnreadSummaryV10(db)
         migrateSeenV11(db)
         migrateBodyCoverageV12(db)
+        migrateBodyRecencyV13(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -192,6 +193,7 @@ class MailDb internal constructor(context: Context) :
         if (oldVersion < 10) migrateUnreadSummaryV10(db)
         if (oldVersion < 11) migrateSeenV11(db)
         if (oldVersion < 12) migrateBodyCoverageV12(db)
+        if (oldVersion < 13) migrateBodyRecencyV13(db)
     }
 
     /** Existing fetched rows were all-or-nothing. New coverage flags apply
@@ -199,6 +201,14 @@ class MailDb internal constructor(context: Context) :
     private fun migrateBodyCoverageV12(db: SQLiteDatabase) {
         for (name in listOf("bodyPlainPartial", "bodyHtmlPartial", "attachmentMetadataPartial"))
             ensureColumn(db, "messages", name, "INTEGER NOT NULL DEFAULT 0")
+    }
+
+    /** Add recency to the disposable body cache only. Existing fetched
+     * bodies retain their prior insertion ordering until actually read again. */
+    private fun migrateBodyRecencyV13(db: SQLiteDatabase) {
+        ensureColumn(db, "messages", "bodyAccessOrder", "INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("UPDATE messages SET bodyAccessOrder=rowid WHERE bodyFetched<>0 AND bodyAccessOrder=0")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_body_access ON messages(accountId,bodyAccessOrder DESC) WHERE bodyFetched<>0")
     }
 
     /** Only additive cache tables; no pending/draft/outbox/journal migration. */
@@ -819,11 +829,37 @@ class MailDb internal constructor(context: Context) :
         for ((id, keep) in CacheFairShare.retain(counts, MAX_CACHE_BODIES, protectedAccount)) {
             if (keep < counts.getValue(id)) db.execSQL(
                 "UPDATE messages SET bodyPlain=NULL,bodyHtml=NULL,bodyFetched=0,blockedParts=0,attachmentsJson=NULL," +
-                    "bodyPlainPartial=0,bodyHtmlPartial=0,attachmentMetadataPartial=0 " +
+                    "bodyPlainPartial=0,bodyHtmlPartial=0,attachmentMetadataPartial=0,bodyAccessOrder=0 " +
                     "WHERE rowid IN (SELECT rowid FROM messages WHERE accountId=? AND bodyFetched<>0 " +
-                    "ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END,rowid DESC LIMIT -1 OFFSET ?)",
+                    "ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END,bodyAccessOrder DESC,rowid DESC LIMIT -1 OFFSET ?)",
                 arrayOf(id, protectedRowId, keep))
         }
+    }
+
+    /** A monotonic cache-local order avoids wall-clock changes and keeps no
+     * separate history. At most MAX_CACHE_BODIES rows have a live value. */
+    private fun nextBodyAccessOrder(db: SQLiteDatabase): Long =
+        db.rawQuery("SELECT COALESCE(MAX(bodyAccessOrder),0) FROM messages WHERE bodyFetched<>0", null)
+            .use { check(it.moveToFirst()); it.getLong(0) + 1L }
+
+    /** Best-effort worker touch only after an actual reader visit can present
+     * the body. No flags, body bytes, notification, or network work here. */
+    @Synchronized
+    internal fun touchReaderBody(accountId: String, folder: String, generation: Long, uid: Long,
+                                 mailboxRevision: String): Boolean {
+        requireRefreshWorker()
+        val db = writableDatabase
+        if (accountRemoved(accountId) || route(db, accountId) != mailboxRevision ||
+            generation !in 1..UidPaging.MAX_UID || uid !in 1..UidPaging.MAX_UID ||
+            mailboxUidValidity(accountId, folder) != generation) return false
+        val next = nextBodyAccessOrder(db)
+        val args = seenKey(accountId, folder, generation, uid)
+        val rowOrder = db.rawQuery("SELECT bodyAccessOrder FROM messages WHERE accountId=? AND folder=? AND uidValidity=? AND uid=? AND bodyFetched<>0",
+            args).use { if (it.moveToFirst()) it.getLong(0) else return false }
+        // Reading the newest body again does not need another SQLite write.
+        if (rowOrder == next - 1L) return true
+        return db.update("messages", ContentValues().apply { put("bodyAccessOrder", next) },
+            "accountId=? AND folder=? AND uidValidity=? AND uid=? AND bodyFetched<>0", args) == 1
     }
 
     private fun syncMailboxRow(db: SQLiteDatabase, accountId: String, folder: String, uidValidity: Long) {
@@ -1055,6 +1091,7 @@ class MailDb internal constructor(context: Context) :
         db.beginTransaction()
         try {
             val args = arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
+            cv.put("bodyAccessOrder", nextBodyAccessOrder(db))
             val saved = db.update("messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?", args) > 0
             if (saved) {
                 val keep = db.rawQuery("SELECT rowid FROM messages WHERE accountId=? AND folder=? AND uid=? AND uidValidity=?", args)
@@ -1291,9 +1328,29 @@ class MailDb internal constructor(context: Context) :
 
     /** Exact narrow preview query for the newest pending notice; no cached body is read. */
     internal fun notificationLocallySeen(accountId: String, validity: Long, uid: Long): Boolean =
-        pendingSeen(readableDatabase, accountId, "INBOX", validity, uid)?.seen == true ||
-            readableDatabase.rawQuery("SELECT 1 FROM messages WHERE accountId=? AND folder='INBOX' AND uidValidity=? AND uid=? AND seen=1",
-                arrayOf(accountId, validity.toString(), uid.toString())).use { it.moveToFirst() }
+        uid in notificationLocallySeenUids(accountId, validity, listOf(uid))
+
+    /** Bounded narrow queries avoid per-UID cursor churn under the notification lock.
+     * A pending flag remains authoritative even when metadata was evicted. */
+    internal fun notificationLocallySeenUids(accountId: String, validity: Long,
+                                             uids: Collection<Long>): Set<Long> {
+        if (uids.isEmpty()) return emptySet()
+        val seen = mutableSetOf<Long>()
+        val db = readableDatabase
+        // Both halves share one SQLite snapshot; 400 UIDs fit even the older 999-bind limit.
+        for (chunk in uids.distinct().chunked(400)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = (listOf(accountId, validity.toString()) + chunk.map { it.toString() }).toTypedArray()
+            db.rawQuery("SELECT uid FROM pending_seen WHERE accountId=? AND folder='INBOX' AND generation=? AND seen=1 AND uid IN ($placeholders) " +
+                "UNION SELECT m.uid FROM messages m WHERE m.accountId=? AND m.folder='INBOX' AND m.uidValidity=? AND m.seen=1 " +
+                "AND m.uid IN ($placeholders) AND NOT EXISTS (SELECT 1 FROM pending_seen p WHERE p.accountId=m.accountId " +
+                "AND p.folder=m.folder AND p.generation=m.uidValidity AND p.uid=m.uid AND p.seen=0)",
+                args + args).use { cursor ->
+                while (cursor.moveToNext()) seen.add(cursor.getLong(0))
+            }
+        }
+        return seen
+    }
 
     internal fun notificationPreview(accountId: String, validity: Long, uid: Long): Pair<String, String>? =
         readableDatabase.query("messages", arrayOf("substr(fromName,1,${MailboxLimits.NAME}) AS fromName",
@@ -1352,26 +1409,34 @@ class MailDb internal constructor(context: Context) :
         db.rawQuery("SELECT 1 FROM pending_seen WHERE accountId=? AND folder='INBOX' AND generation=? LIMIT 1",
             arrayOf(accountId, generation.toString())).use { it.moveToFirst() }
 
+    /** Exact effective local flag after the transaction. An implicit open
+     * may be accepted as a no-op because an explicit unread already owns it. */
+    internal data class SeenAdmission(val seen: Boolean, val changed: Boolean)
+
+    /** Compatibility for callers/tests that only need the acceptance verdict. */
+    internal fun queueSeen(accountId: String, folder: String, generation: Long, uid: Long,
+                           mailboxRevision: String, seen: Boolean, explicit: Boolean): Boolean =
+        queueSeenResult(accountId, folder, generation, uid, mailboxRevision, seen, explicit) != null
+
     /** Atomic local flag, durable provider intent, and immediate count delta. No I/O to mail server here. */
     @Synchronized
-    internal fun queueSeen(accountId: String, folder: String, generation: Long, uid: Long,
-                           mailboxRevision: String, seen: Boolean, explicit: Boolean): Boolean {
+    internal fun queueSeenResult(accountId: String, folder: String, generation: Long, uid: Long,
+                                 mailboxRevision: String, seen: Boolean, explicit: Boolean): SeenAdmission? {
         requireRefreshWorker()
         val db = writableDatabase
         if (accountRemoved(accountId) || route(db, accountId) != mailboxRevision ||
             generation !in 1..UidPaging.MAX_UID || uid !in 1..UidPaging.MAX_UID ||
-            mailboxUidValidity(accountId, folder) != generation) return false
-        var changed = false
-        val accepted = refreshTransaction { tx ->
+            mailboxUidValidity(accountId, folder) != generation) return null
+        val accepted: SeenAdmission? = refreshTransaction { tx ->
             val old = tx.rawQuery("SELECT seen,dateMillis FROM messages WHERE accountId=? AND folder=? AND uidValidity=? AND uid=?",
                 seenKey(accountId, folder, generation, uid)).use { c ->
                 if (c.moveToFirst()) (c.getInt(0) != 0) to c.getLong(1) else null
-            } ?: return@refreshTransaction false
+            } ?: return@refreshTransaction null
             val pending = pendingSeen(tx, accountId, folder, generation, uid)
             // An automatic open may not supersede a deliberate unread already queued.
-            if (!explicit && (old.first || pending != null)) return@refreshTransaction true
-            if (pending?.seen == seen) return@refreshTransaction true
-            if (pending == null && old.first == seen && !explicit) return@refreshTransaction true
+            if (!explicit && (old.first || pending != null)) return@refreshTransaction SeenAdmission(old.first, false)
+            if (pending?.seen == seen) return@refreshTransaction SeenAdmission(old.first, false)
+            if (pending == null && old.first == seen && !explicit) return@refreshTransaction SeenAdmission(old.first, false)
             val cv = ContentValues().apply {
                 put("accountId", accountId); put("folder", folder); put("generation", generation); put("uid", uid)
                 put("mailboxRevision", mailboxRevision); put("seen", if (seen) 1 else 0)
@@ -1384,10 +1449,9 @@ class MailDb internal constructor(context: Context) :
                 if (folder == "INBOX") adjustUnreadDelta(tx, accountId, generation, old.second, seen)
             }
             dirtyUnreadInTransaction(tx, accountId)
-            changed = true
-            true
+            SeenAdmission(seen, true)
         }
-        if (changed) {
+        if (accepted?.changed == true) {
             fenceConfirmedMutation(accountId, folder, generation)
             unreadSummaryEvents.tryEmit(accountId)
             metadataCacheEvents.tryEmit(accountId to folder)

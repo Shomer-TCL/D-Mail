@@ -75,6 +75,38 @@ class ReaderSeenCoordinatorTest {
         }
     }
 
+    @Test fun implicitReadNoOpPublishesActualUnreadAndCannotSwallowDeliberateRead() {
+        runBlocking {
+            val process = CoroutineScope(coroutineContext + SupervisorJob())
+            try {
+                val lane = ReaderSeenCoordinator<Key>(process)
+                val release = CompletableDeferred<Unit>()
+                val started = CompletableDeferred<Unit>()
+                val completed = CompletableDeferred<Unit>()
+                val committed = mutableListOf<Boolean>()
+                val writes = mutableListOf<Boolean>()
+                val writer: suspend (Key, ReaderSeenQueue.Change) -> ReaderSeenCoordinator.Outcome = { _, edit ->
+                    writes += edit.explicit
+                    if (!edit.explicit) {
+                        started.complete(Unit)
+                        release.await()
+                        ReaderSeenCoordinator.Outcome(true, effectiveSeen = false)
+                    } else ReaderSeenCoordinator.Outcome(true, effectiveSeen = true)
+                }
+                lane.offer(key, ReaderSeenQueue.Change(true, false, onCommitted = { committed += it }), writer)
+                withTimeout(1000) { started.await() }
+                lane.offer(key, ReaderSeenQueue.Change(true, true, onCommitted = {
+                    committed += it
+                    completed.complete(Unit)
+                }), writer)
+                release.complete(Unit)
+                withTimeout(1000) { completed.await() }
+                assertEquals(listOf(false, true), writes)
+                assertEquals(listOf(false, true), committed)
+            } finally { process.cancel() }
+        }
+    }
+
     @Test fun automaticWorkNotYetStartedIsDroppedAfterReaderLeaves() {
         runBlocking {
             val process = CoroutineScope(coroutineContext + SupervisorJob())

@@ -6,7 +6,8 @@ internal class ReaderSeenQueue<K> {
         val seen: Boolean,
         val explicit: Boolean,
         val allowImplicit: () -> Boolean = ALWAYS,
-        val onFailure: (Throwable) -> Unit = IGNORE
+        val onFailure: (Throwable) -> Unit = IGNORE,
+        val onCommitted: (Boolean) -> Unit = IGNORE_COMMIT
     )
 
     private companion object {

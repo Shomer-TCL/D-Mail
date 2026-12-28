@@ -44,6 +44,20 @@ class DurableUnreadSummaryTest {
         assertTrue(db.commitUnreadSummary(checkNotNull(db.beginUnreadSummary(s)), desired, at, validity))
     }
 
+    @Test fun notificationSeenBatchHonorsExactGenerationAndExplicitUnread() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            seed(db, 3)
+            assertTrue(db.queueSeen(id, "INBOX", 7, 1, "route-1", true, false))
+            assertTrue(db.queueSeen(id, "INBOX", 7, 2, "route-1", true, false))
+            assertTrue(db.queueSeen(id, "INBOX", 7, 2, "route-1", false, true))
+            assertEquals(setOf(1L), db.notificationLocallySeenUids(id, 7, (1L..805L).toList()))
+            assertEquals(emptySet<Long>(), db.notificationLocallySeenUids(id, 8, listOf(1L)))
+            assertEquals(emptySet<Long>(), db.notificationLocallySeenUids("other", 7, listOf(1L)))
+            assertEquals(emptySet<Long>(), db.notificationLocallySeenUids(id, 7, emptyList()))
+        }
+    }
+
     @Test fun optimisticReadImmediatelyAdjustsVerifiedTotalAndSurvivesRestartAndStalePage() = worker {
         MailDb(ctx).use { db ->
             assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
@@ -104,6 +118,49 @@ class DurableUnreadSummaryTest {
             assertTrue(db.seenIntents().isEmpty())
             assertFalse(db.queueSeen(id, "INBOX", 7, 1, "route-1", true, true))
             assertFalse(db.ownsSeenIntent(unread))
+        }
+    }
+
+    @Test fun typedReadCommitReportsActualFlagWhenExplicitUnreadOwnsIt() = worker {
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            seed(db, 1)
+            count(db, 10)
+            assertEquals(MailDb.SeenAdmission(true, true),
+                db.queueSeenResult(id, "INBOX", 7, 1, "route-1", true, false))
+            assertEquals(9, db.readUnreadSummary(scope).displayCount)
+            assertEquals(MailDb.SeenAdmission(false, true),
+                db.queueSeenResult(id, "INBOX", 7, 1, "route-1", false, true))
+            val pending = db.seenIntents().single()
+            assertEquals(MailDb.SeenAdmission(false, false),
+                db.queueSeenResult(id, "INBOX", 7, 1, "route-1", true, false))
+            assertEquals(pending, db.seenIntents().single())
+            assertEquals(10, db.readUnreadSummary(scope).displayCount)
+            assertNull(db.queueSeenResult(id, "INBOX", 8, 1, "route-1", true, true))
+            assertNull(db.queueSeenResult(id, "INBOX", 7, 1, "stale-route", true, true))
+        }
+    }
+
+    @Test fun aRecentlyReadOldBodySurvivesPrefetchEvictionAndHelperRestart() = worker {
+        val cap = MailDb.MAX_CACHE_BODIES
+        MailDb(ctx).use { db ->
+            assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            seed(db, cap + 1)
+            for (uid in 1L..cap.toLong())
+                assertTrue(db.saveBody(id, "INBOX", uid, "Synthetic body $uid", null, 0, "[]", 7))
+            assertFalse(db.touchReaderBody(id, "INBOX", 8, 1, "route-1"))
+            assertFalse(db.touchReaderBody(id, "INBOX", 7, 1, "stale-route"))
+            assertTrue(db.touchReaderBody(id, "INBOX", 7, 1, "route-1"))
+            assertTrue(db.touchReaderBody(id, "INBOX", 7, 1, "route-1"))
+        }
+        MailDb(ctx).use { db ->
+            assertTrue(db.saveBody(id, "INBOX", cap + 1L, "New prefetched body", null, 0, "[]", 7))
+            assertEquals("Synthetic body 1", db.message(id, "INBOX", 1, 7)?.bodyPlain)
+            assertFalse(db.message(id, "INBOX", 2, 7)!!.bodyFetched)
+            assertEquals(cap, (1L..cap + 1L).count { db.message(id, "INBOX", it, 7)?.bodyFetched == true })
+            assertEquals(cap + 1, db.listRows(id, "INBOX").size)
+            // Merely looking at a reader body did not mark it seen.
+            assertFalse(db.message(id, "INBOX", 1, 7)!!.seen)
         }
     }
 

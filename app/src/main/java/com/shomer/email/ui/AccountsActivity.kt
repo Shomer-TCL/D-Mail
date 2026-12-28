@@ -110,6 +110,7 @@ class AccountsActivity : SoftKeyActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.shomer.email.mail.AutoRefreshScheduler.clearFolder()
         findViewById<View>(R.id.accountTouchBar).visibility =
             if (com.shomer.email.input.SoftKeys.resolve(this) != null) View.GONE else View.VISIBLE
         reload()

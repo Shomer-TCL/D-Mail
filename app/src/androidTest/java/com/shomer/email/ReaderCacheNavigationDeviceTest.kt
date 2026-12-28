@@ -39,7 +39,7 @@ class ReaderCacheNavigationDeviceTest {
         assertTrue(db.observeMailbox(id, folder, validity, 100L))
         for (uid in 1L..3L) {
             db.upsertEnvelope(id, folder, ImapService.Envelope(uid, "Sender $uid", "sender@example.test",
-                "Cache subject $uid", 1_700_000_000_000L, true, false, false,
+                "Cache subject $uid", 1_700_000_000_000L, uid == 2L, false, false,
                 uidValidity = validity, mailboxObservation = 100L, listUnsubscribe = ""))
             if (uid != 2L) db.saveBody(id, folder, uid,
                 "Exact cached body number $uid\n" + "Synthetic reading line\n".repeat(16),
@@ -87,6 +87,14 @@ class ReaderCacheNavigationDeviceTest {
                 fail("Wrong cached body for UID $uid")
             }
             awaitBody(1L)
+            // The reader is still visible, with no Back/result callback and
+            // no working IMAP endpoint. The local seen/count must already be
+            // durable; a slow/offline server does not delay the local commit.
+            waitFor("the first exact local read while still in the reader") {
+                db.message(id, folder, 1L, validity)?.seen == true && db.unreadCount(id, folder) == 1
+            }
+            assertTrue(ready())
+            assertFalse(db.message(id, folder, 3L, validity)!!.seen)
             // Visit an uncached middle row and immediately leave. The next exact
             // cached visit must not wait for or be repainted by that body's lane.
             inst.runOnMainSync {
@@ -95,6 +103,10 @@ class ReaderCacheNavigationDeviceTest {
                 next.performClick()
             }
             awaitBody(3L)
+            waitFor("the second local read before leaving the reader") {
+                db.message(id, folder, 3L, validity)?.seen == true && db.unreadCount(id, folder) == 0
+            }
+            assertTrue(ready())
             assertEquals(0, count("Exact cached body number 1"))
             inst.runOnMainSync {
                 val previous = activity.findViewById<android.view.View>(R.id.prevButton)

@@ -22,7 +22,7 @@ internal object SeenSync {
     internal fun <T> serializeServerMutation(block: () -> T): T = synchronized(drainLock, block)
 
     fun kick(context: Context) {
-        WorkManager.getInstance(context).enqueueUniqueWork("dmail-seen-sync", ExistingWorkPolicy.KEEP,
+        WorkManager.getInstance(context).enqueueUniqueWork("dmail-seen-sync", ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<SeenSyncWorker>().setConstraints(online)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
     }

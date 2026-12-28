@@ -686,6 +686,13 @@ class ImapService(
     fun fetchMessage(uid: Long, markSeen: Boolean): FullMessage? =
         withObservedFolder(readWrite = markSeen, uidTarget = true) { folder, stamp ->
             val m = folder.getMessageByUID(uid) ?: return@withObservedFolder null
+            // Fetch the exact envelope, UID, flag, MIME structure and required
+            // headers in one metadata-only request instead of allowing
+            // toEnvelope and the text extractor to trigger repeated lazy fetches.
+            // The profile never includes body bytes; the same bounded PEEK
+            // text extraction below still owns all actual body access.
+            folder.fetch(arrayOf(m), envelopeProfile())
+            if (folder.getUID(m) != uid) throw MailboxChanged()
             val body = BodyExtractor.extractRemote(m)
             val envelope = toEnvelope(folder, m, stamp)
             if (markSeen) {
@@ -722,9 +729,13 @@ class ImapService(
                 if (!shouldContinue()) break
                 val full = try {
                     val m = folder.getMessageByUID(uid) ?: continue
+                    folder.fetch(arrayOf(m), envelopeProfile())
+                    if (folder.getUID(m) != uid) throw MailboxChanged()
+                    if (!shouldContinue()) break
                     val body = BodyExtractor.extractRemote(m)
                     FullMessage(toEnvelope(folder, m, stamp), body).takeIf { it.envelope.uid == uid }
                 } catch (_: javax.mail.MessageRemovedException) { null }
+                catch (_: BodyExtractor.LimitExceeded) { null } // one oversized message must not starve its neighbors
                 if (full != null && shouldContinue()) onBody(full)
             }
         }

@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.appcompat.app.AppCompatDelegate
 import com.shomer.email.notify.Notifier
 import com.shomer.email.notify.MailIdleService
+import com.shomer.email.mail.AutoRefreshScheduler
 
 class DMailApp : Application() {
     override fun onCreate() {
@@ -13,13 +14,17 @@ class DMailApp : Application() {
         com.shomer.email.ui.TclMenuBar.install(this)
         AppCompatDelegate.setDefaultNightMode(Settings.nightMode(this))
         Notifier.init(this)
+        AutoRefreshScheduler.configure(this)
         // A visible app reopening can restore opt-in push after a process death and
         // enqueue a stale check. Application creation by a worker does not start push.
         registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             private var started = 0
             private var entered = false
             override fun onActivityStarted(activity: Activity) {
-                if (started++ == 0) entered = true
+                if (started++ == 0) {
+                    entered = true
+                    AutoRefreshScheduler.foreground(this@DMailApp)
+                }
             }
             override fun onActivityResumed(activity: Activity) {
                 // LauncherActivity can finish before the asynchronous account check. A
@@ -30,7 +35,10 @@ class DMailApp : Application() {
                     Notifier.applyDeliverySettings(activity, fromVisibleUi = true)
                 }
             }
-            override fun onActivityStopped(activity: Activity) { started = (started - 1).coerceAtLeast(0) }
+            override fun onActivityStopped(activity: Activity) {
+                started = (started - 1).coerceAtLeast(0)
+                if (started == 0) AutoRefreshScheduler.background(this@DMailApp)
+            }
             override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
             override fun onActivityPaused(activity: Activity) = Unit
             override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit

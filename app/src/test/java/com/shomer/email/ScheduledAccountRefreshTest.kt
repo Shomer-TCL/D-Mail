@@ -1,0 +1,73 @@
+package com.shomer.email
+
+import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.MailAccount
+import com.shomer.email.security.AccountStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Real engine/SQLite transport admission; fixture clock advances without sleeping
+ * or resetting the screen timer. No credentials or IMAP operations leave the process. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30], application = TestDMailApp::class)
+class ScheduledAccountRefreshTest {
+    private val ctx get() = RuntimeEnvironment.getApplication()
+    private fun account(id: String) = MailAccount(id, id, "$id@example.test", "unused",
+        "127.0.0.1", 993, true, "127.0.0.1", 465, true)
+
+    @Test fun allAccountsRefreshAtTheirOwnDeadlineWhileOneIsSlowAndRepeatedTicksDeduplicate() = runBlocking(Dispatchers.IO) {
+        val accounts = listOf("scheduled-a", "scheduled-b", "scheduled-c").map(::account)
+        accounts.forEach { AccountStore.save(ctx, it) }
+        Settings.setUnreadCountDays(ctx, 0)
+        val block = AtomicBoolean(false)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fast = CountDownLatch(2)
+        val counts = ConcurrentHashMap<String, Int>()
+        AccountSyncUiFixture(ctx, unreadHandler = { a, _, _ ->
+            val call = counts.merge(a.id, 1) { old, increment -> old + increment }!!
+            if (block.get() && a.id == accounts.first().id) {
+                entered.countDown()
+                check(release.await(15, TimeUnit.SECONDS))
+            } else if (block.get()) fast.countDown()
+            ImapService.InboxUnreadTotal(call, 7L)
+        }).use { fixture ->
+            try {
+                val engine = fixture.engine
+                assertTrue(engine.scheduledAccounts(60_000L, wait = true))
+                assertEquals(accounts.map { it.id }.toSet(), counts.keys)
+                assertEquals(setOf(1), counts.values.toSet())
+                assertEquals(setOf(1), engine.cachedAccounts()!!.rows.map { it.count }.toSet())
+                fixture.wall.addAndGet(59_999)
+                fixture.elapsed.addAndGet(59_999)
+                engine.scheduledAccounts(60_000L, wait = true)
+                assertEquals(setOf(1), counts.values.toSet())
+                fixture.wall.incrementAndGet()
+                fixture.elapsed.incrementAndGet()
+                block.set(true)
+                val sweep = async { engine.scheduledAccounts(60_000L, wait = true) }
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                assertTrue("other accounts must finish while first is blocked", fast.await(5, TimeUnit.SECONDS))
+                repeat(3) { engine.scheduledAccounts(60_000L) }
+                assertEquals(setOf(2), counts.values.toSet())
+                release.countDown()
+                assertTrue(withTimeout(5_000L) { sweep.await() })
+                assertEquals(setOf(2), engine.cachedAccounts()!!.rows.map { it.count }.toSet())
+                engine.scheduledAccounts(60_000L, wait = true)
+                assertEquals(setOf(2), counts.values.toSet())
+            } finally { release.countDown() }
+        }
+    }
+}

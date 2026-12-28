@@ -108,6 +108,7 @@
     <string name="settings_title">Settings</string>
     <string name="settings_page_size">Emails to load per page</string>
     <string name="settings_auto_refresh">Auto refresh</string>
+    <string name="settings_refresh_schedule_hint">Refreshes all accounts while using D-Mail. In the background, Android may delay checks; intervals are at least 15 minutes.</string>
     <string name="settings_links">Links in messages</string>
     <string name="settings_links_show">Show as tappable [link]</string>
     <string name="settings_links_hide">Hide links completely</string>

@@ -36,6 +36,9 @@ import com.shomer.email.R
 import com.shomer.email.Settings
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.AccountRemoval
+import com.shomer.email.security.AccountDirectory
+import android.os.SystemClock
 import com.shomer.email.ui.MessageListActivity
 import java.util.concurrent.TimeUnit
 
@@ -90,6 +93,28 @@ object Notifier {
 
     private val deliveryExecutor = Executors.newSingleThreadExecutor()
     private val deliveryMain = Handler(Looper.getMainLooper())
+    private val recentDueAdmissions = mutableMapOf<String, Long>()
+
+    /** Foreground cadence is independent of which screen is open. A transition
+     * to background also requests due work; WorkManager remains durable fallback. */
+    internal fun enqueueDueChecks(context: Context) {
+        if (Settings.notifyMode(context) == "off" || !canPost(context)) return
+        val now = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        val interval = Settings.notifyPollMinutes(context) * 60_000L
+        val accounts = (AccountDirectory.get(context).current()?.entries?.map { it.account }
+            ?: AccountStore.list(context)).filter { Settings.accountNotifiable(context, it.id) }
+        synchronized(recentDueAdmissions) {
+            recentDueAdmissions.keys.retainAll(accounts.map { it.id }.toSet())
+            for (account in accounts) {
+                if (!MailIdlePolicy.stale(MailCheckStatus.read(context, account.id).lastSuccess, now, interval)) continue
+                val last = recentDueAdmissions[account.id]
+                if (last != null && elapsed >= last && elapsed - last < 60_000L) continue
+                enqueueAccountCheck(context, account.id)
+                recentDueAdmissions[account.id] = elapsed
+            }
+        }
+    }
 
     /**
      * Only an actual visible activity may start the optional foreground service. Application
@@ -204,8 +229,11 @@ object Notifier {
         val generationChanged = prior?.validity != batch.uidValidity
         val old = pending(context, id)?.takeIf { !generationChanged && it.validity == batch.uidValidity }
             ?: PendingMailNotice.empty(batch.uidValidity)
-        val newUids = if (generationChanged) emptyList() else batch.unreadUids
-            .filter { it > prior!!.through && it <= batch.through && it > shownThrough(context, id, batch.uidValidity) }
+        val shown = shownThrough(context, id, batch.uidValidity)
+        val candidates = if (generationChanged) emptyList() else batch.unreadUids
+            .filter { it > prior!!.through && it <= batch.through && it > shown }
+        val locallySeen = MailDb.get(context).notificationLocallySeenUids(id, batch.uidValidity, candidates)
+        val newUids = candidates.filterNot { it in locallySeen }
         val next = old.add(newUids)
         val outcome = when {
             generationChanged -> MailCheckStatus.Outcome.READY
@@ -352,49 +380,56 @@ object Notifier {
         return if (prefs.getLong("inboxShownValidity_$id", 0) == validity) prefs.getLong("inboxShown_$id", 0) else 0
     }
 
-    /**
-     * The account's INBOX list is on the screen, however it was opened. Everything announced so far is
-     * acknowledged and its notification (and with it the launcher's dot) goes away. Unread flags stay as
-     * they are. Returns true when there was something announced, which the list may not have fetched yet.
-     */
+    /** Render receipt identifies only the exact generation and UID that was
+     * on screen; it cannot acknowledge a newer arrival cached afterwards.
+     * Pending ordinal coverage is bounded by the retained preview UID suffix. */
     internal data class UncoveredNotice(val validity: Long, val newestUid: Long?)
     private data class InboxShownResult(val announced: Boolean, val uncovered: UncoveredNotice?)
 
-    internal fun inboxShown(context: Context, id: String): Boolean = inboxShownResult(context, id).announced
+    internal fun inboxShown(context: Context, id: String, validity: Long, newestUid: Long): Boolean =
+        inboxShownResult(context, id, validity, newestUid).announced
 
-    private fun inboxShownResult(context: Context, id: String): InboxShownResult = synchronized(lock) {
-        AccountStore.get(context, id) ?: return InboxShownResult(false, null)
+    private fun inboxShownResult(context: Context, id: String, validity: Long,
+                                 newestUid: Long): InboxShownResult = synchronized(lock) {
+        val account = AccountStore.get(context, id) ?: return InboxShownResult(false, null)
         val db = MailDb.get(context)
-        val validity = db.mailboxUidValidity(id, "INBOX")
-        val newest = if (validity > 0) db.newestUid(id, "INBOX", validity) else 0L
+        val old = pending(context, id)
+        val uncovered = old?.takeIf { it.count > 0 }?.let { UncoveredNotice(it.validity, it.previews.lastOrNull()) }
+        if (validity <= 0L || db.mailboxUidValidity(id, "INBOX") != validity)
+            return InboxShownResult(false, uncovered)
         val edit = MailCheckStatus.state(context).edit()
         var changed = false
-        if (newest > shownThrough(context, id, validity)) {
-            edit.putLong("inboxShownValidity_$id", validity).putLong("inboxShown_$id", newest)
+        if (newestUid > shownThrough(context, id, validity)) {
+            edit.putLong("inboxShownValidity_$id", validity).putLong("inboxShown_$id", newestUid)
             changed = true
         }
-        val old = pending(context, id)
-        val announced = old != null && old.count > 0
-        // deliveredThrough is an arrival ordinal, NOT an IMAP UID.
-        val uncovered = old?.takeIf { announced }?.let {
-            val newestAnnounced = it.previews.lastOrNull()
-            if (it.validity != validity || newestAnnounced == null || newestAnnounced > newest)
-                UncoveredNotice(it.validity, newestAnnounced) else null
-        }
-        if (old != null && announced) {
-            edit.putString(pendingKey(id), old.acknowledge(old.epoch, old.deliveredThrough).encode())
+        val next = old?.takeIf { it.validity == validity }?.acknowledgeRendered(newestUid) ?: old
+        val announced = old != next
+        if (announced && next != null) {
+            edit.putString(pendingKey(id), next.encode())
             changed = true
         }
-        if (changed && !edit.commit()) return InboxShownResult(false, null)
-        verifiedHeaders.remove(id)
-        cancelSurface(context, id)
-        InboxShownResult(announced, uncovered)
+        if (changed && !edit.commit()) return InboxShownResult(false, uncovered)
+        if (announced && next != null) {
+            replaceHeaders(id, verifiedHeaders[id].orEmpty().filterKeys { it in next.previews })
+            if (next.count == 0L) cancelSurface(context, id)
+            else render(context, account, next, alert = false)
+        }
+        InboxShownResult(announced, next?.takeIf { it.count > 0 }?.let {
+            UncoveredNotice(it.validity, it.previews.lastOrNull())
+        })
     }
 
-    /** Same queue as [init] and acknowledgement; report only the exact uncovered signal. */
-    internal fun inboxShownAsync(context: Context, id: String, done: (UncoveredNotice?) -> Unit) {
+    internal fun inboxShownAsync(context: Context, entry: AccountDirectory.Entry, validity: Long,
+                                 newestUid: Long, done: (UncoveredNotice?) -> Unit) {
         val ctx = context.applicationContext
-        acknowledgements.execute { done(runCatching { inboxShownResult(ctx, id).uncovered }.getOrNull()) }
+        acknowledgements.execute {
+            done(runCatching {
+                AccountRemoval.withCurrentVersionedAccount(ctx, entry) {
+                    inboxShownResult(ctx, entry.account.id, validity, newestUid).uncovered
+                }
+            }.getOrNull())
+        }
     }
 
     internal fun acknowledge(context: Context, id: String, epoch: String, through: Long) = synchronized(lock) {

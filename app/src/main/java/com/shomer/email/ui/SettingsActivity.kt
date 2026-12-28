@@ -227,7 +227,13 @@ class SettingsActivity : SoftKeyActivity() {
                 }
             },
             refreshMinutes.indexOf(Settings.autoRefreshMinutes(this)).coerceAtLeast(0)
-        ) { Settings.setAutoRefreshMinutes(this, refreshMinutes[it]) }
+        ) {
+            val minutes = refreshMinutes[it]
+            if (minutes != Settings.autoRefreshMinutes(this)) {
+                Settings.setAutoRefreshMinutes(this, minutes)
+                com.shomer.email.mail.AutoRefreshScheduler.configure(this)
+            }
+        }
 
         bindSpinner(
             R.id.linksSpinner,

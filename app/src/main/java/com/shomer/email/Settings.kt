@@ -19,9 +19,15 @@ object Settings {
         p(ctx).edit().putInt("unreadCountDays", days).apply()
     }
 
-    /** In-app auto refresh interval in minutes; 0 = off. */
-    fun autoRefreshMinutes(ctx: Context): Int = p(ctx).getInt("autoRefreshMin", 0)
-    fun setAutoRefreshMinutes(ctx: Context, v: Int) = p(ctx).edit().putInt("autoRefreshMin", v).apply()
+    /** 0 = off, -1 = on open, positive = all-account foreground cadence and
+     * best-effort durable background refresh (Android's minimum is 15 min). */
+    private val autoRefreshChoices = setOf(0, -1, 1, 5, 15, 30, 60, 1440)
+    fun autoRefreshMinutes(ctx: Context): Int = runCatching { p(ctx).getInt("autoRefreshMin", 0) }
+        .getOrDefault(0).takeIf { it in autoRefreshChoices } ?: 0
+    fun setAutoRefreshMinutes(ctx: Context, v: Int) {
+        require(v in autoRefreshChoices)
+        p(ctx).edit().putInt("autoRefreshMin", v).apply()
+    }
 
     /** true = show links as tappable [link]; false = strip links entirely. */
     fun showLinks(ctx: Context): Boolean = p(ctx).getBoolean("showLinks", true)

@@ -29,6 +29,7 @@ GROUPS = {
         "OneCopyDeviceTest#aMailBeingWrittenIsKeptWhicheverWayIsUsed",
         "OneCopyDeviceTest#seeingTheInboxTakesTheNotificationAwayAndLaterMailNotifiesAgain",
         "OneCopyDeviceTest#switchingAccountsDoesNotStackInboxes",
+        "OneCopyDeviceTest#scheduledAccountsUpdateWhileReadingAndAfterLeavingWithoutLosingOtherNotice",
     ),
     "keys-main": ("SoftKeySidesDeviceTest#mainActionIsOnTheRightSoftKey",),
     "keys-controls": (

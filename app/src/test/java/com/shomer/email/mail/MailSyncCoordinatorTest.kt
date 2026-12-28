@@ -143,6 +143,46 @@ class MailSyncCoordinatorTest {
         }
     }
 
+    @Test fun agedBackgroundAccountCannotStarveBehindRepeatedManualWork() = runBlocking {
+        withTimeout(8_000L) {
+            val clock = AtomicLong(1L)
+            val lane = MailSyncCoordinator(Dispatchers.Default, maxAccounts = 1, clockNanos = clock::get)
+            try {
+                lane.replaceRoster(1, listOf(a, b, c))
+                val op = lane.operation<Int>(Kind.HEAD)
+                val started = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val agedStarted = CompletableDeferred<Unit>()
+                val agedRelease = CompletableDeferred<Unit>()
+                val manualStarted = CompletableDeferred<Unit>()
+                val first = async(start = CoroutineStart.UNDISPATCHED) {
+                    lane.submit(op, head(a, timeout = 300_000L)) {
+                        started.complete(Unit); release.await(); 1
+                    }
+                }
+                started.await()
+                val aged = async(start = CoroutineStart.UNDISPATCHED) {
+                    lane.submit(op, head(b, priority = Priority.BACKGROUND, timeout = 300_000L)) {
+                        agedStarted.complete(Unit); agedRelease.await(); 2
+                    }
+                }
+                clock.addAndGet(61_000_000_000L)
+                val manual = async(start = CoroutineStart.UNDISPATCHED) {
+                    lane.submit(op, head(c, priority = Priority.MANUAL, timeout = 300_000L)) {
+                        manualStarted.complete(Unit); 3
+                    }
+                }
+                release.complete(Unit)
+                assertEquals(1, successful(first.await()))
+                agedStarted.await()
+                assertFalse(manualStarted.isCompleted)
+                agedRelease.complete(Unit)
+                assertEquals(2, successful(aged.await()))
+                assertEquals(3, successful(manual.await()))
+            } finally { lane.shutdown() }
+        }
+    }
+
     @Test fun queuedScopeCancellationDropsOnlyObsoleteWaitersAndExactParametersMatter() = runBlocking {
         withTimeout(8_000L) {
             val lane = MailSyncCoordinator(Dispatchers.Default, maxAccounts = 1)

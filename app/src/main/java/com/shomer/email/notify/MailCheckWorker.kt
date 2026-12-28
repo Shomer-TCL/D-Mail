@@ -34,7 +34,14 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
         val ctx = applicationContext
         val id = inputData.getString(ACCOUNT_ID) ?: return Result.success()
         val engine = MailSyncEngine.get(ctx)
-        val entry = runBlocking { engine.prepareEntry(id) } ?: return Result.success()
+        val entry = try { runBlocking { engine.prepareEntry(id) } }
+        catch (_: Exception) {
+            val stillEligible = Settings.accountNotifiable(ctx, id) && Notifier.canPost(ctx) && !isStopped
+            val exists = runCatching { AccountStore.get(ctx, id) != null }.getOrNull()
+            if (stillEligible && exists == true)
+                MailCheckStatus.failed(ctx, id, System.currentTimeMillis(), MailCheckStatus.Outcome.LOCAL)
+            return if (stillEligible && exists != false && runAttemptCount < 2) Result.retry() else Result.success()
+        } ?: return Result.success()
         val account = entry.account
         if (!enabled(ctx, account) || !engine.isCurrent(entry)) return Result.success()
         val hint = mailIdleHints.pending(id, SystemClock.elapsedRealtime())
@@ -48,17 +55,20 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
                 }
             }
         } catch (e: Exception) {
-            val outcome = MailCheckStatus.exception(e)
+            val outcome = if (e is StaleNoticeObservation) MailCheckStatus.Outcome.LOCAL else MailCheckStatus.exception(e)
             val eligible = AccountRemoval.withCurrentAccount(ctx, account) {
                 if (!enabled(ctx, account)) return@withCurrentAccount false
                 Notifier.redactAfterCheckFailure(ctx, account)
                 MailCheckStatus.failed(ctx, id, System.currentTimeMillis(), outcome)
                 true
             } == true
-            return if (MailNoticeRetry.shouldRetry(outcome, runAttemptCount, eligible && !isStopped))
+            return if ((e is StaleNoticeObservation && eligible && !isStopped && runAttemptCount < 2) ||
+                MailNoticeRetry.shouldRetry(outcome, runAttemptCount, eligible && !isStopped))
                 Result.retry() else Result.success()
         }
-        if (hasMore && enabled(ctx, account)) Notifier.enqueueAccountCheck(ctx, id, continuation = true)
+        val successor = mailIdleHints.pending(id, SystemClock.elapsedRealtime())
+        if ((hasMore || (successor != null && successor != hint)) && enabled(ctx, account))
+            Notifier.enqueueAccountCheck(ctx, id, continuation = true)
         return Result.success()
     }
 
@@ -84,14 +94,17 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
             if (!observed) {
                 // The foreground may have a newer observation. Retry on the ordinary
                 // cadence without advancing or claiming this check was successful.
-                return@withCurrentVersionedAccount false
+                throw StaleNoticeObservation()
             }
             fun current() = lease.isCurrent() && enabled(ctx, account) && db.mailboxUidValidity(account.id, "INBOX") == batch.uidValidity
             val accepted = Notifier.acceptBatch(ctx, account, ticket, batch, current = ::current)
+            if (!accepted && current()) throw StaleNoticeObservation()
             if (accepted && !batch.hasMore) mailIdleHints.complete(account.id, hint)
             accepted && batch.hasMore
         } == true
     }
+
+    private class StaleNoticeObservation : Exception()
 
     companion object { internal const val ACCOUNT_ID = "accountId" }
 }
