@@ -55,7 +55,9 @@ internal object ReaderQuotes {
     ).flatMap { (field, labels) -> labels.map { it to field } }.toMap()
 
     data class Part<T>(val body: T, val header: String? = null, val uncompacted: Boolean = false)
-    data class Plan<T>(val current: T, val prior: List<Part<T>>)
+    data class Plan<T>(val current: T, val prior: List<Part<T>>,
+                       /** Exact raw UTF-16 starts; only populated by the plaintext parser. */
+                       val plainHistoryStarts: List<Int> = emptyList())
 
     private fun field(value: String): Field? {
         if (value.length > MAX_HEADER_CHARS) return null
@@ -228,6 +230,10 @@ internal object ReaderQuotes {
         val current = lines.subList(0, currentEnd).joinToString("") { it.raw + it.end }
         if (current.isBlank()) return null
 
+        val starts = ArrayList<Int>()
+        val offsets = IntArray(lines.size + 1)
+        for (n in lines.indices) offsets[n + 1] = offsets[n] + lines[n].raw.length + lines[n].end.length
+        var partStart = currentEnd
         val prior = ArrayList<Part<String>>()
         var level = -1
         var header: String? = null
@@ -235,6 +241,7 @@ internal object ReaderQuotes {
         var pendingBlank = StringBuilder()
         fun commit(): Boolean {
             if (body.isBlank() || prior.size >= MAX_PARTS) return false
+            starts.add(offsets[partStart])
             prior.add(Part(body.toString(), header))
             body = StringBuilder()
             pendingBlank = StringBuilder()
@@ -242,7 +249,6 @@ internal object ReaderQuotes {
             return true
         }
 
-        var partStart = boundary
         var partBodyStart = boundary
         fun partial(): Plan<String>? {
             // Only retain a verified leading chain if the entire uncertain
@@ -254,8 +260,9 @@ internal object ReaderQuotes {
                 lines.subList(partBodyStart, lines.size).any { !it.blank && it.depth < level }) return null
             val raw = lines.subList(partStart, lines.size).joinToString("") { it.raw + it.end }
             if (raw.isBlank()) return null
+            starts.add(offsets[partStart])
             prior.add(Part(raw, uncompacted = true))
-            return Plan(current, prior)
+            return Plan(current, prior, starts)
         }
 
         var i = boundary
@@ -277,7 +284,7 @@ internal object ReaderQuotes {
                 if (level >= 0 && line.depth != level && line.depth != level + 1) return partial()
                 if (level < 0 && line.depth != 0) return null
                 if (level >= 0 && (prior.size >= MAX_PARTS - 1 || !commit())) return partial()
-                partStart = i
+                if (level >= 0) partStart = i
                 partBodyStart = found.next
                 level = found.depth
                 header = found.header
@@ -305,7 +312,7 @@ internal object ReaderQuotes {
             i++
         }
         if (!commit() || prior.isEmpty()) return null
-        return Plan(current, prior)
+        return Plan(current, prior, starts)
     }
 
     /** Preview status only; never supplies a partition or mutates a draft. */

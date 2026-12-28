@@ -191,6 +191,28 @@ class ComposerJournalTest {
         second.destroy()
     }
 
+    @Test fun longPrivateShareHandoffKeepsSignatureAndRetiresAfterRecovery() {
+        assumeTrue(FlavorConfig.ATTACHMENTS)
+        val acct = MailAccount("long-share-seed", "", "owner@example.test", "unset",
+            "imap.example.test", 993, true, "smtp.example.test", 465, true)
+        AccountStore.save(ctx, acct)
+        Settings.setSignature(ctx, acct.id, "Long share signature")
+        val source = "Long synthetic share 😀\n".repeat(5000)
+        val seeds = com.shomer.email.ui.ShareTextSeed(ctx)
+        val token = checkNotNull(seeds.stage(acct, source))
+        assertEquals(source, seeds.load(token, acct))
+        assertNull(seeds.load(token, acct.copy(id = "other-account")))
+        val intent = Intent(ctx, ComposeActivity::class.java).setAction(Intent.ACTION_SEND)
+            .putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, acct.id)
+            .putExtra(com.shomer.email.ui.ShareTextSeed.EXTRA, token)
+        val controller = Robolectric.buildActivity(ComposeActivity::class.java, intent).setup().awaitComposer()
+        try {
+            assertEquals(source + "\n\n-- \nLong share signature", controller.get().findViewById<EditText>(R.id.composeBody).text.toString())
+            ComposerJournal(ctx).awaitWrites()
+            awaitComposeCondition("private share seed not retired after durable editor") { seeds.load(token, acct) == null }
+        } finally { controller.pause().stop().destroy(); seeds.retire(token) }
+    }
+
     @Test fun externalShareOnlyPassesExplicitTextAndVerifiedReadGrants() {
         val allowed = Uri.parse("content://example.test/allowed")
         val source = Intent(Intent.ACTION_SEND_MULTIPLE).apply {

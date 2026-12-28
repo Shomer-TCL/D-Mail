@@ -16,6 +16,30 @@ internal object AttachmentCache {
     private val generations = mutableMapOf<String, Long>()
     private val preparedRoots = mutableSetOf<String>()
     private var downloading = 0
+    private val pins = mutableMapOf<String, Int>()
+    private val openUntil = mutableMapOf<String, Long>()
+    private const val OPEN_GRACE_MS = 5 * 60 * 1000L
+
+    internal fun <T> withPinned(file: File, operation: () -> T): T? {
+        val path = file.canonicalPath
+        synchronized(lock) {
+            if (!file.isFile) return null
+            pins[path] = (pins[path] ?: 0) + 1
+        }
+        try { return operation() }
+        finally {
+            synchronized(lock) {
+                val n = (pins[path] ?: 1) - 1
+                if (n <= 0) pins.remove(path) else pins[path] = n
+            }
+        }
+    }
+
+    internal fun protectOpened(file: File) = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        openUntil.entries.removeAll { it.value <= now }
+        openUntil[file.canonicalPath] = now + OPEN_GRACE_MS
+    }
 
     data class Lease internal constructor(val root: File, val key: String, val generation: Long)
 
@@ -38,10 +62,13 @@ internal object AttachmentCache {
         val root = File(cacheDir, "attachments")
         val targets = listOf(File(root, "v3/$key"), File(root, "staging/$key"), File(root, "v2"))
         val complete = targets.map { !it.exists() || it.deleteRecursively() }.all { it }
+        val prefix = File(root, "v3/$key").canonicalPath + File.separator
+        openUntil.keys.removeAll { it.startsWith(prefix) }
         check(complete) { "Could not remove cached attachments" }
     }
 
-    fun ensureScoped(lease: Lease, dest: File, write: (File) -> Boolean): Boolean {
+    fun ensureScoped(lease: Lease, dest: File, maxBytes: Long = MAX_BYTES,
+                     write: (File) -> Boolean): Boolean {
         fun current() = (generations[lease.key] ?: 0L) == lease.generation
         val work = synchronized(lock) {
             if (!current()) return false
@@ -57,7 +84,7 @@ internal object AttachmentCache {
             File.createTempFile(".part-", ".tmp", stage).also { downloading++ }
         }
         return try {
-            if (!write(work) || work.length() > MAX_BYTES) return false
+            if (!write(work) || work.length() > maxBytes) return false
             synchronized(lock) {
                 if (!current() || !work.isFile) return false
                 FileOutputStream(work, true).use { it.fd.sync() }
@@ -65,7 +92,10 @@ internal object AttachmentCache {
                     dest.setLastModified(System.currentTimeMillis())
                     return true
                 }
-                if (!prune(File(lease.root, "v3"), work.length())) return false
+                // A large explicitly opened file may occupy the cache itself;
+                // the transfer was governed by actual available disk space.
+                if (!prune(File(lease.root, "v3"), work.length(), maxOf(MAX_TOTAL_BYTES, work.length())) &&
+                    maxBytes <= MAX_BYTES) return false
                 val dir = dest.parentFile ?: return false
                 if (!dir.isDirectory && !dir.mkdirs()) return false
                 work.renameTo(dest).also { if (it) dest.setLastModified(System.currentTimeMillis()) }
@@ -99,12 +129,14 @@ internal object AttachmentCache {
         }
     }
 
-    internal fun prune(root: File, incoming: Long, limit: Long = MAX_TOTAL_BYTES, maxCount: Int = MAX_FILES): Boolean {
+    internal fun prune(root: File, incoming: Long, limit: Long = MAX_TOTAL_BYTES, maxCount: Int = MAX_FILES): Boolean = synchronized(lock) {
         val files = root.walkBottomUp().filter { it.isFile }.sortedBy { it.lastModified() }.toList()
         var total = files.sumOf { it.length() }
         var count = files.size
         for (file in files) {
-            if (total + incoming <= limit && count < maxCount) break
+            if (incoming <= limit && total <= limit - incoming && count < maxCount) break
+            val path = file.canonicalPath
+            if ((pins[path] ?: 0) > 0 || (openUntil[path] ?: 0) > System.currentTimeMillis()) continue
             val size = file.length()
             if (file.delete()) {
                 count--
@@ -112,7 +144,7 @@ internal object AttachmentCache {
                 file.parentFile?.delete()
             }
         }
-        return incoming <= limit && total + incoming <= limit && count < maxCount
+        incoming <= limit && total <= limit - incoming && count < maxCount
     }
 
     fun identity(account: String, folder: String, validity: Long, uid: Long, part: Int): String {
@@ -152,23 +184,8 @@ internal object AttachmentCache {
         }
     }
 
-    fun copyBounded(input: InputStream, output: OutputStream, maxBytes: Long = MAX_BYTES) {
-        val buffer = ByteArray(16 * 1024)
-        var remaining = maxBytes
-        while (true) {
-            val count = input.read(buffer)
-            if (count == -1) return
-            if (count == 0) {
-                val one = input.read()
-                if (one < 0) return
-                if (remaining == 0L) throw IOException("File is too large")
-                output.write(one)
-                --remaining
-                continue
-            }
-            if (count > remaining) throw IOException("File is too large")
-            output.write(buffer, 0, count)
-            remaining -= count
-        }
+    fun copyBounded(input: InputStream, output: OutputStream, maxBytes: Long = MAX_BYTES,
+                    checkActive: () -> Unit = {}) {
+        FileTransfer.copy(input, output, maxBytes, checkActive)
     }
 }

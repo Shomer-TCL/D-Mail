@@ -25,10 +25,16 @@ text with automatic embedded/external images. The last mode requires explicit
 consent because external images can tell a sender when mail was opened.
 An upgrade never changes an existing reader preference to automatic external
 images. A one-message approval never carries over to the next message.
-Links do not navigate automatically. The reader bounds combined message body size
-and the count, bytes and pixels of loaded images. The WebView receives only
-locally prepared images; its own networking, JavaScript and file/content
-access stay off. The four-edition privacy suite gates future
+Links do not navigate automatically. Long messages open with the available current
+text and the newest three clearly identified prior messages; older history is
+available in sections where retained, without changing the original server mail.
+A partial body or missing parts are explicitly identified. A complete plain-text
+alternative remains readable when formatted content is oversized. Image previews
+stream to temporary storage and are sampled for the display rather than loading
+full-size sources into memory. Larger originals and attachments can be saved
+explicitly subject to available storage; progress and cancellation are available.
+The WebView receives only locally prepared images; its own networking,
+JavaScript and file/content access stay off. The four-edition privacy suite gates future
 CI builds and releases; see [BUILDING.md](BUILDING.md).
 
 ## Features

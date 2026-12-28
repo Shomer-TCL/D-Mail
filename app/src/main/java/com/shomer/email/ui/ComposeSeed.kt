@@ -6,10 +6,71 @@ internal object ComposeSeed {
 
     data class Body(val text: String, val truncated: Boolean)
 
+    /** Keep real editable space in newly prepared replies/forwards. Saved drafts
+     * and already queued MIME never travel through this new-source policy. */
+    const val REPLY_ROOM_BYTES = 32 * 1024
+    const val DEFAULT_OLDER_MESSAGES = 3
+    enum class History { LATEST, MORE, CURRENT_ONLY, NONE }
+    data class Prepared(val split: ReplyQuote.Split, val shortened: Boolean,
+                        val knownOlder: Int = 0, val retainedOlder: Int = 0,
+                        val currentShortened: Boolean = false)
+
+    fun formatForDraft(prefix: String, source: String, quote: Boolean, signature: String,
+                       splitForward: Boolean = false): Pair<ReplyQuote.Split, Boolean>? =
+        prepare(prefix, source, quote, signature, splitForward)?.let { it.split to it.shortened }
+
+    /** Preserve the exact raw current text and complete newest historical blocks.
+     * For a partial source only completely parsed available history can be
+     * shortened. We never make claims about the unseen remainder; the caller
+     * separately discloses the partial source. Ambiguous inline text is unchanged
+     * except for the explicitly disclosed byte-limit fallback. */
+    fun prepare(prefix: String, source: String, quote: Boolean, signature: String,
+                splitForward: Boolean = false, history: History = History.LATEST,
+                completeSource: Boolean = true): Prepared? {
+        val limit = com.shomer.email.mail.PendingTextBudget.MAX_BODY_BYTES -
+            if (quote || splitForward) REPLY_ROOM_BYTES else 0
+        if (history == History.NONE) {
+            if (!quote || splitForward) return null
+            val signed = ReplyQuote.seed("", signature, true, false)
+            if (signed.full.toByteArray(Charsets.UTF_8).size > limit) return null
+            return Prepared(signed, false)
+        }
+        val plan = if (quote || splitForward)
+            ReaderQuotes.plain(source)?.takeIf {
+                it.plainHistoryStarts.size == it.prior.size &&
+                    (completeSource || it.prior.none { part -> part.uncompacted })
+            } else null
+        val starts = plan?.plainHistoryStarts.orEmpty()
+        val known = starts.size
+        fun sourceWith(count: Int) = if (count < known) source.substring(0, starts[count]) else source
+        fun fit(count: Int) = fitSource(prefix, sourceWith(count), quote, signature, splitForward, limit)
+        val want = when (history) {
+            History.LATEST -> minOf(DEFAULT_OLDER_MESSAGES, known)
+            History.CURRENT_ONLY -> 0
+            History.MORE -> known
+            History.NONE -> error("Handled above")
+        }
+        var retained = want
+        var result = fit(retained) ?: return null
+        if (result.second && retained > 0) {
+            // Search only proved raw message boundaries. A whole oldest block
+            // is preferable to clipping the newest author's actual text.
+            var lo = 0
+            var hi = retained - 1
+            while (lo < hi) {
+                val mid = lo + (hi - lo + 1) / 2
+                if (fit(mid)?.second == false) lo = mid else hi = mid - 1
+            }
+            retained = lo
+            result = fit(retained) ?: return null
+        }
+        return Prepared(result.first, retained < known || result.second, known, retained, result.second)
+    }
+
     /** Canonical formatting, bounded by the actual UTF-8 pending body limit,
      * rather than the UTF-16 size of the launch Intent. Never split a codepoint. */
-    fun formatForDraft(prefix: String, source: String, quote: Boolean, signature: String, splitForward: Boolean = false): Pair<ReplyQuote.Split, Boolean>? {
-        val limit = com.shomer.email.mail.PendingTextBudget.MAX_BODY_BYTES
+    private fun fitSource(prefix: String, source: String, quote: Boolean, signature: String,
+                          splitForward: Boolean, limit: Int): Pair<ReplyQuote.Split, Boolean>? {
         if (prefix.length > limit) return null
         val raw = formatBody(prefix, source, quote, limit)
         fun split(text: String): ReplyQuote.Split {

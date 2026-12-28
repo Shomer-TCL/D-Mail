@@ -17,8 +17,10 @@ class ReaderImageBudgetTest {
             assertTrue(w <= 480 && h <= 1024 && w.toLong() * h <= 150_000)
         }
         assertEquals(1, ReaderImages.sampleFor(200, 100, 150_000))
-        assertNull(ReaderImages.sampleFor(8193, 10, 150_000))
-        assertNull(ReaderImages.sampleFor(8192, 8192, 150_000))
+        assertNotNull(ReaderImages.sampleFor(10_000, 1_000, 150_000))
+        assertNotNull(ReaderImages.sampleFor(8_000, 6_000, 150_000))
+        assertNull(ReaderImages.sampleFor(131_073, 10, 150_000))
+        assertNull(ReaderImages.sampleFor(20_000, 20_000, 150_000))
         assertNull(ReaderImages.sampleFor(0, 200, 150_000))
         assertNull(ReaderImages.sampleFor(100, 100, 0))
     }
@@ -77,7 +79,9 @@ class ReaderImageBudgetTest {
             override fun read(): Int = 42
         }
         assertArrayEquals(byteArrayOf(42), ImageSource.read(zeroProgress, 5))
+        // Legacy injected ByteArray limit does not cap disk preview input.
         assertEquals(2 * 1024 * 1024, ImageSource.MAX_BYTES)
+        assertTrue(ImageSource.MAX_PREVIEW_FILE_BYTES > ImageSource.MAX_BYTES)
         assertEquals(1024 * 1024, ReaderImages.MAX_IMAGE_BYTES)
     }
 

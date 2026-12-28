@@ -41,6 +41,48 @@ class AttachmentCacheTest {
             AttachmentCache.copyBounded(actual.inputStream(), ByteArrayOutputStream(), 16L * 1024)
         }
     }
+    @Test fun explicitDiskStreamOverLegacyCacheLimitUsesActualBytesAndChecksCancellation() {
+        val size = 33L * 1024 * 1024
+        var remaining = size
+        val source = object : java.io.InputStream() {
+            override fun read(): Int = if (remaining-- > 0) 7 else -1
+            override fun read(b: ByteArray, offset: Int, length: Int): Int {
+                if (remaining <= 0) return -1
+                val n = minOf(length.toLong(), remaining).toInt()
+                b.fill(7, offset, offset + n)
+                remaining -= n
+                return n
+            }
+        }
+        val file = temp.newFile("actual.bin")
+        var progress = 0L
+        assertEquals(size, file.outputStream().use { FileTransfer.copy(source, it, onProgress = {
+            assertTrue(it > progress)
+            progress = it
+        }) })
+        assertEquals(size, progress)
+        assertEquals(size, file.length())
+        var calls = 0
+        assertThrows(IllegalStateException::class.java) {
+            FileTransfer.copy(ByteArray(64 * 1024).inputStream(), ByteArrayOutputStream(),
+                checkActive = { if (++calls > 2) error("cancel") })
+        }
+        assertThrows(FileTransfer.NoSpace::class.java) {
+            FileTransfer.copy(byteArrayOf(1).inputStream(), ByteArrayOutputStream(),
+                checkSpace = { throw FileTransfer.NoSpace() })
+        }
+    }
+
+    @Test fun pruneDoesNotRemovePinnedFile() {
+        val a = temp.newFile("pinned").apply { writeText("1234"); setLastModified(1_000) }
+        val b = temp.newFile("spare").apply { writeText("5678"); setLastModified(2_000) }
+        AttachmentCache.withPinned(a) {
+            assertTrue(AttachmentCache.prune(temp.root, incoming = 2, limit = 6))
+            assertTrue(a.exists())
+            assertFalse(b.exists())
+        }
+    }
+
     @Test fun removalInvalidatesAStagedPrivateCopyAndKeepsOtherAccounts() {
         val root = temp.root
         val b = AttachmentCache.lease(root, "b")

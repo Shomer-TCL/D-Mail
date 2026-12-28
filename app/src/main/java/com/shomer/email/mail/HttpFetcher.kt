@@ -39,6 +39,11 @@ internal object HttpFetcher {
             .build()
     }
 
+    private val fileClient by lazy {
+        client.newBuilder().callTimeout(5, TimeUnit.MINUTES)
+            .connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
+    }
+
     /** HTTPS on the default port, through DNS, not a literal or local-only name. */
     fun target(raw: String): HttpUrl? {
         if (!raw.startsWith("https://", true) || raw.length > 2048 ||
@@ -86,24 +91,25 @@ internal object HttpFetcher {
         }
     }
 
-    /** Original bytes only on explicit save; identical HTTPS policy and client as viewing. */
-    internal fun originalTo(raw: String, temp: java.io.File, checkActive: () -> Unit = {}): ImageSource.Original {
-        require(FlavorConfig.IMAGES && FlavorConfig.ATTACHMENTS)
-        val limit = com.shomer.email.attach.AttachmentCache.MAX_BYTES
-        return fetch<ImageSource.Original>(raw, limit, checkActive, failed = { ImageSource.Original.Refused(it) }) { body, mime ->
-            val count = body.byteStream().use { input ->
-                temp.outputStream().use { output -> ImageSource.copy(input, output, limit, checkActive) }
-            }
-            when {
-                count == null -> ImageSource.Original.Refused(ImageSource.Result.Failure.TOO_LARGE)
-                count == 0L -> ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
-                else -> ImageSource.Original.Ready(mime)
-            }
+    /** Disk transfer path used for previews and explicit originals. Same
+     * consent/HTTPS/public DNS restrictions, but no 2 MiB heap admission. */
+    internal fun imageTo(raw: String, temp: java.io.File, preview: Boolean,
+                         onProgress: (Long) -> Unit = {}, checkActive: () -> Unit = {}): ImageSource.Original {
+        require(FlavorConfig.IMAGES && (preview || FlavorConfig.ATTACHMENTS))
+        val limit = if (preview) ImageSource.MAX_PREVIEW_FILE_BYTES else Long.MAX_VALUE
+        return fetch<ImageSource.Original>(raw, limit, checkActive,
+            failed = { ImageSource.Original.Refused(it) }, transfer = fileClient) { body, mime ->
+            body.byteStream().use { ImageSource.toFile(it, temp, mime, limit, checkActive, onProgress) }
         }
     }
 
+    internal fun originalTo(raw: String, temp: java.io.File, checkActive: () -> Unit = {},
+                            onProgress: (Long) -> Unit = {}) =
+        imageTo(raw, temp, preview = false, onProgress = onProgress, checkActive = checkActive)
+
     private fun <T> fetch(raw: String, limit: Long, checkActive: () -> Unit,
                           failed: (ImageSource.Result.Failure) -> T,
+                          transfer: OkHttpClient = client,
                           consume: (okhttp3.ResponseBody, String) -> T): T {
         require(FlavorConfig.IMAGES)
         if (limit <= 0) return failed(ImageSource.Result.Failure.TOO_LARGE)
@@ -113,7 +119,7 @@ internal object HttpFetcher {
             .get().build()
         try {
             checkActive()
-            client.newCall(request).execute().use { response ->
+            transfer.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return failed(httpFailure(response.code))
                 val body = response.body ?: return failed(ImageSource.Result.Failure.UNSUPPORTED)
                 if (body.contentLength() > limit) return failed(ImageSource.Result.Failure.TOO_LARGE)

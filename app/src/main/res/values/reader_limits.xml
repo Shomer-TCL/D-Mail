@@ -10,5 +10,9 @@
     <string name="read_image_embedded">embedded</string>
     <string name="read_image_remote">remote</string>
     <string name="read_save_original_remote_consent">Saving the original image fetches it again and may tell the image host that this message was opened. Save to Downloads?</string>
-    <string name="read_image_original_too_large">Original image exceeds the 32 MB save limit.</string>
+    <string name="read_image_original_too_large">The image transfer exceeds the current safe limit.</string>
+    <string name="read_source_partial">Only part of the original message is available. Some text or older quoted history may be missing. The original remains unchanged.</string>
+    <string name="read_complete_text_fallback">Formatted content exceeded the reader limit. Showing the complete text alternative.</string>
+    <string name="read_structure_partial">Some message parts may be missing. The original remains unchanged.</string>
+    <string name="read_show_available_text">Show available text</string>
 </resources>

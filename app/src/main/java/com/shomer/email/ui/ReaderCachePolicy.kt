@@ -23,12 +23,39 @@ internal object ReaderCachePolicy {
         }
     }
 
-    /** Preserve the existing exact reply/forward quote conversion without
-     * reopening an evictable DB row or performing it on the UI thread. */
+    /** Worker metadata may refresh after the disposable body was evicted.
+     * Preserve the immutable, qualified body already being shown, including
+     * completeness flags, never borrow text across UID or mailbox epochs. */
+    fun preserveDisplayedBody(latest: MailDb.CachedMessage, displayed: MailDb.CachedMessage?): MailDb.CachedMessage {
+        if (displayed == null || latest.bodyFetched && !latest.bodyTooLarge ||
+            !displayed.bodyFetched || displayed.bodyTooLarge ||
+            !matches(displayed, latest.accountId, latest.folder, latest.uidValidity, latest.uid)) return latest
+        return latest.copy(bodyPlain = displayed.bodyPlain, bodyHtml = displayed.bodyHtml,
+            bodyFetched = true, bodyTooLarge = false, blockedParts = displayed.blockedParts,
+            attachmentsJson = displayed.attachmentsJson, bodyPlainPartial = displayed.bodyPlainPartial,
+            bodyHtmlPartial = displayed.bodyHtmlPartial, attachmentMetadataPartial = displayed.attachmentMetadataPartial)
+    }
+
+    /** Choose a complete usable alternate before a partial preferred one.
+     * The selected source's actual coverage controls the reply/forward
+     * shortening acknowledgement, including plain text and cache eviction. */
     fun prepareCompose(source: MailDb.CachedMessage): MessageComposeActions.PreparedSource {
-        val copy = if (!source.bodyTooLarge && source.bodyFetched && source.bodyPlain.isNullOrBlank())
-            source.bodyHtml?.takeUnless { it.isBlank() }?.let(MailText::htmlToPlainCopy)
-        else null
-        return MessageComposeActions.PreparedSource(source, copy?.text ?: source.bodyPlain, copy?.truncated == true)
+        if (source.bodyTooLarge || !source.bodyFetched)
+            return MessageComposeActions.PreparedSource(source, null, false)
+        val plain = source.bodyPlain?.takeIf { it.isNotBlank() }
+        if (plain != null && !source.bodyPlainPartial)
+            return MessageComposeActions.PreparedSource(source, plain, false)
+        val html = source.bodyHtml?.takeIf { it.isNotBlank() }
+        // Preserve an available plain prefix if the alternative is also
+        // incomplete, or contains no readable text (e.g. image-only HTML).
+        if (html != null && (plain == null || !source.bodyHtmlPartial)) {
+            val copy = MailText.htmlToPlainCopy(html)
+            if (copy.text.isNotBlank() || plain == null) {
+                return MessageComposeActions.PreparedSource(source, copy.text,
+                    source.bodyHtmlPartial || copy.truncated)
+            }
+        }
+        return MessageComposeActions.PreparedSource(source, plain,
+            source.bodyPlainPartial || (plain == null && source.bodyHtmlPartial) || source.attachmentMetadataPartial)
     }
 }

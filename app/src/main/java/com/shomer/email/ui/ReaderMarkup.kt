@@ -17,7 +17,8 @@ internal object ReaderMarkup {
     }
     data class Prepared(val body: String, val sources: ReaderImages.Sources,
         val actions: Map<String, Action>, val resources: Map<String, ReaderImages.Raster>, val limited: Boolean,
-        val quoteCount: Int = 0, val actionLabels: Map<String, String> = emptyMap())
+        val quoteCount: Int = 0, val actionLabels: Map<String, String> = emptyMap(),
+        val sourceNotice: String? = null)
     data class ImagePresentation(
         val embedded: String = "Embedded image · OK to load",
         val external: String = "External image · OK to load",
@@ -45,6 +46,10 @@ internal object ReaderMarkup {
                 quoteLimit: Int = ReaderQuotes.PAGE, original: Boolean = false,
                 moreLabel: String = "Load 3 more", imagePresentation: ImagePresentation = ImagePresentation(),
                 uncompactedLabel: String = "Remaining quoted text (not compacted)",
+                plainPartial: Boolean = false, htmlPartial: Boolean = false, attachmentsPartial: Boolean = false,
+                partialLabel: String = "Only part of the original message is available. The original remains unchanged.",
+                alternateLabel: String = "Formatted content is incomplete. Showing the complete text alternative.",
+                structureLabel: String = "Some message parts may be missing. The original remains unchanged.",
                 checkActive: () -> Unit = {}): Prepared {
         val plainInput = plain.orEmpty()
         val detectedHtml = ReaderLiteralHtml.recognize(truncateUtf16(plainInput, MAX_INPUT))
@@ -52,8 +57,23 @@ internal object ReaderMarkup {
         // alternative, keeping actual image positions, headings and quotes.
         // Text only retains genuine plain text if supplied. A malformed document
         // in a plain MIME part still goes through the bounded HTML parser.
-        val useHtmlPart = !html.isNullOrBlank() &&
-            (mode.images || plain.isNullOrBlank() || detectedHtml != null)
+        val completePlain = plainInput.isNotBlank() && !plainPartial
+        val completeHtml = !html.isNullOrBlank() && !htmlPartial
+        val preferHtml = mode.images || plain.isNullOrBlank() || detectedHtml != null
+        // The complete alternate remains readable even when the preferred
+        // representation hit its extraction or combined-cache budget.
+        val useHtmlPart = !html.isNullOrBlank() && when {
+            completePlain && htmlPartial -> false
+            completeHtml && plainPartial -> true
+            // A tiny HTML remainder may be all that fits alongside a
+            // full-budget plain prefix. Do not make it the primary reader
+            // body: preserve the readable plain prefix and its quote plan.
+            plainInput.isNotBlank() && plainPartial && htmlPartial && detectedHtml == null -> false
+            else -> preferHtml
+        }
+        val selectedPartial = if (useHtmlPart) htmlPartial else plainPartial
+        var sourcePartial = selectedPartial
+        val fallbackFromHtml = preferHtml && !useHtmlPart && htmlPartial && completePlain
         val markup = useHtmlPart || detectedHtml != null
         val rich = markup && mode.formatted
         val input = if (useHtmlPart) html.orEmpty() else detectedHtml ?: plainInput
@@ -96,11 +116,16 @@ internal object ReaderMarkup {
             }
             output.append(escape(value.substring(end)))
         }
+        // Only the small automatic page may display a pending placeholder.
+        // Later references must remain individual actions, not perpetual
+        // "Loading image…" labels after the automatic budget is exhausted.
+        val automaticPage = linkedSetOf<String>()
+        val automaticSlots = (ReaderImages.MAX_IMAGES - imagePresentation.automaticAttempted.size).coerceAtLeast(0)
         fun image(raw: String, linkedHref: String? = null) {
             if (!mode.images) return
             val source = raw.trim()
             if (!ReaderImages.allowedReference(source) ||
-                source !in sources && sources.size >= ReaderImages.MAX_IMAGES) {
+                source !in sources && sources.size >= ReaderImages.MAX_REFERENCES) {
                 imageLimited = true
                 return
             }
@@ -116,8 +141,11 @@ internal object ReaderMarkup {
                 return
             }
             val failure = imagePresentation.failures[source]
-            val pendingAutomatic = imagePresentation.automaticEnabled && source !in imagePresentation.automaticAttempted &&
-                failure == null && (if (ReaderImages.embedded(source)) mode.autoEmbedded else mode.autoRemote)
+            val eligibleAutomatic = imagePresentation.automaticEnabled &&
+                source !in imagePresentation.automaticAttempted && failure == null &&
+                (if (ReaderImages.embedded(source)) mode.autoEmbedded else mode.autoRemote)
+            val pendingAutomatic = eligibleAutomatic &&
+                (source in automaticPage || automaticPage.size < automaticSlots && automaticPage.add(source))
             val loading = source in imagePresentation.loadingSources || pendingAutomatic
             val label = when {
                 loading -> imagePresentation.loading
@@ -190,6 +218,7 @@ internal object ReaderMarkup {
                 text(truncateUtf16(plainInput, MAX_INPUT), linkify = true)
                 output.append("</pre>")
                 if (plainInput.length > MAX_INPUT) limited = true
+                if (plainPartial) sourcePartial = true
             }
             data class Frame(val node: Node, val insideAnchor: Boolean, val anchor: String? = null,
                              val close: String? = null)
@@ -246,11 +275,29 @@ internal object ReaderMarkup {
         if (!limited) moreAction?.let { more ->
             output.append("<p class=\"dmail-quote-more\"><a href=\"$more\">${escape(moreLabel)}</a></p>")
         }
-        if (output.length > MAX_OUTPUT) { output.setLength(MAX_OUTPUT); limited = true }
+        if (output.length > MAX_OUTPUT) {
+            val end = if (output[MAX_OUTPUT - 1].isHighSurrogate()) MAX_OUTPUT - 1 else MAX_OUTPUT
+            output.setLength(end)
+            limited = true
+        }
         if (limited) moreAction?.let { actions.remove(it); actionLabels.remove(it) }
+        if (limited && useHtmlPart && completePlain) {
+            // Even a fully fetched HTML part can exceed bounded DOM/output
+            // limits. Prefer the independent complete text alternative rather
+            // than showing a broken formatting-heavy fragment.
+            return prepare(plain, null, mode, showLinks, contacts, images, quoteLimit, original,
+                moreLabel, imagePresentation, uncompactedLabel, plainPartial = false, htmlPartial = true,
+                attachmentsPartial = attachmentsPartial, partialLabel = partialLabel,
+                alternateLabel = alternateLabel, structureLabel = structureLabel, checkActive = checkActive)
+        }
         return Prepared(
             output.toString(),
-            ReaderImages.Sources(sources.toList(), imageLimited), actions, resources, limited, quoteCount, actionLabels
+            ReaderImages.Sources(sources.toList(), imageLimited), actions, resources, limited, quoteCount, actionLabels,
+            buildList {
+                if (sourcePartial) add(partialLabel)
+                if (fallbackFromHtml) add(alternateLabel)
+                if (attachmentsPartial) add(structureLabel)
+            }.takeIf { it.isNotEmpty() }?.joinToString(" ")
         )
     }
 

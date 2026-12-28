@@ -60,7 +60,23 @@ class ComposeShareActivity : AppCompatActivity() {
                     }
                     val rejectedFiles = handoff.getBooleanExtra(EXTRA_SHARE_REJECTED_FILES, false)
                     handoff.removeExtra(EXTRA_SHARE_REJECTED_FILES)
-                    val opened = runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }.isSuccess
+                    val shared = handoff.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+                    var token: String? = null
+                    val staged = try {
+                        if (shared.length > INLINE_SHARE_CHARS) {
+                            token = withContext(Dispatchers.IO) { ShareTextSeed(applicationContext).stage(selected, shared) }
+                            token != null
+                        } else true
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        token?.let { ShareTextSeed(applicationContext).retireSoon(it) }; throw e
+                    } catch (_: Exception) { false }
+                    if (token != null) {
+                        handoff.removeExtra(Intent.EXTRA_TEXT)
+                        handoff.putExtra(ShareTextSeed.EXTRA, token)
+                    }
+                    val opened = staged && !isFinishing && !isDestroyed &&
+                        runCatching { startActivity(handoff.putExtra(ComposeActivity.EXTRA_ACCOUNT_ID, id)) }.isSuccess
+                    if (!opened) token?.let { ShareTextSeed(applicationContext).retireSoon(it) }
                     if (!opened || rejectedFiles) {
                         val notice = if (opened) R.string.compose_share_files_unavailable else R.string.compose_share_unavailable
                         android.widget.Toast.makeText(this@ComposeShareActivity, notice, android.widget.Toast.LENGTH_LONG).show()
@@ -96,16 +112,13 @@ class ComposeShareActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val MAX_SHARED_TEXT = 48_000
+        private const val INLINE_SHARE_CHARS = 48_000
         internal const val EXTRA_SHARE_REJECTED_FILES = "com.shomer.email.shareRejectedFiles"
         @Suppress("DEPRECATION")
         internal fun sanitise(context: Context, source: Intent, allowed: (Uri) -> Boolean): Intent? {
             if (source.action !in setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) return null
-            val originalText = source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-            val truncated = (originalText?.length ?: 0) > MAX_SHARED_TEXT
-            var end = minOf(originalText?.length ?: 0, MAX_SHARED_TEXT)
-            if (truncated && end > 0 && Character.isHighSurrogate(checkNotNull(originalText)[end - 1])) end--
-            val text = originalText?.substring(0, end)
+            val originalText = source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
+            val (text, truncated) = ShareTextSeed.fit(originalText, com.shomer.email.mail.PendingTextBudget.MAX_BODY_BYTES)
             val streams = mutableListOf<Uri>()
             val limit = MailPartLimits.MAX_FILES_PER_PICK
             var overflow = 0

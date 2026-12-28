@@ -84,6 +84,57 @@ class ReadActivity : SoftKeyActivity() {
     private lateinit var metaText: TextView
     private lateinit var attachmentsLine: TextView
     private val attachmentAction = ReaderAttachmentAction()
+    private data class FileProgress(val request: ReaderAttachmentAction.Request, val token: Long,
+                                    val image: Boolean, val label: String)
+    private var fileProgress: FileProgress? = null
+
+    /** UI-owned label, no dialog/window-focus changes. Worker updates are
+     * throttled and keyed to exact request and message. */
+    private fun transferProgress(request: ReaderAttachmentAction.Request, token: Long,
+                                 image: Boolean, saving: Boolean): (Long) -> Unit {
+        var last = -1L
+        return { bytes ->
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (last < 0L || now - last >= 250L) {
+                last = now
+                runOnUiThread {
+                    if (messageScope.isCurrent(token) && readerInForeground && !attachmentAction.invalidated(request)) {
+                        val size = android.text.format.Formatter.formatFileSize(this, bytes)
+                        val label = getString(if (saving) R.string.att_saving_progress else R.string.att_downloading_progress, size)
+                        fileProgress = FileProgress(request, token, image, label)
+                        showFileProgress(if (image) imagesLine else attachmentsLine, image)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showFileProgress(line: TextView, image: Boolean): Boolean {
+        val progress = fileProgress?.takeIf { it.image == image && messageScope.isCurrent(it.token) &&
+            !attachmentAction.invalidated(it.request) } ?: return false
+        line.visibility = View.VISIBLE
+        line.isFocusable = true
+        line.isClickable = true
+        line.text = progress.label
+        return true
+    }
+
+    private fun cancelFileProgress(image: Boolean): Boolean {
+        val progress = fileProgress?.takeIf { it.image == image && messageScope.isCurrent(it.token) &&
+            !attachmentAction.invalidated(it.request) } ?: return false
+        progress.request.invalidated = true
+        val line = if (image) imagesLine else attachmentsLine
+        line.text = getString(R.string.att_canceling_transfer)
+        return true
+    }
+
+    private fun finishFileProgress(request: ReaderAttachmentAction.Request) {
+        if (fileProgress?.request === request) {
+            fileProgress = null
+            current()?.let { updateAttachmentsLine(it) }
+            updateImagesLine()
+        }
+    }
     private lateinit var imagesLine: TextView
     private lateinit var dateText: TextView
 
@@ -99,13 +150,9 @@ class ReadActivity : SoftKeyActivity() {
     private val automaticAttempts = linkedSetOf<String>()
     private var imageLoadingSources: Set<String> = emptySet()
     private var imageNeedsRefresh = false
-    /** Testable boundary: production still uses only the existing bounded IMAP/HTTP raster transport. */
-    internal var fetchReaderImage: (MailAccount, String, Long, Long, String, () -> Unit) -> ImageSource.Result =
-        { owner, sourceFolder, validity, uid, src, checkActive ->
-            if (ReaderImages.embedded(src)) ImapService(owner, sourceFolder, validity)
-                .fetchEmbeddedByCid(uid, src.substringAfter(':'), ImageSource.MAX_BYTES, checkActive)
-            else HttpFetcher.getImage(src, ImageSource.MAX_BYTES, checkActive)
-        }
+    /** Optional test injection. Production never materializes source images
+     * into a ByteArray; it streams into an account-scoped temporary file. */
+    internal var fetchReaderImage: ((MailAccount, String, Long, Long, String, () -> Unit) -> ImageSource.Result)? = null
     private var modeDialog: AlertDialog? = null
     private var movePicker: AlertDialog? = null
     private var movePickerJob: Job? = null
@@ -180,8 +227,8 @@ class ReadActivity : SoftKeyActivity() {
         findViewById<Button>(R.id.prevButton).setOnClickListener { move(-1) }
         findViewById<Button>(R.id.nextButton).setOnClickListener { move(+1) }
 
-        attachmentsLine.setOnClickListener { attachmentDialog() }
-        imagesLine.setOnClickListener { requestImages(imageSources.urls.filter(::canLoadImage)) }
+        attachmentsLine.setOnClickListener { if (!cancelFileProgress(false)) attachmentDialog() }
+        imagesLine.setOnClickListener { if (!cancelFileProgress(true)) requestImages(imageSources.urls.filter(::canLoadImage)) }
         if (FlavorConfig.IMAGES) {
             metaText.setOnClickListener { pickViewMode() }
         }
@@ -353,7 +400,7 @@ class ReadActivity : SoftKeyActivity() {
         }
         currentRow = ready.row
         if (ready.row?.seen == false) markSeen(uid)
-        if (ready.row?.bodyFetched == true || ready.row?.bodyTooLarge == true) {
+        if (ready.row?.bodyFetched == true && !ready.row.bodyTooLarge) {
             deliverBody(uid, Result.success(ready.row))
         } else {
             showLoading(ready.row)
@@ -403,7 +450,7 @@ class ReadActivity : SoftKeyActivity() {
                 val latest = sync.cachedMessage(route, sourceFolder, generation, wanted.second.uid)
                 if (messageScope.isCurrent(wanted.first) && entry == route && sync.isCurrent(route) &&
                     latest != null && ReaderCachePolicy.matches(latest, route.account.id, sourceFolder,
-                        generation, wanted.second.uid)) currentRow = latest
+                        generation, wanted.second.uid)) currentRow = ReaderCachePolicy.preserveDisplayedBody(latest, currentRow)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* optional read-only refresh must not fail a visible body */ }
             finally {
@@ -547,6 +594,9 @@ class ReadActivity : SoftKeyActivity() {
         val original = originalQuotes
         val moreLabel = getString(R.string.read_load_more_quotes)
         val uncompactedLabel = getString(R.string.reader_quote_uncompacted)
+        val partialLabel = getString(R.string.read_source_partial)
+        val alternateLabel = getString(R.string.read_complete_text_fallback)
+        val structureLabel = getString(R.string.read_structure_partial)
         val imagePresentation = ReaderMarkup.ImagePresentation(
             getString(R.string.reader_embedded_image), getString(R.string.reader_external_image),
             getString(R.string.reader_image_loading), getString(R.string.reader_image_retry),
@@ -561,7 +611,10 @@ class ReadActivity : SoftKeyActivity() {
         renderJob = lifecycleScope.launch {
             val prepared = withContext(Dispatchers.Default) {
                 ReaderMarkup.prepare(msg.bodyPlain, msg.bodyHtml, mode, showLinks, contacts, raster,
-                    shown, original, moreLabel, imagePresentation, uncompactedLabel) { ensureActive() }
+                    shown, original, moreLabel, imagePresentation, uncompactedLabel,
+                    plainPartial = msg.bodyPlainPartial, htmlPartial = msg.bodyHtmlPartial,
+                    attachmentsPartial = msg.attachmentMetadataPartial, partialLabel = partialLabel,
+                    alternateLabel = alternateLabel, structureLabel = structureLabel) { ensureActive() }
             }
             if (!messageScope.isCurrent(token) || isFinishing || isDestroyed || entry != route) return@launch
             if (!sync.isCurrent(route)) {
@@ -596,6 +649,7 @@ class ReadActivity : SoftKeyActivity() {
         AttachmentOps.metasFromJson(current()?.attachmentsJson)
 
     private fun updateAttachmentsLine(msg: MailDb.CachedMessage) {
+        if (showFileProgress(attachmentsLine, false)) return
         val metas = AttachmentOps.metasFromJson(msg.attachmentsJson)
         if (!FlavorConfig.ATTACHMENTS || metas.isEmpty()) {
             attachmentsLine.visibility = View.GONE
@@ -735,11 +789,12 @@ class ReadActivity : SoftKeyActivity() {
         origin: MailDb.CachedMessage, token: Long, meta: BodyExtractor.AttachmentMeta, save: Boolean
     ) {
         if (!messageScope.isCurrent(token)) return
-        if (origin.uidValidity <= 0 || meta.sizeBytes.toLong() > AttachmentCache.MAX_BYTES) {
-            Toast.makeText(this, if (origin.uidValidity <= 0) R.string.att_download_failed else
-                R.string.att_download_too_big, Toast.LENGTH_SHORT).show()
+        if (origin.uidValidity <= 0) {
+            Toast.makeText(this, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
             return
         }
+        // BODYSTRUCTURE size is often transfer-encoded; only actual decoded
+        // bytes and available storage govern this explicit file action.
         val route = entry ?: return
         if (!sync.isCurrent(route)) return
         val owner = route.account
@@ -773,43 +828,64 @@ class ReadActivity : SoftKeyActivity() {
                     false
                 } == true
                 if (!focused || !canDeliver()) return@launch
+                val downloadingProgress = transferProgress(action, token, image = false, saving = false)
+                val savingProgress = transferProgress(action, token, image = false, saving = true)
+                if (!dest.isFile) downloadingProgress(0L) else if (save) savingProgress(0L)
                 if (!dest.isFile) Toast.makeText(this@ReadActivity, R.string.att_downloading, Toast.LENGTH_SHORT).show()
-                val ok = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val lease = withAttachmentOwner(owner, origin, meta) {
-                            AttachmentCache.lease(cacheDir, owner.id)
-                        } ?: return@runCatching false
-                        AttachmentCache.ensureScoped(lease, dest) { temp ->
-                            if (action.invalidated || !ownsPart()) false
-                            else ImapService(owner, origin.folder, origin.uidValidity)
-                                .fetchAttachmentTo(origin.uid, meta, temp)
-                        }
-                    }.getOrDefault(false)
-                }
-
-                // Completion may still populate the private cache, but cannot open or
-                // publish from a message or window the user has since left.
-                if (!canDeliver()) return@launch
-                if (!ok) {
-                    Toast.makeText(this@ReadActivity, R.string.att_download_failed, Toast.LENGTH_SHORT).show()
-                } else if (save) {
-                    val where = withContext(Dispatchers.IO) {
-                        AttachmentOps.saveToDownloads(this@ReadActivity, dest, meta.name, meta.mime,
+                val result = withContext(Dispatchers.IO) {
+                    fun checkActive() {
+                        coroutineContext.ensureActive()
+                        if (action.invalidated) throw kotlinx.coroutines.CancellationException()
+                    }
+                    fun saveFile(file: java.io.File): String? =
+                        AttachmentOps.saveToDownloads(this@ReadActivity, file, meta.name, meta.mime,
                             commitWhileOwned = { publish ->
                                 withAttachmentOwner(owner, origin, meta) {
                                     if (action.invalidated) false else publish()
                                 } == true
-                            }) {
-                            ensureActive()
-                            if (action.invalidated) throw kotlinx.coroutines.CancellationException()
+                            }, onProgress = savingProgress, checkActive = ::checkActive)
+                    try {
+                        val lease = withAttachmentOwner(owner, origin, meta) {
+                            AttachmentCache.lease(cacheDir, owner.id)
+                        } ?: return@withContext R.string.mailbox_changed_refresh to null
+                        checkActive()
+                        if (!ownsPart()) return@withContext R.string.mailbox_changed_refresh to null
+                        if (save) {
+                            // Explicit save does not require admission to the
+                            // shared 64 MiB cache or a second attempt to view.
+                            if (dest.isFile) {
+                                val saved = AttachmentCache.withPinned(dest) { saveFile(dest) }
+                                (if (saved != null) 0 else R.string.att_save_failed) to saved
+                            } else AttachmentCache.withTemporary(lease) { temp ->
+                                if (!ImapService(owner, origin.folder, origin.uidValidity)
+                                        .fetchAttachmentTo(origin.uid, meta, temp, ::checkActive, downloadingProgress))
+                                    return@withTemporary R.string.att_part_unavailable to null
+                                checkActive()
+                                val location = saveFile(temp)
+                                (if (location != null) 0 else R.string.att_save_failed) to location
+                            } ?: (R.string.att_transfer_busy to null)
+                        } else {
+                            val ok = AttachmentCache.ensureScoped(lease, dest, maxBytes = Long.MAX_VALUE) { temp ->
+                                checkActive()
+                                ownsPart() && ImapService(owner, origin.folder, origin.uidValidity)
+                                    .fetchAttachmentTo(origin.uid, meta, temp, ::checkActive, downloadingProgress)
+                            }
+                            (if (ok) 0 else R.string.att_part_unavailable) to null
                         }
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: com.shomer.email.attach.FileTransfer.NoSpace) {
+                        R.string.att_storage_full to null
+                    } catch (_: Exception) {
+                        R.string.att_download_failed to null
                     }
-                    if (where != null) {
-                        if (mayPresent() && withContext(Dispatchers.IO) { ownsPart() } && mayPresent())
-                            Toast.makeText(this@ReadActivity, getString(R.string.att_saved_fmt, where), Toast.LENGTH_LONG).show()
-                    } else if (canDeliver()) {
-                        Toast.makeText(this@ReadActivity, R.string.att_save_failed, Toast.LENGTH_LONG).show()
-                    }
+                }
+                // No chooser or Downloads commit from a message since left.
+                if (!canDeliver()) return@launch
+                if (result.first != 0) {
+                    Toast.makeText(this@ReadActivity, result.first, Toast.LENGTH_LONG).show()
+                } else if (save) {
+                    Toast.makeText(this@ReadActivity, getString(R.string.att_saved_fmt, result.second.orEmpty()),
+                        Toast.LENGTH_LONG).show()
                 } else {
                     val opened = runCatching {
                         withAttachmentOwner(owner, origin, meta) { AttachmentOps.open(this@ReadActivity, dest, meta.mime) }
@@ -822,6 +898,7 @@ class ReadActivity : SoftKeyActivity() {
                 }
             } finally {
                 attachmentAction.finish(action)
+                finishFileProgress(action)
             }
         }
     }
@@ -863,6 +940,8 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun imageFailureMessage(reasons: Collection<ReaderImages.Failure>): Int = when {
+        ReaderImages.Failure.NO_SPACE in reasons -> R.string.att_storage_full
+        ReaderImages.Failure.BUSY in reasons -> R.string.att_transfer_busy
         ReaderImages.Failure.RETRYABLE in reasons -> R.string.read_image_retry
         ReaderImages.Failure.BUDGET in reasons -> R.string.read_image_budget
         reasons.isNotEmpty() && reasons.all { it == ReaderImages.Failure.TOO_LARGE } -> R.string.read_image_too_large
@@ -871,6 +950,7 @@ class ReadActivity : SoftKeyActivity() {
     }
 
     private fun updateImagesLine() {
+        if (showFileProgress(imagesLine, true)) return
         if (!FlavorConfig.IMAGES || !viewMode.images ||
             (imageSources.urls.isEmpty() && !imageSources.limited)) {
             if (imagesLine.hasFocus()) web.requestFocus()
@@ -957,7 +1037,9 @@ class ReadActivity : SoftKeyActivity() {
         // Keep existing rasters (including another view mode) until a new
         // current-message raster is successfully admitted. A failed tap never evicts.
         val existing: Map<String, ReaderImages.Raster> = LinkedHashMap(loadedImages)
-        val explicitTap = !automatic && requests.size == 1
+        // Explicit pages may rotate old display rasters within the same
+        // bounded cache; automatic loading never evicts or loops.
+        val explicitTap = !automatic
         if (automatic) automaticAttempts.addAll(requests)
         imageLoadingSources = requests.toSet()
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
@@ -968,19 +1050,43 @@ class ReadActivity : SoftKeyActivity() {
                     for (src in requests) {
                         ensureActive()
                         val admitted = ReaderImages.admit(working, src, activeSources.size, explicitTap) { limits ->
-                            val fetched = try {
-                                fetchReaderImage(owner, sourceFolder, validity, uid, src) { ensureActive() }
+                            fun refused(reason: ImageSource.Result.Failure) = ReaderImages.Decode.Refused(when (reason) {
+                                ImageSource.Result.Failure.TOO_LARGE -> ReaderImages.Failure.TOO_LARGE
+                                ImageSource.Result.Failure.UNSUPPORTED -> ReaderImages.Failure.UNSUPPORTED
+                                ImageSource.Result.Failure.RETRYABLE -> ReaderImages.Failure.RETRYABLE
+                                ImageSource.Result.Failure.NO_SPACE -> ReaderImages.Failure.NO_SPACE
+                                ImageSource.Result.Failure.BUSY -> ReaderImages.Failure.BUSY
+                            })
+                            try {
+                                val fixture = fetchReaderImage
+                                if (fixture != null) when (val fetched =
+                                    fixture(owner, sourceFolder, validity, uid, src) { ensureActive() }) {
+                                    is ImageSource.Result.Data -> ReaderImages.decode(fetched.bytes,
+                                        limits.bytes, limits.pixels) { ensureActive() }
+                                    is ImageSource.Result.Failure -> refused(fetched)
+                                } else {
+                                    val lease = AccountRemoval.withCurrentAccount(this@ReadActivity, owner) {
+                                        AttachmentCache.lease(cacheDir, owner.id)
+                                    } ?: return@admit ReaderImages.Decode.Refused(ReaderImages.Failure.RETRYABLE)
+                                    AttachmentCache.withTemporary(lease) { temp ->
+                                        ensureActive()
+                                        val result = if (ReaderImages.embedded(src))
+                                            ImapService(owner, sourceFolder, validity)
+                                                .cidTo(uid, src.substringAfter(':'), temp, preview = true) { ensureActive() }
+                                        else HttpFetcher.imageTo(src, temp, preview = true) { ensureActive() }
+                                        ensureActive()
+                                        when (result) {
+                                            is ImageSource.Original.Ready -> ReaderImages.decode(temp,
+                                                limits.bytes, limits.pixels) { ensureActive() }
+                                            is ImageSource.Original.Refused -> refused(result.reason)
+                                        }
+                                    } ?: ReaderImages.Decode.Refused(ReaderImages.Failure.BUSY)
+                                }
                             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                            catch (_: Exception) { ImageSource.Result.Failure.RETRYABLE }
-                            ensureActive()
-                            when (fetched) {
-                                is ImageSource.Result.Data ->
-                                    ReaderImages.decode(fetched.bytes, limits.bytes, limits.pixels) { ensureActive() }
-                                is ImageSource.Result.Failure -> ReaderImages.Decode.Refused(when (fetched) {
-                                    ImageSource.Result.Failure.TOO_LARGE -> ReaderImages.Failure.TOO_LARGE
-                                    ImageSource.Result.Failure.UNSUPPORTED -> ReaderImages.Failure.UNSUPPORTED
-                                    ImageSource.Result.Failure.RETRYABLE -> ReaderImages.Failure.RETRYABLE
-                                })
+                            catch (_: com.shomer.email.attach.FileTransfer.NoSpace) {
+                                ReaderImages.Decode.Refused(ReaderImages.Failure.NO_SPACE)
+                            } catch (_: Exception) {
+                                ReaderImages.Decode.Refused(ReaderImages.Failure.RETRYABLE)
                             }
                         }
                         working = admitted.images
@@ -1111,6 +1217,9 @@ class ReadActivity : SoftKeyActivity() {
                 } == true
                 if (!focused || !mayPresent() || !withContext(Dispatchers.IO) { ownsSource() } ||
                     !mayPresent()) return@launch
+                val downloadingProgress = transferProgress(action, token, image = true, saving = false)
+                val savingProgress = transferProgress(action, token, image = true, saving = true)
+                downloadingProgress(0L)
                 Toast.makeText(this@ReadActivity, R.string.att_downloading, Toast.LENGTH_SHORT).show()
                 val result = withContext(Dispatchers.IO) {
                     fun checkActive() {
@@ -1126,8 +1235,8 @@ class ReadActivity : SoftKeyActivity() {
                             if (!ownsSource()) return@withTemporary ReaderOriginalImage.Result.LocalFailure
                             val fetched = if (src.startsWith("cid:", true))
                                 ImapService(owner, origin.folder, origin.uidValidity)
-                                    .originalCidTo(origin.uid, src.substringAfter(':'), temp, ::checkActive)
-                            else HttpFetcher.originalTo(src, temp, ::checkActive)
+                                    .originalCidTo(origin.uid, src.substringAfter(':'), temp, ::checkActive, downloadingProgress)
+                            else HttpFetcher.originalTo(src, temp, ::checkActive, downloadingProgress)
                             checkActive()
                             when (fetched) {
                                 is ImageSource.Original.Refused -> ReaderOriginalImage.Result.Refused(fetched.reason)
@@ -1137,11 +1246,13 @@ class ReadActivity : SoftKeyActivity() {
                                             withOriginalImageOwner(owner, origin, src) {
                                                 if (action.invalidated) false else publish()
                                             } == true
-                                        }, checkActive = ::checkActive)
+                                        }, checkActive = ::checkActive, onProgress = savingProgress)
                             }
-                        } ?: ReaderOriginalImage.Result.LocalFailure
+                        } ?: ReaderOriginalImage.Result.Refused(ImageSource.Result.Failure.BUSY)
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { ReaderOriginalImage.Result.LocalFailure }
+                    catch (_: com.shomer.email.attach.FileTransfer.NoSpace) {
+                        ReaderOriginalImage.Result.Refused(ImageSource.Result.Failure.NO_SPACE)
+                    } catch (_: Exception) { ReaderOriginalImage.Result.LocalFailure }
                 }
                 if (!mayPresent() || !withContext(Dispatchers.IO) { ownsSource() } || !mayPresent()) return@launch
                 when (result) {
@@ -1152,6 +1263,8 @@ class ReadActivity : SoftKeyActivity() {
                             ImageSource.Result.Failure.TOO_LARGE -> R.string.read_image_original_too_large
                             ImageSource.Result.Failure.UNSUPPORTED -> R.string.read_image_unsupported
                             ImageSource.Result.Failure.RETRYABLE -> R.string.read_image_retry
+                            ImageSource.Result.Failure.NO_SPACE -> R.string.att_storage_full
+                            ImageSource.Result.Failure.BUSY -> R.string.att_transfer_busy
                         }
                         Toast.makeText(this@ReadActivity, message, Toast.LENGTH_LONG).show()
                     }
@@ -1161,6 +1274,7 @@ class ReadActivity : SoftKeyActivity() {
             } finally {
                 imageSaveInProgress = false
                 attachmentAction.finish(action)
+                finishFileProgress(action)
             }
         }
     }
@@ -1307,7 +1421,7 @@ class ReadActivity : SoftKeyActivity() {
                     uids.getOrNull(index) != uid) return@launch
                 currentRow = latest?.takeIf {
                     ReaderCachePolicy.matches(it, route.account.id, sourceFolder, generation, uid)
-                }
+                }?.let { ReaderCachePolicy.preserveDisplayedBody(it, currentRow) }
                 showReaderActions()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -1343,6 +1457,8 @@ class ReadActivity : SoftKeyActivity() {
             })
             if (message.bodyFetched && !message.bodyTooLarge && (quoteCount > 0 || originalQuotes)) {
                 entries.add(getString(if (originalQuotes) R.string.read_show_compact_quotes
+                    else if (message.bodyPlainPartial || message.bodyHtmlPartial || message.attachmentMetadataPartial)
+                        R.string.read_show_available_text
                     else R.string.read_show_original_quotes) to { toggleOriginalQuotes() })
             }
             if (message.bodyFetched && !message.bodyTooLarge && web.currentPageActions().isNotEmpty()) {
@@ -1525,7 +1641,9 @@ class ReadActivity : SoftKeyActivity() {
                                              replying: Boolean, headersOnly: Boolean): MessageComposeActions.PreparedSource? {
         // Reader body retrieval is always the coordinated visible request. The
         // separate legacy helper is used solely for missing reply envelope fields.
-        var latest = sync.cachedMessage(route, source.folder, source.uidValidity, source.uid) ?: return null
+        var latest = sync.cachedMessage(route, source.folder, source.uidValidity, source.uid)?.let {
+            ReaderCachePolicy.preserveDisplayedBody(it, source)
+        } ?: return null
         var headerFallback = headersOnly || latest.bodyTooLarge
         if (!latest.bodyFetched && !headerFallback) {
             try {
@@ -1554,7 +1672,8 @@ class ReadActivity : SoftKeyActivity() {
             if (latest.bodyFetched && !latest.bodyTooLarge && !headers.message.bodyFetched) {
                 val merged = headers.message.copy(bodyPlain = latest.bodyPlain, bodyHtml = latest.bodyHtml,
                     blockedParts = latest.blockedParts, bodyFetched = true, attachmentsJson = latest.attachmentsJson,
-                    bodyTooLarge = false)
+                    bodyTooLarge = false, bodyPlainPartial = latest.bodyPlainPartial,
+                    bodyHtmlPartial = latest.bodyHtmlPartial, attachmentMetadataPartial = latest.attachmentMetadataPartial)
                 return withContext(Dispatchers.Default) { ReaderCachePolicy.prepareCompose(merged) }
             }
             return headers

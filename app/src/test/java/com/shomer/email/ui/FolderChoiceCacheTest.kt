@@ -51,6 +51,17 @@ class FolderChoiceCacheTest {
         assertNull(FolderChoiceCache.refresh(null, null).choices)
     }
 
+    @Test fun completeServerListAndLongRealLabelRemainReachableOffline() {
+        val longName = "Project/" + "a".repeat(300)
+        val rows = (1..399).map { "folder-$it" } + longName
+        val fresh = FolderChoiceCache.bound(rows, false)
+        assertFalse(fresh.limited)
+        assertEquals(400, fresh.names.size)
+        assertTrue(longName in fresh.names)
+        assertTrue("folder-129" in checkNotNull(FolderChoiceCache.refresh(fresh, null).choices).names)
+        assertTrue("folder-399" in fresh.names)
+    }
+
     @Test fun exactNamesAreNeverTruncatedOrCaseFoldedAndCapsAreVisible() {
         val invalid = "x".repeat(FolderChoiceCache.MAX_NAME_LENGTH + 1)
         val exact = snapshot("Archive", "archive", " Folder ", "Archive", invalid, " ")

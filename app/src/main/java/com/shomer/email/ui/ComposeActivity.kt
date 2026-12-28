@@ -285,6 +285,9 @@ class ComposeActivity : SoftKeyActivity() {
         if (waitingRecovery?.required != true) intent.getStringExtra(ComposeLaunchSeed.EXTRA)?.let {
             ComposeLaunchSeed(applicationContext).retireSoon(it)
         }
+        if (waitingRecovery?.required != true) intent.getStringExtra(ShareTextSeed.EXTRA)?.let {
+            ShareTextSeed(applicationContext).retireSoon(it)
+        }
         finish()
     }
 
@@ -293,7 +296,7 @@ class ComposeActivity : SoftKeyActivity() {
         val key: String, val account: MailAccount, val draftId: Long, val saved: MailDb.Pending?,
         val recovered: ComposerJournal.Edit?, val seed: MailDb.Pending?, val lease: ComposerJournal.PendingLease?,
         val signature: String, val attachmentSizes: List<Long>, val split: ReplyQuote.Split, val initialFingerprint: String,
-        val quoteUtf8Bytes: Int
+        val quoteUtf8Bytes: Int, val sharedText: String? = null, val sharedTextTruncated: Boolean = false
     )
 
     /** No network or UI access. A successful return owns the composer claim and file pins. */
@@ -373,8 +376,18 @@ class ComposeActivity : SoftKeyActivity() {
             val baseline = editorFingerprint(listOf(d?.to ?: intent.getStringExtra(EXTRA_TO).orEmpty(),
                 d?.cc ?: intent.getStringExtra(EXTRA_CC).orEmpty(), d?.subject ?: intent.getStringExtra(EXTRA_SUBJECT).orEmpty(),
                 split.full) + (if (split.quote != null) listOf(split.offset.toString()) else emptyList()) + files.map { it.path })
+            val shared = if (FlavorConfig.ATTACHMENTS && intent.action == Intent.ACTION_SEND && d == null) {
+                val token = intent.getStringExtra(ShareTextSeed.EXTRA)
+                if (token != null) ShareTextSeed(ctx).load(token, loaded)
+                    ?: throw OpenFailure(R.string.compose_share_unavailable)
+                else intent.getStringExtra(Intent.EXTRA_TEXT)
+            } else null
+            val fittedShare = shared?.let {
+                ShareTextSeed.fit(it, PendingTextBudget.MAX_BODY_BYTES - split.full.toByteArray(Charsets.UTF_8).size)
+            }
             return InitialEditor(key, loaded, id, saved, recovered, seed?.pending, pinned, signature, sizes, split, baseline,
-                split.quote.orEmpty().toByteArray(Charsets.UTF_8).size)
+                split.quote.orEmpty().toByteArray(Charsets.UTF_8).size, fittedShare?.first,
+                fittedShare?.second == true || intent.getBooleanExtra(EXTRA_SHARE_TEXT_TRUNCATED, false))
         } catch (e: Exception) {
             pinned?.close()
             if (opened) AccountRemoval.closeComposer(this)
@@ -508,11 +521,11 @@ class ComposeActivity : SoftKeyActivity() {
         }
         if (FlavorConfig.ATTACHMENTS && intent.action == Intent.ACTION_SEND) {
             if (recovered == null) {
-                intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotEmpty() }?.let { shared ->
+                opening.sharedText?.takeIf { it.isNotEmpty() }?.let { shared ->
                     body.setText(shared + body.text.toString())
                     body.setSelection(0)
                 }
-                if (intent.getBooleanExtra(EXTRA_SHARE_TEXT_TRUNCATED, false)) {
+                if (opening.sharedTextTruncated) {
                     Toast.makeText(this, R.string.compose_share_text_truncated, Toast.LENGTH_LONG).show()
                 }
             }
@@ -572,6 +585,14 @@ class ComposeActivity : SoftKeyActivity() {
         // Rejoining in-process can see an enqueued checkpoint before it reaches
         // disk. Retry that local write from the new editor, not the old Activity.
         if (existingSave == null && resumeCheckpoint != null) writeRecovery(strict = true, force = true)
+        // Keep the private incoming text until the recovered editor is durable.
+        intent.getStringExtra(ShareTextSeed.EXTRA)?.let { token ->
+            writeRecovery(strict = true, force = true)?.let { durable ->
+                lifecycleScope.launch {
+                    if (durable.await()) ShareTextSeed(applicationContext).retireSoon(token)
+                }
+            }
+        }
         // Restore after all visibility, soft-key bar and editor setup is final.
         savedInstanceState?.let(::restoreSelection)
     }

@@ -7,6 +7,9 @@ import javax.mail.internet.MimeUtility
 import javax.mail.internet.ContentType
 import java.io.IOException
 import java.nio.charset.Charset
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 
 /**
  * KOSHER ENFORCEMENT — NETWORK LAYER (kosher flavor). Compiled in per flavor.
@@ -42,7 +45,7 @@ object BodyExtractor {
         }
     }
 
-    private class Walk(maxTextBytes: Int = MAX_BODY_BYTES) {
+    private class Walk(maxTextBytes: Int = MAX_BODY_BYTES, val remotePartial: Boolean = false) {
         var visited = 0
         var blocked = 0
         var remaining = maxTextBytes
@@ -91,12 +94,105 @@ object BodyExtractor {
         /** Number of non-text parts present and not fetched. */
         var blockedParts: Int = 0,
         /** Metadata (names/types/sizes) of those parts — from BODYSTRUCTURE only. */
-        val attachments: MutableList<AttachmentMeta> = mutableListOf()
+        val attachments: MutableList<AttachmentMeta> = mutableListOf(),
+        /** Independent coverage: a partial alternative never makes a complete one unusable. */
+        var plainPartial: Boolean = false,
+        var htmlPartial: Boolean = false,
+        /** A structural bound stopped the walk before all metadata could be enumerated. */
+        var attachmentsPartial: Boolean = false
     )
 
     fun extract(part: Part): Extracted {
         val out = Extracted()
         traverse(part, out, seekIndex = -1, seekCid = null, walk = Walk(), depth = 0)
+        return out
+    }
+
+    private data class Prefix(val text: String, val partial: Boolean)
+
+    /** Remote body reading admits a bounded beginning, independently per
+     * alternative. At most two text leaves are ever opened; each consumes no
+     * more than MAX_BODY_BYTES + one sentinel decoded-stream byte. */
+    private fun remotePrefix(part: Part): Prefix {
+        val encoding = declaredTextEncoding(ContentType(part.contentType).getParameter("charset"))
+        val bytes = java.io.ByteArrayOutputStream(8192)
+        var more = false
+        part.inputStream.use { input ->
+            val chunk = ByteArray(8192)
+            while (bytes.size() < MAX_BODY_BYTES) {
+                val count = input.read(chunk, 0, minOf(chunk.size, MAX_BODY_BYTES - bytes.size()))
+                if (count < 0) break
+                if (count == 0) {
+                    val one = input.read()
+                    if (one < 0) break
+                    bytes.write(one)
+                } else bytes.write(chunk, 0, count)
+            }
+            if (bytes.size() == MAX_BODY_BYTES) more = input.read() >= 0
+        }
+        // A length-limited byte stream may end inside a character. Decode
+        // without an EOF indication in that case so an incomplete final code
+        // unit is not invented as a replacement character.
+        val decoder = encoding.newDecoder().onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        val chars = CharBuffer.allocate(MAX_BODY_BYTES + 1)
+        val input = ByteBuffer.wrap(bytes.toByteArray())
+        val result = decoder.decode(input, chars, !more)
+        var partial = more || result.isOverflow || input.hasRemaining()
+        if (!more && !result.isOverflow && decoder.flush(chars).isOverflow) partial = true
+        chars.flip()
+        val decoded = chars.toString()
+        val clipped = clipUtf8(decoded, MAX_BODY_BYTES)
+        return Prefix(clipped.text, partial || clipped.partial)
+    }
+
+    /** Bounded UTF-8 cache representation, preserving complete codepoints. */
+    private fun clipUtf8(text: String, cap: Int): Prefix {
+        var used = 0
+        var end = 0
+        while (end < text.length) {
+            val point = Character.codePointAt(text, end)
+            val width = when {
+                point < 0x80 -> 1
+                point < 0x800 -> 2
+                point < 0x10000 -> 3
+                else -> 4
+            }
+            if (used + width > cap) break
+            used += width
+            end += Character.charCount(point)
+        }
+        return Prefix(text.substring(0, end), end != text.length)
+    }
+
+    /** Keep a complete nonempty alternate over an incomplete one and prefer
+     * genuine plaintext when both are complete. SQLite still receives at
+     * most MAX_BODY_BYTES combined; both remote inputs stay independently
+     * bounded, never promote a clipped body to complete. */
+    internal fun extractRemote(part: Part): Extracted {
+        val out = Extracted()
+        try {
+            traverse(part, out, seekIndex = -1, seekCid = null, walk = Walk(remotePartial = true), depth = 0)
+        } catch (_: LimitExceeded) {
+            // Prefix text and metadata preceding the structural cutoff remain
+            // usable. Don't skip an unwalked subtree and renumber attachments.
+            out.attachmentsPartial = true
+        }
+        val plain = out.plain
+        val html = out.html
+        if (plain != null && html != null) {
+            val keepHtml = (plain.isBlank() && html.isNotBlank()) ||
+                (out.plainPartial && !out.htmlPartial && html.isNotBlank())
+            if (keepHtml) {
+                val other = clipUtf8(plain, MAX_BODY_BYTES - html.toByteArray(Charsets.UTF_8).size)
+                out.plain = other.text.takeUnless { it.isEmpty() && other.partial }
+                out.plainPartial = out.plainPartial || other.partial
+            } else {
+                val other = clipUtf8(html, MAX_BODY_BYTES - plain.toByteArray(Charsets.UTF_8).size)
+                out.html = other.text.takeUnless { it.isEmpty() && other.partial }
+                out.htmlPartial = out.htmlPartial || other.partial
+            }
+        }
         return out
     }
 
@@ -171,10 +267,20 @@ object BodyExtractor {
                 }
             }
             part.isMimeType("text/plain") && !isAttachment -> {
-                if (out != null && out.plain == null) out.plain = walk.readText(part)
+                if (out != null && out.plain == null) {
+                    if (walk.remotePartial) remotePrefix(part).let {
+                        out.plain = it.text
+                        out.plainPartial = it.partial
+                    } else out.plain = walk.readText(part)
+                }
             }
             part.isMimeType("text/html") && !isAttachment -> {
-                if (out != null && out.html == null) out.html = walk.readText(part)
+                if (out != null && out.html == null) {
+                    if (walk.remotePartial) remotePrefix(part).let {
+                        out.html = it.text
+                        out.htmlPartial = it.partial
+                    } else out.html = walk.readText(part)
+                }
             }
             else -> {
                 val idx = walk.blocked++

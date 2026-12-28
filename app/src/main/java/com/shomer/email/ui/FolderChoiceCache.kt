@@ -3,9 +3,10 @@ package com.shomer.email.ui
 /** Bounded, exact IMAP folder names. A limited LIST is not authority to remove
  * choices from the last complete list (especially for users who open it offline). */
 internal object FolderChoiceCache {
-    const val MAX_NAMES = 128
-    const val MAX_NAME_LENGTH = 240
-    const val MAX_PREFERENCE_CHARS = 64_000
+    const val MAX_NAMES = com.shomer.email.mail.MailboxLimits.FOLDERS
+    const val MAX_NAME_LENGTH = com.shomer.email.mail.MailboxLimits.FOLDER_NAME
+    // Allow a complete bounded server LIST including worst-case JSON escaping.
+    const val MAX_PREFERENCE_CHARS = MAX_NAMES * (MAX_NAME_LENGTH * 6 + 4) + 64
 
     data class Snapshot(val names: List<String>, val limited: Boolean)
     data class Refresh(

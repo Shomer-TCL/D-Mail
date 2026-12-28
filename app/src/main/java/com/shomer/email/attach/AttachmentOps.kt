@@ -81,15 +81,18 @@ object AttachmentOps {
                 setDataAndType(uri, AttachmentMetadata.type(mime))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, file.name))
-            true
+            AttachmentCache.withPinned(file) {
+                AttachmentCache.protectOpened(file)
+                context.startActivity(Intent.createChooser(intent, file.name))
+                true
+            } == true
         }.getOrDefault(false)
     }
 
     /** Copy to the device Downloads collection. Returns a human-readable location, or null. */
     internal fun saveToDownloads(context: Context, file: File, name: String, mime: String,
                                  commitWhileOwned: (() -> Boolean) -> Boolean,
-                                 checkActive: () -> Unit = {}): String? {
+                                 onProgress: (Long) -> Unit = {}, checkActive: () -> Unit = {}): String? {
         require(FlavorConfig.ATTACHMENTS)
         val clean = sanitize(name)
         return try {
@@ -106,7 +109,12 @@ object AttachmentOps {
                 var complete = false
                 try {
                     val out = context.contentResolver.openOutputStream(uri) ?: return null
-                    out.use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
+                    val disk = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                        ?.let { File(it, ".space-check") }
+                    out.use { target -> file.inputStream().use { input ->
+                        FileTransfer.copy(input, target, checkActive = checkActive,
+                            checkSpace = disk?.let(FileTransfer::diskGuard) ?: {}, onProgress = onProgress)
+                    } }
                     checkActive()
                     val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     if (!commitWhileOwned { context.contentResolver.update(uri, ready, null, null) == 1 }) return null
@@ -124,7 +132,10 @@ object AttachmentOps {
                 if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return null
                 val temp = File.createTempFile(".save-", ".tmp", dir)
                 try {
-                    temp.outputStream().use { target -> file.inputStream().use { copyActive(it, target, checkActive) } }
+                    temp.outputStream().use { target -> file.inputStream().use { input ->
+                        FileTransfer.copy(input, target, checkActive = checkActive,
+                            checkSpace = FileTransfer.diskGuard(temp), onProgress = onProgress)
+                    } }
                     checkActive()
                     val dest = reserveDownloadName(dir, clean) ?: return null
                     if (!commitWhileOwned { temp.renameTo(dest) }) {
@@ -138,19 +149,10 @@ object AttachmentOps {
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FileTransfer.NoSpace) {
+            throw e
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun copyActive(input: java.io.InputStream, output: java.io.OutputStream, checkActive: () -> Unit) {
-        val bytes = ByteArray(16 * 1024)
-        while (true) {
-            checkActive()
-            val n = input.read(bytes)
-            if (n < 0) break
-            if (n == 0) continue
-            output.write(bytes, 0, n)
         }
     }
 

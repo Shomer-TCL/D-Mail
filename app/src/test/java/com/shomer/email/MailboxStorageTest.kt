@@ -32,7 +32,7 @@ class MailboxStorageTest {
             assertEquals("mailbox@example.test", row.originalToAddresses)
             assertEquals("", row.originalCcAddresses)
             assertEquals(unsubscribeHeader, row.listUnsubscribe)
-            assertEquals(11, db.readableDatabase.version)
+            assertEquals(12, db.readableDatabase.version)
         }
     }
 
@@ -72,12 +72,43 @@ class MailboxStorageTest {
             assertEquals(20L, checkNotNull(db.pending("drafts", 1)).serverUid)
             assertEquals(0L, checkNotNull(db.pending("drafts", 1)).serverUidValidity)
             assertEquals("Offline old body", db.message("a", "INBOX", 9)?.bodyPlain)
+            assertFalse(checkNotNull(db.message("a", "INBOX", 9)).bodyPlainPartial)
             assertNull(db.message("a", "INBOX", 9)?.listUnsubscribe)
-            assertEquals(11, db.readableDatabase.version)
+            assertEquals(12, db.readableDatabase.version)
             db.upsertEnvelope("a", "INBOX", envelope())
             assertNull(db.message("a", "INBOX", 9, 52)?.bodyPlain)
             assertTrue(db.message("a", "INBOX", 9, 52)?.hasReplyHeaders == true)
             assertEquals(unsubscribeHeader, db.message("a", "INBOX", 9, 52)?.listUnsubscribe)
+        }
+    }
+
+    @Test fun partialBodyAndMetadataCoverageSurviveReopenWithoutHidingReadableText() {
+        val largeMetadata = org.json.JSONArray().apply {
+            repeat(128) { n -> put(org.json.JSONObject().put("i", n).put("n", "x".repeat(1024))
+                .put("m", "application/octet-stream").put("s", 12)) }
+        }.toString()
+        MailDb(ctx).use { db ->
+            db.upsertEnvelope("a", "INBOX", envelope())
+            db.saveBody("a", "INBOX", 9, "Readable current reply", null, 128, largeMetadata, 52,
+                plainPartial = true, htmlPartial = true)
+        }
+        MailDb(ctx).use { db ->
+            val row = checkNotNull(db.message("a", "INBOX", 9, 52))
+            assertEquals("Readable current reply", row.bodyPlain)
+            assertTrue(row.bodyFetched)
+            assertTrue(row.bodyPlainPartial)
+            assertTrue(row.bodyHtmlPartial)
+            assertTrue(row.attachmentMetadataPartial)
+            assertFalse(row.bodyTooLarge)
+            val metadata = org.json.JSONArray(checkNotNull(row.attachmentsJson))
+            assertTrue(metadata.length() in 1..127)
+            assertEquals(0, metadata.getJSONObject(0).getInt("i"))
+            db.upsertEnvelope("a", "INBOX", envelope(53, 2))
+            val replacement = checkNotNull(db.message("a", "INBOX", 9, 53))
+            assertFalse(replacement.bodyFetched)
+            assertFalse(replacement.bodyPlainPartial)
+            assertFalse(replacement.bodyHtmlPartial)
+            assertFalse(replacement.attachmentMetadataPartial)
         }
     }
 

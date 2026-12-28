@@ -94,5 +94,15 @@ class ComposeAttachmentLimitTest {
         val accepted = checkNotNull(ComposeShareActivity.sanitise(ctx, duplicated) { true })
         assertEquals(1, accepted.clipData?.itemCount)
         assertFalse(accepted.getBooleanExtra(ComposeShareActivity.EXTRA_SHARE_REJECTED_FILES, false))
+    }    @Test fun longSharedTextUsesActualUtf8EditorBudgetAndNeverBreaksUnicode() {
+        val shared = "Synthetic text ".repeat(6000)
+        val sanitised = checkNotNull(ComposeShareActivity.sanitise(ctx,
+            Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, shared)) { false })
+        assertEquals(shared, sanitised.getStringExtra(Intent.EXTRA_TEXT))
+        assertFalse(sanitised.getBooleanExtra(ComposeActivity.EXTRA_SHARE_TEXT_TRUNCATED, false))
+        val (text, shortened) = com.shomer.email.ui.ShareTextSeed.fit("A😀B", 5)
+        assertEquals("A😀", text)
+        assertTrue(shortened)
     }
+
 }

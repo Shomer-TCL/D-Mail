@@ -2,6 +2,12 @@ name: Android end-to-end checks
 
 on:
   workflow_dispatch:
+    inputs:
+      reuse_failed_run:
+        description: Test-only repair; reuse exact APKs from a previous full failed run and check only failed groups
+        type: string
+        required: false
+        default: ''
   pull_request:
     branches: [main]
   push:
@@ -12,11 +18,39 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  android-11:
+  plan:
+    name: Plan mandatory Android 11 groups
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.groups.outputs.matrix }}
+      apk_commit: ${{ steps.groups.outputs.apk_commit }}
+      apk_run: ${{ steps.groups.outputs.apk_run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify complete, nonoverlapping group inventory and reuse policy
+        run: |
+          python3 tools/ci/test-qa-groups.py
+          python3 tools/ci/test-maven-retry.py
+      - name: Plan all groups or verify original full run and exact artifacts
+        id: groups
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR: ${{ inputs.reuse_failed_run }}
+        run: python3 tools/ci/qa-groups.py plan
+
+  build:
+    name: Build / ${{ matrix.edition }}
+    runs-on: ubuntu-24.04
+    needs: plan
+    if: ${{ !inputs.reuse_failed_run }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -31,20 +65,9 @@ jobs:
           - flavor: gefilte
             edition: Gefilte
     env:
-      ANDROID_SERIAL: emulator-5554
       FLAVOR: ${{ matrix.flavor }}
       EDITION: ${{ matrix.edition }}
     steps:
-      - name: Put Android SDK command-line tools on PATH
-        # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.
-        run: |
-          for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator"; do
-            printf '%s\n' "$d" >> "$GITHUB_PATH"
-          done
-          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          # Current runner images write AVDs where the emulator does not look; pin one place for both.
-          mkdir -p "$HOME/.android/avd"
-          printf 'ANDROID_AVD_HOME=%s\n' "$HOME/.android/avd" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -54,6 +77,7 @@ jobs:
           java-version: '17'
       - name: Restore Gradle and pinned Maven dependency caches
         id: shomer_dependencies
+        continue-on-error: true
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
@@ -65,6 +89,7 @@ jobs:
             shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.5.2-android-e2e-android-11-${{ matrix.flavor }}-
       - name: Restore checksum-pinned Gradle distribution
         id: gradle_distribution
+        continue-on-error: true
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/gradle-8.7.zip
@@ -73,6 +98,7 @@ jobs:
       - name: Install checksum-verified Gradle and Android tools
         run: |
           set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           cd "$RUNNER_TEMP"
           if ! printf '%s  %s\n' '544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d' "$RUNNER_TEMP/gradle-8.7.zip" | sha256sum --check --status; then
             curl --fail --show-error --silent --location --retry 2 \
@@ -83,21 +109,31 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/gradle-8.7/bin" >> "$GITHUB_PATH"
           sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
       - name: Save checksum-verified Gradle distribution
+        continue-on-error: true
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.gradle_distribution.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/gradle-8.7.zip
           key: ${{ steps.gradle_distribution.outputs.cache-primary-key }}
 
-      - name: Verify bounded Maven retry policy
-        run: python3 tools/ci/test-maven-retry.py
-      - name: Run this edition's privacy/unit suites and build debug and instrumentation APKs
+      - name: Run this edition's full privacy/unit suites and assemble shared APKs once
         run: |
           python3 tools/ci/maven-retry.py --test-results "app/build/test-results/test${EDITION}DebugUnitTest" -- \
             gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
             ":app:test${EDITION}DebugUnitTest" ":app:assemble${EDITION}Debug" \
             ":app:assemble${EDITION}DebugAndroidTest"
+      - name: Package exact source, edition and APK digests
+        run: python3 tools/ci/qa-groups.py package "$FLAVOR" "$GITHUB_SHA" "$RUNNER_TEMP/shared-apks"
+      - name: Share this edition's immutable APKs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmail-apks-${{ matrix.flavor }}
+          path: ${{ runner.temp }}/shared-apks
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
       - name: Save dependency cache from trusted successful build
+        continue-on-error: true
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.shomer_dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -106,15 +142,106 @@ jobs:
             ~/.gradle/caches/modules-2/metadata-*
             ~/.m2/repository/org/robolectric/android-all-instrumented
           key: ${{ steps.shomer_dependencies.outputs.cache-primary-key }}
-      - name: Exercise this edition's setup validation and soft keys offline
-        run: bash tools/ci/android-e2e.sh "$FLAVOR"
-      - name: Keep this edition's 240x320 pictures and test reports
+      - name: Keep the full unit test reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dmail-pictures-${{ matrix.flavor }}-attempt-${{ github.run_attempt }}
+          name: dmail-unit-${{ matrix.flavor }}-attempt-${{ github.run_attempt }}
           path: |
-            shots/${{ matrix.flavor }}/
             app/build/reports/tests/test${{ matrix.edition }}DebugUnitTest/
             app/build/test-results/test${{ matrix.edition }}DebugUnitTest/
           if-no-files-found: warn
+
+  android-11:
+    name: Android 11 / ${{ matrix.edition }} / ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    needs: [plan, build]
+    if: ${{ always() && needs.plan.result == 'success' && ((inputs.reuse_failed_run && needs.build.result == 'skipped') || (!inputs.reuse_failed_run && needs.build.result == 'success')) }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 44
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      ANDROID_SERIAL: emulator-5554
+      FLAVOR: ${{ matrix.flavor }}
+      GROUP: ${{ matrix.group }}
+      APK_COMMIT: ${{ needs.plan.outputs.apk_commit }}
+      APK_RUN: ${{ needs.plan.outputs.apk_run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Put Android SDK command-line tools on PATH
+        run: |
+          for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator"; do
+            printf '%s\n' "$d" >> "$GITHUB_PATH"
+          done
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          mkdir -p "$HOME/.android/avd"
+          printf 'ANDROID_AVD_HOME=%s\n' "$HOME/.android/avd" >> "$GITHUB_ENV"
+      - name: Download and verify the exact edition APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$APK_RUN" =~ ^[0-9]+$ && "$APK_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/shared-apks"
+          gh run download "$APK_RUN" --repo "$GITHUB_REPOSITORY" --name "dmail-apks-$FLAVOR" --dir "$RUNNER_TEMP/shared-apks"
+          python3 tools/ci/qa-groups.py verify "$FLAVOR" "$APK_COMMIT" "$RUNNER_TEMP/shared-apks"
+          printf 'DMAIL_APK_DIR=%s\n' "$RUNNER_TEMP/shared-apks" >> "$GITHUB_ENV"
+      - name: Restore Android 11 system image
+        id: image_cache
+        continue-on-error: true
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: shomer-android11-aosp-x86_64-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Exercise this edition's selected Android group offline
+        run: bash tools/ci/android-e2e.sh "$FLAVOR" "$GROUP"
+      - name: Save system image cache from one successful full-run group
+        continue-on-error: true
+        if: github.event_name != 'pull_request' && !inputs.reuse_failed_run && matrix.flavor == 'kosher' && matrix.group == 'setup' && steps.image_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: ${{ steps.image_cache.outputs.cache-primary-key }}
+      - name: Keep this group's native test logs and 240x320 evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmail-evidence-${{ matrix.flavor }}-${{ matrix.group }}-attempt-${{ github.run_attempt }}
+          path: |
+            shots/${{ matrix.flavor }}/${{ matrix.group }}/
+            ${{ runner.temp }}/emulator.log
+          if-no-files-found: warn
+
+  full-qa:
+    name: All mandatory D-Mail groups passed
+    runs-on: ubuntu-24.04
+    needs: [plan, build, android-11]
+    if: ${{ always() && !inputs.reuse_failed_run }}
+    steps:
+      - name: Require the exact full plan, every edition build/unit suite and every native group
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          GROUP_RESULT: ${{ needs.android-11.result }}
+        run: test "$PLAN_RESULT" = success && test "$BUILD_RESULT" = success && test "$GROUP_RESULT" = success
+
+  retested-qa:
+    name: Verified original D-Mail APKs and failed groups passed
+    runs-on: ubuntu-24.04
+    needs: [plan, build, android-11]
+    if: ${{ always() && inputs.reuse_failed_run }}
+    steps:
+      - name: Require verified original full-build evidence and every selected failed native group
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          GROUP_RESULT: ${{ needs.android-11.result }}
+        run: test "$PLAN_RESULT" = success && test "$BUILD_RESULT" = skipped && test "$GROUP_RESULT" = success

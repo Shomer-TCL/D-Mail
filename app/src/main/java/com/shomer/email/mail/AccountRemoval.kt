@@ -112,6 +112,7 @@ internal object AccountRemoval {
             { check(context.getSharedPreferences("imap_folder_choices", Context.MODE_PRIVATE)
                 .edit().remove(id).commit()) },
             { AttachmentOps.clearAccountCache(context, id) },
+            { com.shomer.email.ui.ShareTextSeed(context).clearAccount(id) },
             {
                 val db = MailDb.get(context)
                 ComposerJournal(context).clearCompletedAccount(id, db::hasFinishedComposer)

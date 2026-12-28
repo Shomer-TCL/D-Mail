@@ -12,6 +12,7 @@ import com.shomer.email.mail.SmtpRoute
 import com.shomer.email.mail.PendingTextBudget
 import com.shomer.email.mail.MailboxLimits
 import com.shomer.email.mail.BodyExtractor
+import com.shomer.email.mail.MailPartLimits
 import com.shomer.email.mail.UidPaging
 import com.shomer.email.mail.AttachmentState
 import com.shomer.email.mail.SearchCriteria
@@ -35,7 +36,7 @@ internal data class SearchCachePage(val rows: List<MailDb.CachedMessage>, val ne
  * end up in this cache.
  */
 class MailDb internal constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 11) {
+    SQLiteOpenHelper(context.applicationContext, "dmail.db", null, 12) {
 
     data class CachedMessage(
         val accountId: String,
@@ -66,7 +67,10 @@ class MailDb internal constructor(context: Context) :
         val replied: Boolean = false,
         val forwarded: Boolean = false,
         val listUnsubscribe: String? = null,
-        val attachmentState: AttachmentState = AttachmentState.UNKNOWN
+        val attachmentState: AttachmentState = AttachmentState.UNKNOWN,
+        val bodyPlainPartial: Boolean = false,
+        val bodyHtmlPartial: Boolean = false,
+        val attachmentMetadataPartial: Boolean = false
     ) {
         val hasReplyHeaders: Boolean get() =
             replyToAddresses != null && originalToAddresses != null && originalCcAddresses != null
@@ -138,6 +142,7 @@ class MailDb internal constructor(context: Context) :
         migrateReplyQuoteV9(db)
         migrateUnreadSummaryV10(db)
         migrateSeenV11(db)
+        migrateBodyCoverageV12(db)
     }
 
     private fun createPendingTables(db: SQLiteDatabase) {
@@ -186,6 +191,14 @@ class MailDb internal constructor(context: Context) :
         if (oldVersion < 9) migrateReplyQuoteV9(db)
         if (oldVersion < 10) migrateUnreadSummaryV10(db)
         if (oldVersion < 11) migrateSeenV11(db)
+        if (oldVersion < 12) migrateBodyCoverageV12(db)
+    }
+
+    /** Existing fetched rows were all-or-nothing. New coverage flags apply
+     * only to the disposable remote-message cache, never drafts/outbox. */
+    private fun migrateBodyCoverageV12(db: SQLiteDatabase) {
+        for (name in listOf("bodyPlainPartial", "bodyHtmlPartial", "attachmentMetadataPartial"))
+            ensureColumn(db, "messages", name, "INTEGER NOT NULL DEFAULT 0")
     }
 
     /** Only additive cache tables; no pending/draft/outbox/journal migration. */
@@ -294,9 +307,12 @@ class MailDb internal constructor(context: Context) :
                 "OR length(replyToAddresses)>${MailboxLimits.ADDRESS_HEADER} OR length(originalToAddresses)>${MailboxLimits.ADDRESS_HEADER} " +
                 "OR length(originalCcAddresses)>${MailboxLimits.ADDRESS_HEADER}")
             db.execSQL("UPDATE messages SET bodyPlain=NULL, bodyHtml=NULL, bodyFetched=0, blockedParts=0, " +
-                "attachmentsJson=NULL WHERE length(CAST(COALESCE(bodyPlain,'') AS BLOB)) + " +
-                "length(CAST(COALESCE(bodyHtml,'') AS BLOB)) > ${BodyExtractor.MAX_BODY_BYTES} " +
-                "OR length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $MAX_ATTACHMENT_METADATA_BYTES")
+                "attachmentsJson=NULL,bodyPlainPartial=0,bodyHtmlPartial=0,attachmentMetadataPartial=0 " +
+                "WHERE length(CAST(COALESCE(bodyPlain,'') AS BLOB)) + " +
+                "length(CAST(COALESCE(bodyHtml,'') AS BLOB)) > ${BodyExtractor.MAX_BODY_BYTES}")
+            // Metadata overflow is independent: it must not destroy readable text.
+            db.execSQL("UPDATE messages SET attachmentsJson=NULL,attachmentMetadataPartial=1 " +
+                "WHERE length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $MAX_ATTACHMENT_METADATA_BYTES")
             trimBodyCache(db, -1)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
@@ -802,7 +818,8 @@ class MailDb internal constructor(context: Context) :
             arrayOf(protectedRowId.toString())).use { if (it.moveToFirst()) it.getString(0) else null }
         for ((id, keep) in CacheFairShare.retain(counts, MAX_CACHE_BODIES, protectedAccount)) {
             if (keep < counts.getValue(id)) db.execSQL(
-                "UPDATE messages SET bodyPlain=NULL,bodyHtml=NULL,bodyFetched=0,blockedParts=0,attachmentsJson=NULL " +
+                "UPDATE messages SET bodyPlain=NULL,bodyHtml=NULL,bodyFetched=0,blockedParts=0,attachmentsJson=NULL," +
+                    "bodyPlainPartial=0,bodyHtmlPartial=0,attachmentMetadataPartial=0 " +
                     "WHERE rowid IN (SELECT rowid FROM messages WHERE accountId=? AND bodyFetched<>0 " +
                     "ORDER BY CASE WHEN rowid=? THEN 0 ELSE 1 END,rowid DESC LIMIT -1 OFFSET ?)",
                 arrayOf(id, protectedRowId, keep))
@@ -981,8 +998,8 @@ class MailDb internal constructor(context: Context) :
             e.listUnsubscribe?.let { put("listUnsubscribe", ListUnsubscribe.cachedHeader(arrayOf(it))) }
             // Only overwrite threading headers when the fetch brought them.
             if (e.messageId.isNotEmpty()) put("messageId", MailboxLimits.thread(e.messageId))
-            if (e.inReplyTo.isNotEmpty()) put("inReplyTo", MailboxLimits.thread(e.inReplyTo))
-            if (e.refs.isNotEmpty()) put("refs", MailboxLimits.thread(e.refs))
+            if (e.inReplyTo.isNotEmpty()) put("inReplyTo", MailboxLimits.threadChain(e.inReplyTo))
+            if (e.refs.isNotEmpty()) put("refs", MailboxLimits.threadChain(e.refs))
         }
         val updated = db.update(
             "messages", cv,
@@ -1000,30 +1017,52 @@ class MailDb internal constructor(context: Context) :
     @Synchronized
     fun saveBody(
         accountId: String, folder: String, uid: Long,
-        plain: String?, html: String?, blockedParts: Int, attachmentsJson: String?, uidValidity: Long
-    ) {
-        if (accountRemoved(accountId)) return
+        plain: String?, html: String?, blockedParts: Int, attachmentsJson: String?, uidValidity: Long,
+        plainPartial: Boolean = false, htmlPartial: Boolean = false, attachmentsPartial: Boolean = false
+    ): Boolean {
+        if (accountRemoved(accountId)) return false
         val bytes = (plain?.toByteArray(Charsets.UTF_8)?.size ?: 0).toLong() +
             (html?.toByteArray(Charsets.UTF_8)?.size ?: 0)
-        if (bytes > BodyExtractor.MAX_BODY_BYTES ||
-            (attachmentsJson?.toByteArray(Charsets.UTF_8)?.size ?: 0) > MAX_ATTACHMENT_METADATA_BYTES) return
+        if (bytes > BodyExtractor.MAX_BODY_BYTES) return false
+        // Keep the exact prefix of metadata whose original part indexes fit
+        // the independent cache budget. Omission never makes the body fail.
+        val metadataTooLarge =
+            (attachmentsJson?.toByteArray(Charsets.UTF_8)?.size ?: 0) > MAX_ATTACHMENT_METADATA_BYTES
+        val safeMetadata = if (!metadataTooLarge) attachmentsJson else runCatching {
+            val input = org.json.JSONArray(attachmentsJson)
+            val out = org.json.JSONArray()
+            var used = 2 // []
+            for (index in 0 until minOf(input.length(), MailPartLimits.MAX_READER_PARTS)) {
+                val element = input.getJSONObject(index)
+                val added = element.toString().toByteArray(Charsets.UTF_8).size + if (index == 0) 0 else 1
+                if (used + added > MAX_ATTACHMENT_METADATA_BYTES) break
+                out.put(element)
+                used += added
+            }
+            out.toString()
+        }.getOrNull()
         val cv = ContentValues().apply {
             put("bodyPlain", plain)
             put("bodyHtml", html)
             put("blockedParts", blockedParts)
             put("bodyFetched", 1)
-            put("attachmentsJson", attachmentsJson)
+            put("attachmentsJson", safeMetadata)
+            put("bodyPlainPartial", if (plainPartial) 1 else 0)
+            put("bodyHtmlPartial", if (htmlPartial) 1 else 0)
+            put("attachmentMetadataPartial", if (attachmentsPartial || metadataTooLarge) 1 else 0)
         }
         val db = writableDatabase
         db.beginTransaction()
         try {
             val args = arrayOf(accountId, folder, uid.toString(), uidValidity.toString())
-            if (db.update("messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?", args) > 0) {
+            val saved = db.update("messages", cv, "accountId=? AND folder=? AND uid=? AND uidValidity=?", args) > 0
+            if (saved) {
                 val keep = db.rawQuery("SELECT rowid FROM messages WHERE accountId=? AND folder=? AND uid=? AND uidValidity=?", args)
                     .use { c -> check(c.moveToFirst()); c.getLong(0) }
                 trimBodyCache(db, keep)
             }
             db.setTransactionSuccessful()
+            return saved
         } finally { db.endTransaction() }
     }
 
@@ -1272,14 +1311,16 @@ class MailDb internal constructor(context: Context) :
         // Check them in SQLite before copying into Android's CursorWindow.
         val max = com.shomer.email.mail.BodyExtractor.MAX_BODY_BYTES
         val tooLarge = "(length(CAST(COALESCE(bodyPlain,'') AS BLOB)) + " +
-            "length(CAST(COALESCE(bodyHtml,'') AS BLOB)) > $max OR " +
-            "length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $max)"
+            "length(CAST(COALESCE(bodyHtml,'') AS BLOB)) > $max)"
+        val metadataTooLarge = "length(CAST(COALESCE(attachmentsJson,'') AS BLOB)) > $MAX_ATTACHMENT_METADATA_BYTES"
         val cols = listColumns + arrayOf(checkedAddressColumn("replyToAddresses"), checkedAddressColumn("originalToAddresses"),
             checkedAddressColumn("originalCcAddresses"), "bodyFetched", "blockedParts",
             "CASE WHEN length(listUnsubscribe)>${ListUnsubscribe.MAX_HEADER_LENGTH} THEN '' ELSE listUnsubscribe END AS listUnsubscribe",
             "CASE WHEN $tooLarge THEN NULL ELSE bodyPlain END AS bodyPlain",
             "CASE WHEN $tooLarge THEN NULL ELSE bodyHtml END AS bodyHtml",
-            "CASE WHEN $tooLarge THEN NULL ELSE attachmentsJson END AS attachmentsJson",
+            "CASE WHEN $metadataTooLarge THEN NULL ELSE attachmentsJson END AS attachmentsJson",
+            "bodyPlainPartial", "bodyHtmlPartial",
+            "(attachmentMetadataPartial<>0 OR $metadataTooLarge) AS attachmentMetadataPartial",
             "$tooLarge AS bodyTooLarge")
         readableDatabase.query(
             "messages", cols,
@@ -1558,7 +1599,10 @@ class MailDb internal constructor(context: Context) :
         originalToAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalToAddresses")) else null,
         originalCcAddresses = if (includeBody) c.getString(c.getColumnIndexOrThrow("originalCcAddresses")) else null,
         listUnsubscribe = if (includeBody) c.getString(c.getColumnIndexOrThrow("listUnsubscribe")) else null,
-        attachmentState = AttachmentState.fromStorage(c.getInt(c.getColumnIndexOrThrow("attachmentState")))
+        attachmentState = AttachmentState.fromStorage(c.getInt(c.getColumnIndexOrThrow("attachmentState"))),
+        bodyPlainPartial = includeBody && c.getInt(c.getColumnIndexOrThrow("bodyPlainPartial")) != 0,
+        bodyHtmlPartial = includeBody && c.getInt(c.getColumnIndexOrThrow("bodyHtmlPartial")) != 0,
+        attachmentMetadataPartial = includeBody && c.getInt(c.getColumnIndexOrThrow("attachmentMetadataPartial")) != 0
     )
 
     // ---- Drafts and outbox ----

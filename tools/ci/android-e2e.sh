@@ -2,17 +2,28 @@
 set -euo pipefail
 trap 'echo "android-e2e.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 
-# Run exactly one edition for matrix CI, or all four with no argument as before.
+# CI runs one edition and one independent group with verified shared APKs.
+# Local use with one/no arguments still runs the entire previous suite.
 flavors=(kosher plus pro gefilte)
-if (( $# > 1 )); then
-  echo "Usage: $0 [kosher|plus|pro|gefilte]" >&2
+group=all
+if (( $# > 2 )); then
+  echo "Usage: $0 [kosher|plus|pro|gefilte [group]]" >&2
   exit 2
 fi
-if (( $# == 1 )); then
+if (( $# >= 1 )); then
   case "$1" in
     kosher|plus|pro|gefilte) flavors=("$1") ;;
     *) echo "Unknown D-Mail edition: $1" >&2; exit 2 ;;
   esac
+fi
+if (( $# == 2 )); then group=$2; fi
+selection=
+if [[ "$group" != all ]]; then
+  selection=$(python3 tools/ci/qa-groups.py select "$group" | jq -er '.selector')
+fi
+if [[ -n "${DMAIL_APK_DIR:-}" ]]; then
+  (( ${#flavors[@]} == 1 ))
+  python3 tools/ci/qa-groups.py verify "${flavors[0]}" "${APK_COMMIT:?}" "$DMAIL_APK_DIR"
 fi
 
 # Use a fresh, non-Google AOSP device. Do not point this check at a physical phone.
@@ -67,40 +78,77 @@ adb shell wm density 160
 
 shopt -s nullglob
 failed=
+# The old black-box setup disabled soft keyboards before the instrumentation.
+# Native groups now run on independent fresh devices, so preserve that fixture
+# without making every group repeat the setup smoke or depend on another APK.
+adb shell settings put secure show_ime_with_hard_keyboard 0
+for ime in $(adb shell ime list -s | tr -d '\r'); do
+  adb shell ime disable "$ime"
+done
+
 for flavor in "${flavors[@]}"; do
-  apks=(app/build/outputs/apk/"$flavor"/debug/*.apk)
-  (( ${#apks[@]} == 1 ))
+  if [[ -n "${DMAIL_APK_DIR:-}" ]]; then
+    apks=("$DMAIL_APK_DIR/app.apk")
+    tests=("$DMAIL_APK_DIR/test.apk")
+  else
+    apks=(app/build/outputs/apk/"$flavor"/debug/*.apk)
+    tests=(app/build/outputs/apk/androidTest/"$flavor"/debug/*.apk)
+  fi
+  (( ${#apks[@]} == 1 && ${#tests[@]} == 1 ))
   case "$flavor" in
     kosher) package=com.shomer.email ;;
     *) package="com.shomer.email.$flavor" ;;
   esac
+  evidence="shots/$flavor/$group"
+  mkdir -p "$evidence"
   adb install "${apks[0]}"
-  python3 tools/ci/android_smoke.py "$package"
 
-  # Real soft-key presses on a screen of the phone's size, with a picture of each screen.
-  tests=(app/build/outputs/apk/androidTest/"$flavor"/debug/*.apk)
-  (( ${#tests[@]} == 1 ))
+  # Keep the original external, fresh-account setup test as a mandatory
+  # group for every edition, and the full local-run mode.
+  if [[ "$group" == setup || "$group" == all ]]; then
+    python3 tools/ci/android_smoke.py "$package" | tee "$evidence/setup.txt"
+    if [[ "$group" == setup ]]; then
+      adb shell am force-stop "$package"
+      continue
+    fi
+  fi
+
   adb install "${tests[0]}"
   adb shell wm size 240x320
-  instrument_status=0
-  result=$(timeout 720s adb shell am instrument -w "$package.test/androidx.test.runner.AndroidJUnitRunner") || instrument_status=$?
-  printf '%s\n' "$result"
-  (( instrument_status == 0 )) || failed+=" $flavor"
-  mkdir -p "shots/$flavor"
-  if ! adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "shots/$flavor"; then
-    echo "Could not retrieve the $flavor device evidence" >&2
-    failed+=" $flavor"
+  runner_args=()
+  if [[ "$group" != all ]]; then
+    [[ -n "$selection" ]]
+    runner_args=(-e class "$selection")
   fi
-  pictures=("shots/$flavor/"*.png)
-  if (( ${#pictures[@]} == 0 )); then
-    echo "No $flavor device screenshots were produced" >&2
-    failed+=" $flavor"
+  instrument_status=0
+  # Raw status bundles allow the guard to prove that every selected test
+  # actually ran, not just accept a runner's successful zero-test result.
+  timeout 720s adb shell am instrument -w -r "${runner_args[@]}" \
+    "$package.test/androidx.test.runner.AndroidJUnitRunner" > "$evidence/instrumentation.txt" 2>&1 || instrument_status=$?
+  cat "$evidence/instrumentation.txt"
+  if (( instrument_status != 0 )) || ! python3 tools/ci/qa-groups.py verify-result "$group" "$evidence/instrumentation.txt"; then
+    failed+=" $flavor/$group"
+  fi
+
+  # Some independent classes emit no images by design; keep all images and
+  # logs that they actually produce. keys-main is mandatory for every edition
+  # and produces the original screen-by-screen proof, so each edition still
+  # must provide nonempty screenshots, as in the previous aggregate check.
+  if adb shell run-as "$package" test -d files/shots; then
+    if ! adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "$evidence"; then
+      echo "Could not retrieve the $flavor/$group device evidence" >&2
+      failed+=" $flavor/$group"
+    fi
+  fi
+  pictures=("$evidence/"*.png)
+  if [[ "$group" == keys-main || "$group" == all ]] && (( ${#pictures[@]} == 0 )); then
+    echo "No $flavor/$group required device screenshots were produced" >&2
+    failed+=" $flavor/$group"
   fi
   for picture in "${pictures[@]}"; do
-    [[ -s "$picture" ]] || failed+=" $flavor"
+    [[ -s "$picture" ]] || failed+=" $flavor/$group"
   done
   adb shell wm size reset
-  grep -q '^OK (' <<<"$result" || failed+=" $flavor"
   adb shell am force-stop "$package"
 done
 if [[ -n $failed ]]; then echo "Device checks failed in:$failed" >&2; exit 1; fi

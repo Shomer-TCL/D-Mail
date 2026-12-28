@@ -353,8 +353,9 @@ class SafeWebView @JvmOverloads constructor(
         }
         val footer = if (prepared.limited) "<p><i>${ReaderMarkup.escape(limitedText)}</i></p>" else ""
         val body = prepared.body
+        val notice = prepared.sourceNotice?.let { "<p><i>${ReaderMarkup.escape(it)}</i></p>" }.orEmpty()
         val doc = "<html><head>${headMeta(prepared.resources.isNotEmpty())}<style>${baseCss()}</style></head>" +
-            "<body>$body$footer</body></html>"
+            "<body>$notice$body$footer</body></html>"
         loadDataWithBaseURL(page, doc, "text/html", "utf-8", null)
     }
 

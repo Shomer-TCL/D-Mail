@@ -47,6 +47,75 @@ class ReaderCachePolicyTest {
         assertEquals(expected.truncated, prepared.shortened)
     }
 
+    @Test fun selectedCompleteAlternateAndPartialPlainHaveTruthfulComposeCoverage() {
+        val partial = row.copy(bodyPlainPartial = true)
+        assertTrue(ReaderCachePolicy.prepareCompose(partial).shortened)
+        assertEquals(row.bodyPlain, ReaderCachePolicy.prepareCompose(partial).bodyText)
+        val completeHtml = partial.copy(bodyHtml = "<p>Complete alternate</p>")
+        assertEquals("Complete alternate", ReaderCachePolicy.prepareCompose(completeHtml).bodyText)
+        assertFalse(ReaderCachePolicy.prepareCompose(completeHtml).shortened)
+        val partialHtml = completeHtml.copy(bodyHtmlPartial = true)
+        assertEquals(row.bodyPlain, ReaderCachePolicy.prepareCompose(partialHtml).bodyText)
+        assertTrue(ReaderCachePolicy.prepareCompose(partialHtml).shortened)
+        val evicted = partial.copy(bodyPlain = null, bodyFetched = false, bodyPlainPartial = false, seen = false)
+        val retained = ReaderCachePolicy.preserveDisplayedBody(evicted, partial)
+        assertTrue(retained.bodyFetched)
+        assertTrue(retained.bodyPlainPartial)
+        assertFalse(retained.seen)
+        assertEquals(partial.bodyPlain, retained.bodyPlain)
+        assertEquals(evicted.copy(uid = 12L),
+            ReaderCachePolicy.preserveDisplayedBody(evicted.copy(uid = 12L), partial))
+    }
+
+    @Test fun partialQuotedHistoryRendersCurrentAndThreeNewestWithoutPretendingComplete() {
+        val text = "Current reply\n\nOn Monday, One wrote:\n> newest\n" +
+            "> On Sunday, Two wrote:\n>> second\n" +
+            ">> On Saturday, Three wrote:\n>>> third\n" +
+            ">>> On Friday, Four wrote:\n>>>> HIDDEN_OLDEST " + "x".repeat(200_000)
+        val first = ReaderMarkup.prepare(text, null, SafeWebView.RenderMode.TEXT, false, false, emptyMap(),
+            plainPartial = true)
+        assertTrue(first.body.contains("Current reply"))
+        assertTrue(first.body.contains("newest"))
+        assertTrue(first.body.contains("second"))
+        assertTrue(first.body.contains("third"))
+        assertFalse(first.body.contains("HIDDEN_OLDEST"))
+        assertEquals(4, first.quoteCount)
+        assertEquals(ReaderMarkup.Action.MoreQuotes(3), first.actions.values.single())
+        assertNotNull(first.sourceNotice)
+        // Both MIME alternatives may be partial: formatted editions must
+        // not choose a one-character HTML remainder instead of compaction.
+        for (mode in SafeWebView.RenderMode.entries) {
+            val both = ReaderMarkup.prepare(text, "<", mode, false, false, emptyMap(),
+                plainPartial = true, htmlPartial = true)
+            assertTrue(both.body.contains("Current reply"))
+            assertEquals(4, both.quoteCount)
+            assertFalse(both.body.contains("HIDDEN_OLDEST"))
+            assertNotNull(both.sourceNotice)
+        }
+        val next = ReaderMarkup.prepare(text, null, SafeWebView.RenderMode.TEXT, false, false, emptyMap(),
+            quoteLimit = 6, plainPartial = true)
+        assertTrue(next.body.contains("HIDDEN_OLDEST"))
+        assertNotNull(next.sourceNotice)
+        val inline = ReaderMarkup.prepare("Current\n> prior\nInline current response", null,
+            SafeWebView.RenderMode.TEXT, false, false, emptyMap(), plainPartial = true)
+        assertTrue(inline.body.contains("Inline current response"))
+        assertNotNull(inline.sourceNotice)
+    }
+
+    @Test fun oversizedPreferredHtmlDoesNotReplaceCompletePlainInAnyReaderMode() {
+        for (mode in SafeWebView.RenderMode.entries) {
+            val prepared = ReaderMarkup.prepare("Complete plain reply", "<p>Unreliable clipped HTML</p>", mode,
+                false, false, emptyMap(), htmlPartial = true)
+            assertTrue(prepared.body.contains("Complete plain reply"))
+            assertFalse(prepared.body.contains("Unreliable clipped HTML"))
+            if (mode.images) assertNotNull(prepared.sourceNotice)
+        }
+        val inverse = ReaderMarkup.prepare("Incomplete plain", "<p>Complete alternate</p>",
+            SafeWebView.RenderMode.TEXT, false, false, emptyMap(), plainPartial = true)
+        assertTrue(inverse.body.contains("Complete alternate"))
+        assertFalse(inverse.body.contains("Incomplete plain"))
+    }
+
     @Test fun oldBodyLaneCannotReplaceACachedVisitAndLatestTargetStillGetsItsOwnResult() {
         val lane = ReaderBodyLane<Result<MailDb.CachedMessage?>>()
         val first = ReaderBodyLane.Target(11L, 1L)

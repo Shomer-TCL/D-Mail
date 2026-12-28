@@ -93,6 +93,41 @@ class ReaderRasterDeviceTest {
             ReaderImages.decode(ByteArray(2 * 1024 * 1024 + 1), 1024, 150_000))
     }
 
+    @Test fun diskPreviewDownsamplesPanoramaBeyondLegacyWidthAndSourceBytes() {
+        if (!FlavorConfig.IMAGES) return
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File.createTempFile("wide-raster-", ".jpg", ctx.cacheDir)
+        try {
+            // Small pixel allocation despite the wide dimension. Padding after
+            // valid JPEG data exercises the production file decoder above 2 MiB.
+            file.writeBytes(fixture(10_000, 16, alpha = false))
+            file.appendBytes(ByteArray(2 * 1024 * 1024 + 1))
+            val result = ReaderImages.decode(file, 256 * 1024, 150_000)
+            assertTrue(result is ReaderImages.Decode.Ready)
+            val raster = (result as ReaderImages.Decode.Ready).raster
+            assertTrue(raster.pixels <= 150_000L)
+            assertTrue(raster.bytes.size <= 256 * 1024)
+        } finally { file.delete() }
+    }
+
+    @Test fun moreThanEightImageReferencesRemainAvailableWithoutRetainingAllRasters() {
+        if (!FlavorConfig.IMAGES) return
+        val urls = (1..12).map { "cid:extra-$it" }
+        val markup = urls.joinToString("") { "<img src="$it">" }
+        val prepared = ReaderMarkup.prepare(null, markup, SafeWebView.RenderMode.HTML, false, false, emptyMap())
+        assertEquals(urls, prepared.sources.urls)
+        assertTrue(prepared.resources.isEmpty())
+        assertEquals(8, ReaderImages.automaticSources(SafeWebView.RenderMode.HTML, true,
+            urls, emptySet(), emptySet(), emptySet()).size)
+        val auto = ReaderMarkup.prepare(null, markup, SafeWebView.RenderMode.HTML, false, false, emptyMap(),
+            imagePresentation = ReaderMarkup.ImagePresentation(automaticEnabled = true))
+        val actionable = auto.actions.values.filterIsInstance<ReaderMarkup.Action.Image>().map { it.source }
+        assertTrue(actionable.containsAll(urls.drop(8)))
+        val attempted = urls.take(8).toSet()
+        assertTrue(ReaderImages.automaticSources(SafeWebView.RenderMode.HTML, true,
+            urls, attempted, emptySet(), emptySet()).isEmpty())
+    }
+
     @Test fun explicitOriginalSaveKeepsFullSyntheticFileAndDoesNotPublishWhenOwnershipLost() {
         if (!ReaderOriginalImage.maySave()) {
             assertTrue(runCatching { HttpFetcher.originalTo("https://example.test/shape.png", File("unused")) }

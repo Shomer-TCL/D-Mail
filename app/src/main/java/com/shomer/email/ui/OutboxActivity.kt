@@ -41,6 +41,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -665,6 +667,8 @@ class OutboxActivity : SoftKeyActivity() {
         if (!FlavorConfig.ATTACHMENTS || legacySelected != selected) { changed(); return }
         runAction({
             val owner = checkedAccount().first?.account ?: return@runAction null
+            val jobContext = currentCoroutineContext()
+            fun checkActive() = jobContext.ensureActive()
             val temp = File.createTempFile("outbox-file-", ".part", cacheDir)
             try {
                 val ok = SentCopy.withLocalCopy(this, accountId, selected) { file ->
@@ -672,7 +676,11 @@ class OutboxActivity : SoftKeyActivity() {
                         val message = MimeMessage(Session.getInstance(java.util.Properties()), stream)
                         val part = BodyExtractor.matchesAttachment(message, meta) ?: return@use false
                         part.inputStream.use { input ->
-                            temp.outputStream().use { output -> AttachmentCache.copyBounded(input, output) }
+                            temp.outputStream().use { output ->
+                                com.shomer.email.attach.FileTransfer.copy(input, output,
+                                    checkActive = ::checkActive,
+                                    checkSpace = com.shomer.email.attach.FileTransfer.diskGuard(temp))
+                            }
                         }
                         true
                     }
@@ -682,7 +690,7 @@ class OutboxActivity : SoftKeyActivity() {
                         AccountRemoval.withCurrentAccount(this, owner) {
                             SentCopy.withLocalCopy(this, accountId, selected) { publish() } == true
                         } == true
-                    })
+                    }, checkActive = ::checkActive)
             } finally { temp.delete() }
         }) { path -> if (path != null) Toast.makeText(this, getString(R.string.att_saved_fmt, path), Toast.LENGTH_LONG).show()
             else toast(R.string.att_save_failed) }
@@ -693,6 +701,8 @@ class OutboxActivity : SoftKeyActivity() {
         val meta = expected.files.getOrNull(index) ?: return
         runAction({
             val owner = checkedAccount().first?.account ?: return@runAction null
+            val jobContext = currentCoroutineContext()
+            fun checkActive() = jobContext.ensureActive()
             val temp = File.createTempFile("outbox-file-", ".part", cacheDir)
             try {
                 val ok = ComposerJournal.withPendingFiles {
@@ -700,7 +710,11 @@ class OutboxActivity : SoftKeyActivity() {
                         val file = File(meta.path).canonicalFile
                         if (file.parentFile != PendingMail.dir(this).canonicalFile || !file.isFile) false else {
                             file.inputStream().use { input ->
-                                temp.outputStream().use { output -> AttachmentCache.copyBounded(input, output) }
+                                temp.outputStream().use { output ->
+                                com.shomer.email.attach.FileTransfer.copy(input, output,
+                                    checkActive = ::checkActive,
+                                    checkSpace = com.shomer.email.attach.FileTransfer.diskGuard(temp))
+                            }
                             }
                             true
                         }
@@ -711,7 +725,7 @@ class OutboxActivity : SoftKeyActivity() {
                         AccountRemoval.withCurrentAccount(this, owner) {
                             if (checkedRow(expected)) publish() else false
                         } == true
-                    })
+                    }, checkActive = ::checkActive)
             } finally { temp.delete() }
         }) { path -> if (path != null) Toast.makeText(this, getString(R.string.att_saved_fmt, path), Toast.LENGTH_LONG).show()
             else toast(R.string.att_save_failed) }
@@ -816,7 +830,7 @@ class OutboxActivity : SoftKeyActivity() {
             db.pending(PendingMail.OUTBOX, expected.id) == expected
     }
 
-    private fun <T> runAction(work: () -> T, complete: (T) -> Unit) {
+    private fun <T> runAction(work: suspend () -> T, complete: (T) -> Unit) {
         if (!ownsAccount() || action?.isActive == true || !resumed()) { changed(); return }
         loading?.cancel()
         loading = null
@@ -826,6 +840,8 @@ class OutboxActivity : SoftKeyActivity() {
                 if (resumed() && ownsAccount()) complete(value)
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: com.shomer.email.attach.FileTransfer.NoSpace) {
+                if (resumed()) toast(R.string.att_storage_full)
             } catch (_: Exception) {
                 if (resumed()) toast(R.string.outbox_action_failed)
             } finally {

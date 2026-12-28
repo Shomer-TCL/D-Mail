@@ -13,20 +13,21 @@ internal object ReaderImages {
     const val HOST = "dmail-images.invalid"
     const val ORIGIN = "https://$HOST"
     const val MAX_IMAGES = 8
+    const val MAX_REFERENCES = 128
     const val MAX_SOURCE_CHARS = 2048
     const val MAX_IMAGE_BYTES = 1024 * 1024
     const val MAX_TOTAL_BYTES = 2 * 1024 * 1024
     const val MAX_IMAGE_PIXELS = 500_000L
     const val MAX_TOTAL_PIXELS = 1_200_000L
-    private const val MAX_SOURCE_SIDE = 8192
-    private const val MAX_SOURCE_PIXELS = 32_000_000L
+    private const val MAX_SOURCE_SIDE = 131_072
+    private const val MAX_SOURCE_PIXELS = 128_000_000L
     private const val MAX_RENDER_WIDTH = 480
     private const val MAX_RENDER_HEIGHT = 1024
     private const val MIN_ENCODED_BUDGET = 1024
 
     data class Raster(val bytes: ByteArray, val mime: String, val pixels: Long)
     data class Sources(val urls: List<String> = emptyList(), val limited: Boolean = false)
-    enum class Failure { TOO_LARGE, UNSUPPORTED, RETRYABLE, BUDGET }
+    enum class Failure { TOO_LARGE, UNSUPPORTED, RETRYABLE, BUDGET, NO_SPACE, BUSY }
     sealed interface Decode {
         data class Ready(val raster: Raster) : Decode
         data class Refused(val reason: Failure) : Decode
@@ -49,7 +50,7 @@ internal object ReaderImages {
         return sources.asSequence().distinct()
             .filter { allowedReference(it) && it !in attempted && it !in loaded && it !in failed }
             .filter { if (embedded(it)) mode.autoEmbedded else mode.autoRemote }
-            .take(MAX_IMAGES).toList()
+            .take((MAX_IMAGES - attempted.size).coerceAtLeast(0)).toList()
     }
 
     /** Divide the retained budget across the message's known allowed sources.
@@ -123,7 +124,7 @@ internal object ReaderImages {
         }
     }
 
-    private fun ceilDiv(n: Int, d: Int) = (n + d - 1) / d
+    private fun ceilDiv(n: Int, d: Int) = ((n.toLong() + d - 1) / d).toInt()
 
     /** Compute a power-of-two pre-decode sample using worst-case rounded bounds. */
     fun sampleFor(width: Int, height: Int, maxPixels: Long): Int? {
@@ -156,15 +157,31 @@ internal object ReaderImages {
         fun result(): ByteArray = sink.toByteArray()
     }
 
+    /** Legacy injected in-memory fixture; production uses the disk decoder. */
     fun decode(bytes: ByteArray, maxBytes: Int, maxPixels: Long, checkActive: () -> Unit = {}): Decode {
         if (bytes.isEmpty()) return Decode.Refused(Failure.UNSUPPORTED)
         if (bytes.size > ImageSource.MAX_BYTES) return Decode.Refused(Failure.TOO_LARGE)
+        return decodeSampled(maxBytes, maxPixels, checkActive) { opts ->
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }
+    }
+
+    fun decode(file: java.io.File, maxBytes: Int, maxPixels: Long, checkActive: () -> Unit = {}): Decode {
+        if (!file.isFile || file.length() <= 0L) return Decode.Refused(Failure.UNSUPPORTED)
+        if (file.length() > ImageSource.MAX_PREVIEW_FILE_BYTES) return Decode.Refused(Failure.TOO_LARGE)
+        return decodeSampled(maxBytes, maxPixels, checkActive) { opts ->
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }
+    }
+
+    private fun decodeSampled(maxBytes: Int, maxPixels: Long, checkActive: () -> Unit,
+                              decode: (BitmapFactory.Options) -> Bitmap?): Decode {
         val byteLimit = minOf(MAX_IMAGE_BYTES, maxBytes)
         if (byteLimit < MIN_ENCODED_BUDGET || maxPixels <= 0) return Decode.Refused(Failure.BUDGET)
         try {
             checkActive()
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true; inScaled = false }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            decode(bounds)
             val width = bounds.outWidth
             val height = bounds.outHeight
             if (width <= 0 || height <= 0) return Decode.Refused(Failure.UNSUPPORTED)
@@ -183,7 +200,7 @@ internal object ReaderImages {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                     inScaled = false
                 }
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                val bitmap = decode(options)
                     ?: return Decode.Refused(Failure.UNSUPPORTED)
                 try {
                     checkActive()
@@ -218,7 +235,7 @@ internal object ReaderImages {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: OutOfMemoryError) {
-            return Decode.Refused(Failure.TOO_LARGE)
+            return Decode.Refused(Failure.BUDGET)
         } catch (_: Exception) {
             return Decode.Refused(Failure.UNSUPPORTED)
         }

@@ -99,8 +99,21 @@ class MarkMailboxReadTest {
         assertNotNull(done.failure)
     }
 
+    @Test fun longThreadReferencesKeepCompleteMostRecentIdentifiersAndNormalGroupsFit() {
+        val ids = (1..60).map { "<message-$it@example.test>" }
+        val bounded = MailboxLimits.threadChain(ids.joinToString(" "))
+        assertTrue(bounded.length <= MailboxLimits.THREAD_HEADER)
+        assertTrue(bounded.endsWith(ids.last()))
+        assertTrue(bounded.split(" ").all { it in ids })
+        val addresses = (1..120).joinToString(", ") { "person-$it@example.test" }
+        val stored = MailboxLimits.addressHeader(arrayOf(addresses))
+        assertEquals(addresses, stored)
+        val reply = checkNotNull(ReplyRouting.pick("mine@example.test", "sender@example.test", "", stored, "", true))
+        assertTrue(reply.cc.contains("person-120@example.test"))
+    }
+
     @Test fun oversizedAddressCannotBecomeReplyFallbackOrTruncatedRecipients() {
-        val tooLarge = MailboxLimits.addressHeader(arrayOf("friend@example.test,".repeat(200)))
+        val tooLarge = MailboxLimits.addressHeader(arrayOf("friend@example.test,".repeat(MailboxLimits.ADDRESS_HEADER / 20 + 10)))
         assertEquals(MailboxLimits.HEADER_TOO_LARGE, tooLarge)
         assertNull(ReplyRouting.pick("mine@example.test", "sender@example.test", tooLarge, "", "", false))
         assertNull(ReplyRouting.pick("mine@example.test", "sender@example.test", "", tooLarge, "", true))

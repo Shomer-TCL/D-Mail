@@ -432,20 +432,22 @@ internal class MailSyncEngine(
         withContext(Dispatchers.IO) {
             loadRoster()
             val cached = cachedMessage(entry, folder, validity, uid)
-            if (cached?.bodyFetched == true || cached?.bodyTooLarge == true) return@withContext cached
+            if (cached?.bodyFetched == true && !cached.bodyTooLarge) return@withContext cached
             requireResult(coordinator.submit(bodyOp, MailSyncCoordinator.Request(identity(entry), folder,
                 MailSyncCoordinator.Parameters.Body(validity, uid), priority)) { lease ->
                 // Prefetch may have completed while the request was queued.
                 val current = cachedMessage(entry, folder, validity, uid)
-                if (current?.bodyFetched == true || current?.bodyTooLarge == true) return@submit current
+                if (current?.bodyFetched == true && !current.bodyTooLarge) return@submit current
                 val full = transport.body(entry.account, folder, validity, uid) ?: return@submit null
                 lease.ensureCurrent()
                 withCache(entry) { db ->
                     if (db.mailboxUidValidity(entry.account.id, folder) != validity || full.envelope.uid != uid ||
                         full.envelope.uidValidity != validity) throw ImapService.MailboxChanged()
                     db.upsertEnvelope(entry.account.id, folder, full.envelope)
-                    db.saveBody(entry.account.id, folder, uid, full.body.plain, full.body.html,
-                        full.body.blockedParts, AttachmentOps.metasToJson(full.body.attachments), validity)
+                    if (!db.saveBody(entry.account.id, folder, uid, full.body.plain, full.body.html,
+                        full.body.blockedParts, AttachmentOps.metasToJson(full.body.attachments), validity,
+                        full.body.plainPartial, full.body.htmlPartial, full.body.attachmentsPartial))
+                        throw ImapService.MailboxChanged()
                     db.message(entry.account.id, folder, uid, validity)
                 }
             })
@@ -460,10 +462,11 @@ internal class MailSyncEngine(
                 if (remaining == 0) break
                 try {
                     val cached = cachedMessage(entry, folder, page.uidValidity, uid)
-                    if (cached?.bodyFetched == true || cached?.bodyTooLarge == true) continue
+                    if (cached?.bodyFetched == true && !cached.bodyTooLarge) continue
                     remaining--
                     body(entry, folder, page.uidValidity, uid, MailSyncCoordinator.Priority.BACKGROUND)
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: BodyExtractor.LimitExceeded) { continue }
                 catch (_: Exception) { break }
             }
         }

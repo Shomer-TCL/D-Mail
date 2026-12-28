@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="att_storage_full">Not enough free storage. Free some space and try again.</string>
+    <string name="att_transfer_busy">Another file transfer is busy. Try again shortly.</string>
+    <string name="att_part_unavailable">This attachment is unavailable or changed. Refresh the message and try again.</string>
+    <string name="att_downloading_progress">Downloading %1$s · OK to cancel</string>
+    <string name="att_saving_progress">Saving %1$s · OK to cancel</string>
+    <string name="att_canceling_transfer">Canceling transfer…</string>
+</resources>

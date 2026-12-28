@@ -22,10 +22,12 @@ import java.io.File
 internal class ComposeLaunchSeed(context: Context) {
     private val ctx = context.applicationContext
     private val root = File(ctx.noBackupFilesDir, "compose-launch")
-    data class Prepared(val token: String, val shortened: Boolean)
+    data class Prepared(val token: String, val shortened: Boolean, val knownOlder: Int = 0,
+                        val retainedOlder: Int = 0, val currentShortened: Boolean = false)
     data class Load(val pending: MailDb.Pending, val configurationRevision: String, val mailboxRevision: String)
 
-    fun stage(intent: Intent, account: MailAccount, prefix: String, source: String, quote: Boolean): Prepared? =
+    fun stage(intent: Intent, account: MailAccount, prefix: String, source: String, quote: Boolean,
+              history: ComposeSeed.History = ComposeSeed.History.LATEST, completeSource: Boolean = true): Prepared? =
         AccountRemoval.withCurrentAccount(ctx, account) {
             val entry = AccountStore.versioned(ctx).firstOrNull { it.account == account } ?: return@withCurrentAccount null
             val origin = intent.getStringExtra(ComposeActivity.EXTRA_RESPONSE_ORIGIN).orEmpty()
@@ -33,12 +35,13 @@ internal class ComposeLaunchSeed(context: Context) {
             if (!response.matches(account) || MailDb.get(ctx).mailboxUidValidity(account.id, response.folder) != response.generation)
                 return@withCurrentAccount null
             val signature = com.shomer.email.Settings.signature(ctx, account.id)
-            val result = ComposeSeed.formatForDraft(prefix, source, quote, signature, splitForward = response.forwarded) ?: return@withCurrentAccount null
+            val result = ComposeSeed.prepare(prefix, source, quote, signature, splitForward = response.forwarded,
+                history = history, completeSource = completeSource) ?: return@withCurrentAccount null
             val pending = MailDb.Pending(accountId = account.id,
                 to = intent.getStringExtra(ComposeActivity.EXTRA_TO).orEmpty(),
                 cc = intent.getStringExtra(ComposeActivity.EXTRA_CC).orEmpty(),
                 subject = intent.getStringExtra(ComposeActivity.EXTRA_SUBJECT).orEmpty(),
-                body = result.first.full, replyQuoteOffset = result.first.offset,
+                body = result.split.full, replyQuoteOffset = result.split.offset,
                 inReplyTo = intent.getStringExtra(ComposeActivity.EXTRA_IN_REPLY_TO).orEmpty(),
                 refs = intent.getStringExtra(ComposeActivity.EXTRA_REFERENCES).orEmpty(), responseOrigin = origin)
             if (!PendingTextBudget.accepts(pending)) return@withCurrentAccount null
@@ -60,7 +63,7 @@ internal class ComposeLaunchSeed(context: Context) {
                     stream.fd.sync()
                     target.finishWrite(stream)
                     check(target.readFully().contentEquals(bytes))
-                    Prepared(token, result.second)
+                    Prepared(token, result.shortened, result.knownOlder, result.retainedOlder, result.currentShortened)
                 } catch (e: Exception) {
                     target.failWrite(stream)
                     target.delete()

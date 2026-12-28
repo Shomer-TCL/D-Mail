@@ -675,8 +675,7 @@ class ImapService(
 
     private fun header(m: Message, name: String): String = runCatching {
         val fields = m.getHeader(name) ?: return@runCatching ""
-        if (fields.sumOf { it.length.toLong() + 1 } > MailboxLimits.THREAD_HEADER) return@runCatching ""
-        fields.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+        MailboxLimits.threadChain(fields)
     }.getOrDefault("")
 
     /**
@@ -687,7 +686,7 @@ class ImapService(
     fun fetchMessage(uid: Long, markSeen: Boolean): FullMessage? =
         withObservedFolder(readWrite = markSeen, uidTarget = true) { folder, stamp ->
             val m = folder.getMessageByUID(uid) ?: return@withObservedFolder null
-            val body = BodyExtractor.extract(m)
+            val body = BodyExtractor.extractRemote(m)
             val envelope = toEnvelope(folder, m, stamp)
             if (markSeen) {
                 storeFlag(folder, listOf(uid), "\\Seen", true)
@@ -723,7 +722,7 @@ class ImapService(
                 if (!shouldContinue()) break
                 val full = try {
                     val m = folder.getMessageByUID(uid) ?: continue
-                    val body = BodyExtractor.extract(m)
+                    val body = BodyExtractor.extractRemote(m)
                     FullMessage(toEnvelope(folder, m, stamp), body).takeIf { it.envelope.uid == uid }
                 } catch (_: javax.mail.MessageRemovedException) { null }
                 if (full != null && shouldContinue()) onBody(full)
@@ -908,14 +907,17 @@ class ImapService(
         }
 
     /** Download one attachment part to [dest]. Plus/Pro only. */
-    fun fetchAttachmentTo(uid: Long, expected: BodyExtractor.AttachmentMeta, dest: java.io.File): Boolean =
+    fun fetchAttachmentTo(uid: Long, expected: BodyExtractor.AttachmentMeta, dest: java.io.File,
+                          checkActive: () -> Unit = {}, onProgress: (Long) -> Unit = {}): Boolean =
         withFolder(uidTarget = true) { folder ->
             val m = folder.getMessageByUID(uid) ?: return@withFolder false
             val part = BodyExtractor.matchesAttachment(m, expected) ?: return@withFolder false
+            checkActive()
             dest.parentFile?.mkdirs()
             part.inputStream.use { input ->
                 dest.outputStream().use { output ->
-                    com.shomer.email.attach.AttachmentCache.copyBounded(input, output)
+                    com.shomer.email.attach.FileTransfer.copy(input, output, checkActive = checkActive,
+                        checkSpace = com.shomer.email.attach.FileTransfer.diskGuard(dest), onProgress = onProgress)
                 }
             }
             true
@@ -944,10 +946,13 @@ class ImapService(
         }
     }
 
-    /** Explicit save of the exact transfer-decoded CID file, not its display raster. */
-    internal fun originalCidTo(uid: Long, cid: String, temp: java.io.File, checkActive: () -> Unit = {}): ImageSource.Original {
-        require(com.shomer.email.FlavorConfig.IMAGES && com.shomer.email.FlavorConfig.ATTACHMENTS)
-        val limit = com.shomer.email.attach.AttachmentCache.MAX_BYTES
+    /** Stream exact transfer-decoded original CID to disk. BODYSTRUCTURE
+     * size is not a decoded byte count, so reject only actual transfer bytes. */
+    internal fun cidTo(uid: Long, cid: String, temp: java.io.File, preview: Boolean,
+                       onProgress: (Long) -> Unit = {}, checkActive: () -> Unit = {}): ImageSource.Original {
+        require(com.shomer.email.FlavorConfig.IMAGES &&
+            (preview || com.shomer.email.FlavorConfig.ATTACHMENTS))
+        val limit = if (preview) ImageSource.MAX_PREVIEW_FILE_BYTES else Long.MAX_VALUE
         return withFolder(uidTarget = true) { folder ->
             checkActive()
             val m = folder.getMessageByUID(uid)
@@ -959,18 +964,13 @@ class ImapService(
             val mime = part.contentType.substringBefore(';').trim().lowercase()
             if (!mime.startsWith("image/"))
                 return@withFolder ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
-            if (part.size.toLong() > 3 * limit)
-                return@withFolder ImageSource.Original.Refused(ImageSource.Result.Failure.TOO_LARGE)
-            val count = part.inputStream.use { input ->
-                temp.outputStream().use { output -> ImageSource.copy(input, output, limit, checkActive) }
-            }
-            when {
-                count == null -> ImageSource.Original.Refused(ImageSource.Result.Failure.TOO_LARGE)
-                count == 0L -> ImageSource.Original.Refused(ImageSource.Result.Failure.UNSUPPORTED)
-                else -> ImageSource.Original.Ready(mime)
-            }
+            part.inputStream.use { ImageSource.toFile(it, temp, mime, limit, checkActive, onProgress) }
         }
     }
+
+    internal fun originalCidTo(uid: Long, cid: String, temp: java.io.File, checkActive: () -> Unit = {},
+                               onProgress: (Long) -> Unit = {}) =
+        cidTo(uid, cid, temp, preview = false, onProgress = onProgress, checkActive = checkActive)
 
     /** Best-effort Trash folder detection. */
     /** The server's Drafts folder: the \\Drafts special-use mark first, then by name. */

@@ -329,7 +329,7 @@ class DurableUnreadSummaryTest {
             old.version = 9
         }
         MailDb(ctx).use { db ->
-            assertEquals(11, db.readableDatabase.version)
+            assertEquals(12, db.readableDatabase.version)
             assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
             assertEquals(2, db.readUnreadSummary(scope).localCachedCount)
             assertNull(db.readUnreadSummary(scope).serverCount)
