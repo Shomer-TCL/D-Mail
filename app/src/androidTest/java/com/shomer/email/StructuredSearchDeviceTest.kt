@@ -7,18 +7,23 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ListView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.shomer.email.db.MailDb
 import com.shomer.email.mail.AttachmentState
 import com.shomer.email.mail.ImapService
 import com.shomer.email.mail.MailAccount
+import com.shomer.email.mail.MailSyncEngine
+import com.shomer.email.security.AccountDirectory
 import com.shomer.email.security.AccountStore
 import com.shomer.email.ui.MessageListActivity
 import com.shomer.email.ui.StructuredSearchActivity
@@ -122,15 +127,61 @@ class StructuredSearchDeviceTest {
                 (inbox.findViewById<RecyclerView>(R.id.messageList).adapter?.itemCount ?: 0) >= 3 } }
             val inboxTitle = ui { inbox.findViewById<TextView>(R.id.listTitle).text.toString() }
             assertEquals(View.GONE, ui { inbox.findViewById<View>(R.id.mailTouchBar).visibility })
+            val labels = listOf(ctx.getString(R.string.list_refresh), ctx.getString(R.string.list_folders),
+                ctx.getString(R.string.menu_search))
+            // Inspect the actual native dialog window, not an accessibility proxy
+            // (ACTION_CLICK can report success without proving a physical row
+            // activation). This device QA runs on API 30, WindowInspector is API 29.
+            fun menuList(): ListView? = WindowInspector.getGlobalWindowViews().asSequence()
+                .flatMap(::views).filterIsInstance<ListView>().firstOrNull { list ->
+                    list.isShown && list.hasWindowFocus() && list.adapter?.let { adapter ->
+                        adapter.count >= labels.size && labels.indices.all { adapter.getItem(it).toString() == labels[it] }
+                    } == true
+                }
+            fun guardState(): String = ui {
+                // Test-only diagnostics, strictly read-only. No credential or
+                // message values are read/logged; only menu guard counters and
+                // whether its account owner is still valid.
+                fun field(name: String): Any? =
+                    runCatching { MessageListActivity::class.java.getDeclaredField(name).apply {
+                        isAccessible = true
+                    }.get(inbox) }.getOrNull()
+                val bound = field("syncEntry") as? AccountDirectory.Entry
+                val ownerCurrent = bound?.let { MailSyncEngine.get(ctx).isCurrent(it) }
+                val resumed = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .map { it.javaClass.simpleName }
+                val menu = menuList()
+                "resumed=$resumed, inboxLife=${inbox.lifecycle.currentState}, inboxFocus=${inbox.hasWindowFocus()}, " +
+                    "finishing=${inbox.isFinishing}, folderVisit=${field("folderVisit")}, " +
+                    "menuRevision=${field("moreMenuActionRevision")}, validity=${field("renderedValidity")}, " +
+                    "ownerCurrent=$ownerCurrent, nativeMenuFocus=${menu?.hasFocus()}, " +
+                    "selectedPosition=${menu?.selectedItemPosition}"
+            }
+            val before = guardState()
             key(KeyEvent.KEYCODE_SOFT_LEFT)
-            val label = ctx.getString(R.string.menu_search)
-            fun searchMenuNode() = inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
-                ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == label }
-            waitFor("visible Search entry in inbox More menu") { searchMenuNode() != null }
-            val node = searchMenuNode()!!
-            assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
-                node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
-            search = inst.waitForMonitorWithTimeout(monitor, 10_000) as? StructuredSearchActivity
+            try {
+                waitFor("visible native Inbox More menu") { ui { menuList() != null } }
+                waitFor("Refresh is the initial selected More row") { ui {
+                    menuList()?.let { it.hasFocus() && it.selectedItemPosition == 0 } == true
+                } }
+                val opened = guardState()
+                key(KeyEvent.KEYCODE_DPAD_DOWN)
+                waitFor("Folders is selected using Down") { ui { menuList()?.selectedItemPosition == 1 } }
+                key(KeyEvent.KEYCODE_DPAD_DOWN)
+                waitFor("Search is selected using Down") { ui {
+                    menuList()?.let { list ->
+                        list.hasFocus() && list.selectedItemPosition == 2 &&
+                            list.selectedItem?.toString() == labels[2] && list.selectedView?.isShown == true
+                    } == true
+                } }
+                val selected = guardState()
+                screenshot("structured-more-search-selected")
+                key(KeyEvent.KEYCODE_DPAD_CENTER)
+                search = inst.waitForMonitorWithTimeout(monitor, 10_000) as? StructuredSearchActivity
+                assertNotNull("Physical Search activation failed: before=$before; opened=$opened; selected=$selected; after=${guardState()}", search)
+            } catch (failure: Throwable) {
+                throw AssertionError("Keypad More > Search failed: before=$before; after=${guardState()}", failure)
+            }
             val activity = search ?: error("Search activity not launched from Inbox")
             val list = ui { activity.findViewById<RecyclerView>(R.id.structuredResults) }
             fun count() = ui { list.adapter?.itemCount ?: 0 }

@@ -38,18 +38,24 @@ jobs:
         run: |
           python3 tools/ci/test-qa-groups.py
           python3 tools/ci/test-maven-retry.py
+          python3 tools/ci/test-search-rebuild.py
       - name: Plan all groups or verify original full run and exact artifacts
         id: groups
         env:
           GH_TOKEN: ${{ github.token }}
           PRIOR: ${{ inputs.reuse_failed_run }}
-        run: python3 tools/ci/qa-groups.py plan
+        run: |
+          if [[ "$PRIOR" == '52334146211' ]]; then
+            python3 tools/ci/search-rebuild.py plan
+          else
+            python3 tools/ci/qa-groups.py plan
+          fi
 
   build:
     name: Build / ${{ matrix.edition }}
     runs-on: ubuntu-24.04
     needs: plan
-    if: ${{ !inputs.reuse_failed_run }}
+    if: ${{ !inputs.reuse_failed_run || inputs.reuse_failed_run == '52334146211' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -117,13 +123,39 @@ jobs:
           key: ${{ steps.gradle_distribution.outputs.cache-primary-key }}
 
       - name: Run this edition's full privacy/unit suites and assemble shared APKs once
+        if: inputs.reuse_failed_run != '52334146211'
         run: |
           python3 tools/ci/maven-retry.py --test-results "app/build/test-results/test${EDITION}DebugUnitTest" -- \
             gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
             ":app:test${EDITION}DebugUnitTest" ":app:assemble${EDITION}Debug" \
             ":app:assemble${EDITION}DebugAndroidTest"
+      - name: Rebuild only the reviewed debug app and instrumentation pair
+        if: inputs.reuse_failed_run == '52334146211'
+        run: |
+          gradle --no-daemon --console=plain --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g \
+            ":app:assemble${EDITION}Debug" ":app:assemble${EDITION}DebugAndroidTest"
       - name: Package exact source, edition and APK digests
         run: python3 tools/ci/qa-groups.py package "$FLAVOR" "$GITHUB_SHA" "$RUNNER_TEMP/shared-apks"
+      - name: Prove unchanged runtime payload against the original exact APK
+        if: inputs.reuse_failed_run == '52334146211'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/original-apks"
+          gh run download 52330190154 --repo "$GITHUB_REPOSITORY" --name "dmail-apks-$FLAVOR" --dir "$RUNNER_TEMP/original-apks"
+          python3 tools/ci/qa-groups.py verify "$FLAVOR" fcfdfcb6ad993274fd8eb2e015a54ad0e9955cb5 "$RUNNER_TEMP/original-apks"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$RUNNER_TEMP/original-apks/app.apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$RUNNER_TEMP/shared-apks/app.apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$RUNNER_TEMP/shared-apks/test.apk"
+          python3 tools/ci/search-rebuild.py compare "$RUNNER_TEMP/original-apks/app.apk" "$RUNNER_TEMP/shared-apks/app.apk" "$RUNNER_TEMP/payload-proof.json"
+      - name: Retain unchanged runtime payload proof
+        if: inputs.reuse_failed_run == '52334146211'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmail-payload-proof-${{ matrix.flavor }}
+          path: ${{ runner.temp }}/payload-proof.json
+          if-no-files-found: error
       - name: Share this edition's immutable APKs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -156,7 +188,7 @@ jobs:
     name: Android 11 / ${{ matrix.edition }} / ${{ matrix.group }}
     runs-on: ubuntu-24.04
     needs: [plan, build]
-    if: ${{ always() && needs.plan.result == 'success' && ((inputs.reuse_failed_run && needs.build.result == 'skipped') || (!inputs.reuse_failed_run && needs.build.result == 'success')) }}
+    if: ${{ always() && needs.plan.result == 'success' && ((inputs.reuse_failed_run && inputs.reuse_failed_run != '52334146211' && needs.build.result == 'skipped') || ((!inputs.reuse_failed_run || inputs.reuse_failed_run == '52334146211') && needs.build.result == 'success')) }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -237,7 +269,7 @@ jobs:
     name: Verified original D-Mail APKs and failed groups passed
     runs-on: ubuntu-24.04
     needs: [plan, build, android-11]
-    if: ${{ always() && inputs.reuse_failed_run }}
+    if: ${{ always() && inputs.reuse_failed_run && inputs.reuse_failed_run != '52334146211' }}
     steps:
       - name: Require verified original full-build evidence and every selected failed native group
         env:
@@ -245,3 +277,17 @@ jobs:
           BUILD_RESULT: ${{ needs.build.result }}
           GROUP_RESULT: ${{ needs.android-11.result }}
         run: test "$PLAN_RESULT" = success && test "$BUILD_RESULT" = skipped && test "$GROUP_RESULT" = success
+
+
+  rebuilt-search-qa:
+    name: Verified unchanged runtime and repaired Search groups passed
+    runs-on: ubuntu-24.04
+    needs: [plan, build, android-11]
+    if: ${{ always() && inputs.reuse_failed_run == '52334146211' }}
+    steps:
+      - name: Require prior exact evidence, four unchanged runtime pairs and four repaired groups
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          GROUP_RESULT: ${{ needs.android-11.result }}
+        run: test "$PLAN_RESULT" = success && test "$BUILD_RESULT" = success && test "$GROUP_RESULT" = success
