@@ -377,17 +377,32 @@ class DurableUnreadSummaryTest {
         var outbox = 0L
         MailDb(ctx).use { db ->
             seed(db, 2)
+            assertTrue(db.saveBody(id, "INBOX", 1, "Legacy cached body", null, 0, null, 7))
             draft = db.savePending("drafts", MailDb.Pending(accountId = id, to = "", cc = "", subject = "", body = "draft", replyQuoteOffset = 1))
             outbox = db.savePending("outbox", MailDb.Pending(accountId = id, to = "x@example.test", cc = "", subject = "", body = "outbox"))
         }
         SQLiteDatabase.openDatabase(ctx.getDatabasePath("dmail.db").path, null, SQLiteDatabase.OPEN_READWRITE).use { old ->
             for (table in listOf("metadata_heads", "unread_summaries", "unread_account_state", "mailbox_cache_scopes"))
                 old.execSQL("DROP TABLE $table")
+            // The fixture is made from today's schema: simulate an unseeded recency
+            // column to exercise the idempotent migration too.
+            old.execSQL("UPDATE messages SET bodyAccessOrder=0")
             old.version = 9
         }
         MailDb(ctx).use { db ->
-            assertEquals(12, db.readableDatabase.version)
+            assertEquals(13, db.readableDatabase.version)
             assertTrue(db.ensureMailboxCacheScope(id, "route-1"))
+            assertEquals("Legacy cached body", db.message(id, "INBOX", 1, 7)?.bodyPlain)
+            db.readableDatabase.rawQuery("SELECT uid,rowid,bodyAccessOrder FROM messages WHERE accountId=? AND folder='INBOX' ORDER BY uid", arrayOf(id)).use {
+                assertTrue(it.moveToNext())
+                assertEquals(1L, it.getLong(0))
+                assertTrue(it.getLong(1) > 0)
+                assertEquals(it.getLong(1), it.getLong(2))
+                assertTrue(it.moveToNext())
+                assertEquals(2L, it.getLong(0))
+                assertEquals(0L, it.getLong(2))
+                assertFalse(it.moveToNext())
+            }
             assertEquals(2, db.readUnreadSummary(scope).localCachedCount)
             assertNull(db.readUnreadSummary(scope).serverCount)
             assertEquals("draft", db.pending("drafts", draft)?.body)

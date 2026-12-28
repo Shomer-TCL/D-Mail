@@ -32,7 +32,16 @@ class MailboxStorageTest {
             assertEquals("mailbox@example.test", row.originalToAddresses)
             assertEquals("", row.originalCcAddresses)
             assertEquals(unsubscribeHeader, row.listUnsubscribe)
-            assertEquals(12, db.readableDatabase.version)
+            assertEquals(13, db.readableDatabase.version)
+            db.readableDatabase.rawQuery("SELECT bodyAccessOrder FROM messages WHERE accountId='a' AND folder='INBOX' AND uid=9", null).use {
+                assertTrue(it.moveToFirst())
+                assertEquals(0L, it.getLong(0))
+            }
+            assertTrue(db.saveBody("a", "INBOX", 9, "Current body", null, 0, null, 52))
+            db.readableDatabase.rawQuery("SELECT bodyAccessOrder FROM messages WHERE accountId='a' AND folder='INBOX' AND uid=9", null).use {
+                assertTrue(it.moveToFirst())
+                assertTrue(it.getLong(0) > 0)
+            }
         }
     }
 
@@ -74,7 +83,17 @@ class MailboxStorageTest {
             assertEquals("Offline old body", db.message("a", "INBOX", 9)?.bodyPlain)
             assertFalse(checkNotNull(db.message("a", "INBOX", 9)).bodyPlainPartial)
             assertNull(db.message("a", "INBOX", 9)?.listUnsubscribe)
-            assertEquals(12, db.readableDatabase.version)
+            assertEquals(13, db.readableDatabase.version)
+            // This genuinely lacks the V13 column before upgrade. Legacy fetched
+            // bodies retain insertion order; drafts/outbox and body content above survive.
+            db.readableDatabase.rawQuery("SELECT rowid,bodyAccessOrder FROM messages WHERE accountId='a' AND folder='INBOX' AND uid=9", null).use {
+                assertTrue(it.moveToFirst())
+                assertTrue(it.getLong(0) > 0)
+                assertEquals(it.getLong(0), it.getLong(1))
+            }
+            db.readableDatabase.rawQuery("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_body_access'", null).use {
+                assertTrue(it.moveToFirst())
+            }
             db.upsertEnvelope("a", "INBOX", envelope())
             assertNull(db.message("a", "INBOX", 9, 52)?.bodyPlain)
             assertTrue(db.message("a", "INBOX", 9, 52)?.hasReplyHeaders == true)
