@@ -26,7 +26,6 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.workDataOf
 import androidx.work.NetworkType
@@ -35,6 +34,7 @@ import androidx.work.WorkManager
 import com.shomer.email.R
 import com.shomer.email.Settings
 import com.shomer.email.mail.ImapService
+import com.shomer.email.mail.BoundedWorkWake
 import com.shomer.email.mail.MailAccount
 import com.shomer.email.mail.AccountRemoval
 import com.shomer.email.security.AccountDirectory
@@ -110,8 +110,8 @@ object Notifier {
                 if (!MailIdlePolicy.stale(MailCheckStatus.read(context, account.id).lastSuccess, now, interval)) continue
                 val last = recentDueAdmissions[account.id]
                 if (last != null && elapsed >= last && elapsed - last < 60_000L) continue
-                enqueueAccountCheck(context, account.id)
-                recentDueAdmissions[account.id] = elapsed
+                if (runCatching { enqueueAccountCheck(context, account.id) }.isSuccess)
+                    recentDueAdmissions[account.id] = elapsed
             }
         }
     }
@@ -159,13 +159,16 @@ object Notifier {
     }
 
     internal fun enqueueAccountCheck(context: Context, id: String, continuation: Boolean = false) {
-        val work = OneTimeWorkRequestBuilder<MailNoticeBatchWorker>()
-            .setInputData(workDataOf(MailNoticeBatchWorker.ACCOUNT_ID to id))
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(accountWork(id),
-            if (continuation) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP, work)
+        // Ordinary polling joins existing work. A new IDLE signal or
+        // incomplete cursor may need one successor after an active worker.
+        // If any unstarted job already covers it, never extend the chain.
+        BoundedWorkWake.admit(WorkManager.getInstance(context), accountWork(id), afterRunning = continuation) {
+            OneTimeWorkRequestBuilder<MailNoticeBatchWorker>()
+                .setInputData(workDataOf(MailNoticeBatchWorker.ACCOUNT_ID to id))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+                .build()
+        }
     }
 
     private fun accountWork(id: String) = "$WORK_NAME-account-$id"

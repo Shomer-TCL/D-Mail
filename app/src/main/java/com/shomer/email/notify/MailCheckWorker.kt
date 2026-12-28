@@ -20,11 +20,13 @@ class MailCheckWorker(context: Context, params: WorkerParameters) : Worker(conte
     override fun doWork(): Result {
         val ctx = applicationContext
         if (Settings.notifyMode(ctx) == "off" || !Notifier.canPost(ctx)) return Result.success()
+        var schedulingFailed = false
         for (account in AccountStore.list(ctx)) {
             if (isStopped) break
-            if (Settings.accountNotifiable(ctx, account.id)) Notifier.enqueueAccountCheck(ctx, account.id)
+            if (Settings.accountNotifiable(ctx, account.id) &&
+                runCatching { Notifier.enqueueAccountCheck(ctx, account.id) }.isFailure) schedulingFailed = true
         }
-        return Result.success()
+        return if (schedulingFailed && !isStopped && runAttemptCount < 2) Result.retry() else Result.success()
     }
 }
 
@@ -67,8 +69,12 @@ class MailNoticeBatchWorker(context: Context, params: WorkerParameters) : Worker
                 Result.retry() else Result.success()
         }
         val successor = mailIdleHints.pending(id, SystemClock.elapsedRealtime())
-        if ((hasMore || (successor != null && successor != hint)) && enabled(ctx, account))
-            Notifier.enqueueAccountCheck(ctx, id, continuation = true)
+        if ((hasMore || (successor != null && successor != hint)) && enabled(ctx, account)) {
+            // Persist the bounded continuation before finishing this batch. The
+            // cursor was committed, so a local admission retry never replays notices.
+            if (runCatching { Notifier.enqueueAccountCheck(ctx, id, continuation = true) }.isFailure &&
+                !isStopped && runAttemptCount < 2) return Result.retry()
+        }
         return Result.success()
     }
 

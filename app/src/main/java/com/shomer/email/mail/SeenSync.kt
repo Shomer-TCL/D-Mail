@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
@@ -14,6 +13,7 @@ import androidx.work.WorkerParameters
 import com.shomer.email.db.MailDb
 import com.shomer.email.security.AccountStore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
 
 /** The DB is authoritative across process death; scheduling is only a wakeup. */
 internal object SeenSync {
@@ -21,10 +21,24 @@ internal object SeenSync {
     private val drainLock = Any()
     internal fun <T> serializeServerMutation(block: () -> T): T = synchronized(drainLock, block)
 
+    private val wakes = CoalescedWake<Context>()
+    private val admissionExecutor = Executors.newSingleThreadExecutor()
+
     fun kick(context: Context) {
-        WorkManager.getInstance(context).enqueueUniqueWork("dmail-seen-sync", ExistingWorkPolicy.APPEND_OR_REPLACE,
-            OneTimeWorkRequestBuilder<SeenSyncWorker>().setConstraints(online)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
+        // Startup may call from Main. The durable DB commit already happened;
+        // only the bounded WorkManager admission lives on this executor.
+        if (!wakes.offer(context.applicationContext)) return
+        admissionExecutor.execute {
+            while (true) {
+                val app = wakes.take() ?: break
+                runCatching {
+                    BoundedWorkWake.admit(WorkManager.getInstance(app), "dmail-seen-sync", afterRunning = true) {
+                        OneTimeWorkRequestBuilder<SeenSyncWorker>().setConstraints(online)
+                            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
+                    }
+                }
+            }
+        }
     }
 
     fun repair(context: Context) {

@@ -140,7 +140,7 @@ class MailIdleService : Service() {
             val current = slots[account.id]
             if (current != null) {
                 if (current.isCurrent() && mailIdleHints.pending(account.id, SystemClock.elapsedRealtime()) != null)
-                    Notifier.enqueueAccountCheck(this, account.id)
+                    runCatching { Notifier.enqueueAccountCheck(this, account.id, continuation = true) }
                 continue
             }
             if (slots.size >= MailIdlePolicy.MAX_ACCOUNTS) break
@@ -227,7 +227,9 @@ class MailIdleService : Service() {
                                 else {
                                     lastSignal = SystemClock.elapsedRealtime()
                                     ownedHint = mailIdleHints.signal(account.id, lastSignal)
-                                    Notifier.enqueueAccountCheck(this@MailIdleService, account.id)
+                                    // Hint arrived after a check may have started. Let the
+                                    // bounded scheduler keep one successor, not a long chain.
+                                    runCatching { Notifier.enqueueAccountCheck(this@MailIdleService, account.id, continuation = true) }
                                     true
                                 }
                             }
