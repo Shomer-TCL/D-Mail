@@ -98,6 +98,53 @@ class QaGroupsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             qa.check_prior(partial, partial_jobs, REPO, self.matrix, changed, True)
 
+    def test_second_retest_inherits_only_exact_eight_keypad_successes(self):
+        original_retry = [row for row in self.matrix if row["group"] in qa.KEYPAD_GROUPS]
+        run = {"id": int(qa.FIRST_RETEST_RUN), "head_sha": qa.FIRST_RETEST_SHA,
+               "status": "completed", "conclusion": "failure", "event": "workflow_dispatch",
+               "path": qa.WORKFLOW, "run_attempt": 1, "head_repository": {"full_name": REPO}}
+        jobs = [
+            {"name": "Plan mandatory Android 11 groups", "conclusion": "success"},
+            {"name": "Verified original D-Mail APKs and failed groups passed", "conclusion": "failure"},
+            {"name": "All mandatory D-Mail groups passed", "conclusion": "skipped"},
+            {"name": "Build / ${{ matrix.edition }}", "conclusion": "skipped"},
+        ] + [{"name": qa.job_name(row), "conclusion": "failure" if row["group"] == "outbox-search"
+              else "success"} for row in original_retry]
+        response = {"total_count": len(jobs), "jobs": jobs}
+        retry = qa.check_first_retest(run, response, REPO, original_retry, qa.KEYPAD_DIFF, True)
+        self.assertEqual({(row["flavor"], row["group"]) for row in retry},
+                         {(flavor, "outbox-search") for flavor in qa.EDITION})
+        for wrong_run, wrong_response, changed, verified in [
+            (dict(run, head_sha=SHA), response, qa.KEYPAD_DIFF, True),
+            (run, response, qa.KEYPAD_DIFF, False),
+            (run, response, qa.KEYPAD_DIFF | {"app/build.gradle.kts"}, True),
+            (run, {"total_count": len(jobs), "jobs": jobs[:-1]}, qa.KEYPAD_DIFF, True),
+        ]:
+            with self.assertRaises(ValueError):
+                qa.check_first_retest(wrong_run, wrong_response, REPO, original_retry, changed, verified)
+        for group in ("keys-main", "outbox-search"):
+            wrong = copy.deepcopy(response)
+            next(job for job in wrong["jobs"] if job["name"].endswith("/ " + group))["conclusion"] = "skipped"
+            with self.assertRaises(ValueError):
+                qa.check_first_retest(run, wrong, REPO, original_retry, qa.KEYPAD_DIFF, True)
+
+    def test_isolated_results_must_prove_each_exact_class(self):
+        group = "outbox-search"
+        classes = self.groups[group]["selector"].split(",")
+        self.assertEqual(len(classes), 2)
+        for cls in classes:
+            cases = [case for case in self.groups[group]["cases"] if case.startswith(cls + "#")]
+            result = ""
+            for case in cases:
+                name, method = case.split("#")
+                result += f"INSTRUMENTATION_STATUS: class={name}\nINSTRUMENTATION_STATUS: test={method}\nINSTRUMENTATION_STATUS_CODE: 0\n"
+            result += f"OK ({len(cases)} tests)\n"
+            qa.verify_result(group, result, self.groups, cls)
+            with self.assertRaises(ValueError):
+                qa.verify_result(group, result, self.groups, next(other for other in classes if other != cls))
+            with self.assertRaises(ValueError):
+                qa.verify_result(group, result, self.groups)
+
     def test_prior_rejects_partial_skipped_bad_build_or_wrong_repository(self):
         run, jobs = self.prior({("plus", "reader-nav")})
         variants = []

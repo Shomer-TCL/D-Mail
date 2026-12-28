@@ -48,6 +48,15 @@ edition/group pairs run again, with the original APK bytes; passed groups are
 not rebuilt or rerun. The separate retested aggregate requires the verification
 plan and every selected failed group to pass. It does not imply a new APK.
 
+For the reviewed second isolation repair only, use
+`-f reuse_failed_run=52332506244`. The guard verifies both original full
+run 52330190154 and first retest 52332506244, pins their commits and exact
+shell repair blobs, confirms all eight keypad results passed and all four
+outbox-search results failed, and reuses the same four original APK pairs.
+Both native outbox-search classes run separately with fresh synthetic app data,
+and each invocation must prove its own exact test identities. The other 40
+successful edition/group results are inherited without rerunning them.
+
 The older local entry point `tools/ci/android-e2e.sh [edition]` still runs the
 whole suite using locally built APKs. A second argument selects one group.
 Static host-only checks are `python3 tools/ci/test-qa-groups.py` and

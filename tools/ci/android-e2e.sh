@@ -132,14 +132,46 @@ for flavor in "${flavors[@]}"; do
     [[ -n "$selection" ]]
     runner_args=(-e class "$selection")
   fi
-  instrument_status=0
-  # Raw status bundles allow the guard to prove that every selected test
-  # actually ran, not just accept a runner's successful zero-test result.
-  timeout 720s adb shell am instrument -w -r "${runner_args[@]}" \
-    "$package.test/androidx.test.runner.AndroidJUnitRunner" > "$evidence/instrumentation.txt" 2>&1 || instrument_status=$?
-  cat "$evidence/instrumentation.txt"
-  if (( instrument_status != 0 )) || ! python3 tools/ci/qa-groups.py verify-result "$group" "$evidence/instrumentation.txt"; then
-    failed+=" $flavor/$group"
+  if [[ "$group" == outbox-search ]]; then
+    # These two independently seeded tests previously shared a process.
+    # Outbox's asynchronous account-removal observers can overlap Search's
+    # fresh account setup. Keep both exact tests and isolate the synthetic
+    # application state before Search, on this disposable offline emulator.
+    IFS=, read -r -a isolated_classes <<< "$selection"
+    (( ${#isolated_classes[@]} == 2 ))
+    for index in "${!isolated_classes[@]}"; do
+      class=${isolated_classes[index]}
+      if (( index > 0 )); then
+        [[ $(adb shell pm clear "$package" | tr -d '\r') == Success ]]
+        adb shell input keyevent KEYCODE_HOME
+        adb shell input keyevent KEYCODE_DPAD_DOWN
+        adb shell input keyevent KEYCODE_DPAD_UP
+      fi
+      log="$evidence/instrumentation-${class##*.}.txt"
+      instrument_status=0
+      timeout 720s adb shell am instrument -w -r -e class "$class" \
+        "$package.test/androidx.test.runner.AndroidJUnitRunner" > "$log" 2>&1 || instrument_status=$?
+      cat "$log"
+      if (( instrument_status != 0 )) || ! python3 tools/ci/qa-groups.py verify-result "$group" "$log" --class "$class"; then
+        failed+=" $flavor/$group/${class##*.}"
+      fi
+      # Preserve evidence even when the next isolated test clears app data.
+      if adb shell run-as "$package" test -d files/shots; then
+        mkdir -p "$evidence/${class##*.}"
+        adb exec-out run-as "$package" tar -cf - -C files shots | tar -xf - --strip-components=1 -C "$evidence/${class##*.}"
+      fi
+      adb shell am force-stop "$package"
+    done
+  else
+    instrument_status=0
+    # Raw status bundles allow the guard to prove that every selected test
+    # actually ran, not just accept a runner's successful zero-test result.
+    timeout 720s adb shell am instrument -w -r "${runner_args[@]}" \
+      "$package.test/androidx.test.runner.AndroidJUnitRunner" > "$evidence/instrumentation.txt" 2>&1 || instrument_status=$?
+    cat "$evidence/instrumentation.txt"
+    if (( instrument_status != 0 )) || ! python3 tools/ci/qa-groups.py verify-result "$group" "$evidence/instrumentation.txt"; then
+      failed+=" $flavor/$group"
+    fi
   fi
 
   # Some independent classes emit no images by design; keep all images and

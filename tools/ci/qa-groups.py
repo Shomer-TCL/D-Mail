@@ -54,6 +54,12 @@ KEYPAD_SHELL_BEFORE = "4c233f09bf41f9ef2e079a21230fa1c12d7f0eea"
 KEYPAD_SHELL_AFTER = "68348e053c497dc3e1186bf798fdbe4b4a3f952d"
 KEYPAD_DIFF = {KEYPAD_SHELL, "tools/ci/qa-groups.py", "tools/ci/test-qa-groups.py", "tools/ci/QA-GROUPS.md"}
 KEYPAD_GROUPS = {"keys-main", "keys-controls", "outbox-search"}
+# Exact two-stage recovery of the first split run. The second repair changes
+# only outbox-search execution, preserving the eight proven keypad successes.
+FIRST_FULL_RUN = "52330190154"
+FIRST_RETEST_RUN = "52332506244"
+FIRST_RETEST_SHA = "d338f9086b632626c18388695d33f00ee708e2f4"
+ISOLATED_SHELL_AFTER = "3f627e7413236dd6508a8603f60140c8b099fe54"
 SHA = re.compile(r"[0-9a-f]{40}")
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -170,6 +176,35 @@ def check_prior(run, job_response, repository, matrix, changed, keypad_fixture_v
     return base, retry
 
 
+def check_first_retest(run, job_response, repository, original_retry, changed, shell_verified):
+    require(shell_verified and set(changed) <= KEYPAD_DIFF and KEYPAD_SHELL in changed,
+            "Second reuse requires the exact reviewed isolation shell repair")
+    require(str(run.get("id")) == FIRST_RETEST_RUN and run.get("head_sha") == FIRST_RETEST_SHA and
+            run.get("status") == "completed" and run.get("conclusion") == "failure" and
+            run.get("event") == "workflow_dispatch" and run.get("path") == WORKFLOW and
+            run.get("run_attempt") == 1 and run.get("head_repository", {}).get("full_name", "").lower() == repository.lower(),
+            "First retest identity is not verified")
+    jobs = job_response.get("jobs", [])
+    named = {job.get("name"): job.get("conclusion") for job in jobs}
+    require(job_response.get("total_count") == len(jobs) == len(named), "Incomplete or duplicate retest jobs")
+    expected = {job_name(row) for row in original_retry}
+    actual = {name for name in named if isinstance(name, str) and name.startswith("Android 11 / ")}
+    require(actual == expected, "First retest did not cover every originally failed group")
+    require(named.get("Plan mandatory Android 11 groups") == "success" and
+            named.get("Verified original D-Mail APKs and failed groups passed") == "failure" and
+            named.get("All mandatory D-Mail groups passed") == "skipped" and
+            named.get("Build / ${{ matrix.edition }}") == "skipped",
+            "First retest original APK proof or aggregate missing")
+    required = {(flavor, group) for flavor in EDITION for group in KEYPAD_GROUPS}
+    require({(row["flavor"], row["group"]) for row in original_retry} == required,
+            "Initial failures are not the exact twelve reviewed groups")
+    retry = [row for row in original_retry if row["group"] == "outbox-search"]
+    require(all(named[job_name(row)] == ("failure" if row["group"] == "outbox-search" else "success")
+                for row in original_retry),
+            "First retest had unexpected outcomes; cannot inherit evidence")
+    return retry
+
+
 def sha256(path):
     with path.open("rb") as src:
         digest = hashlib.sha256()
@@ -211,9 +246,13 @@ def verify(flavor, commit, directory):
         require(apk.stat().st_size > 0 and sha256(apk) == digest, f"Digest mismatch for {name}")
 
 
-def verify_result(group, text, groups):
+def verify_result(group, text, groups, isolated_class=None):
     expected = set(groups[group]["cases"]) if group != "all" else {
         case for selection in groups.values() for case in selection["cases"]}
+    if isolated_class is not None:
+        require(group == "outbox-search" and isolated_class in groups[group]["selector"].split(","),
+                "Class isolation only applies to both exact outbox-search selectors")
+        expected = {case for case in expected if case.startswith(isolated_class + "#")}
     require(expected, "An instrumentation group must contain tests")
     totals = re.findall(r"(?m)^OK \(([0-9]+) tests?\)\s*$", text)
     require(totals == [str(len(expected))], f"Expected successful instrumentation count {len(expected)}")
@@ -261,14 +300,32 @@ def plan(prior, repository, sha, run_id, scratch, groups, output, root=ROOT):
             old = command("git", "-C", str(root), "rev-parse", f"{previous}:{KEYPAD_SHELL}")
             new = command("git", "-C", str(root), "rev-parse", f"{sha}:{KEYPAD_SHELL}")
             keypad_fixture_verified = (old, new) == (KEYPAD_SHELL_BEFORE, KEYPAD_SHELL_AFTER)
-        base, matrix = check_prior(run, jobs, repository, matrix, changed, keypad_fixture_verified)
-        source_run = prior
+        if prior == FIRST_RETEST_RUN and previous == FIRST_RETEST_SHA:
+            original = json.loads(command("gh", "api", f"repos/{repository}/actions/runs/{FIRST_FULL_RUN}"))
+            original_jobs = json.loads(command("gh", "api", f"repos/{repository}/actions/runs/{FIRST_FULL_RUN}/jobs?per_page=100"))
+            require(str(original.get("id")) == FIRST_FULL_RUN and original.get("head_sha") == KEYPAD_BASE,
+                    "Original full-run identity mismatch")
+            subprocess.run(("git", "-C", str(root), "merge-base", "--is-ancestor", KEYPAD_BASE, previous), check=True)
+            first_changed = [name for name in subprocess.check_output(
+                ("git", "-C", str(root), "diff", "--name-only", "-z", KEYPAD_BASE, previous),
+                text=True).split("\0") if name]
+            first_old = command("git", "-C", str(root), "rev-parse", f"{KEYPAD_BASE}:{KEYPAD_SHELL}")
+            first_new = command("git", "-C", str(root), "rev-parse", f"{previous}:{KEYPAD_SHELL}")
+            base, original_retry = check_prior(original, original_jobs, repository, matrix, first_changed,
+                (first_old, first_new) == (KEYPAD_SHELL_BEFORE, KEYPAD_SHELL_AFTER))
+            isolated_new = command("git", "-C", str(root), "rev-parse", f"{sha}:{KEYPAD_SHELL}")
+            matrix = check_first_retest(run, jobs, repository, original_retry, changed,
+                (first_new, isolated_new) == (KEYPAD_SHELL_AFTER, ISOLATED_SHELL_AFTER))
+            source_run = FIRST_FULL_RUN
+        else:
+            base, matrix = check_prior(run, jobs, repository, matrix, changed, keypad_fixture_verified)
+            source_run = prior
         # Verify each original edition artifact, including editions whose
         # groups already passed, before inheriting those results.
         for flavor in EDITION:
             target = scratch / flavor
             target.mkdir(parents=True, exist_ok=False)
-            subprocess.run(("gh", "run", "download", prior, "--repo", repository,
+            subprocess.run(("gh", "run", "download", source_run, "--repo", repository,
                             "--name", "dmail-apks-" + flavor, "--dir", str(target)), check=True)
             verify(flavor, base, target)
     require(matrix, "No required Android groups")
@@ -286,6 +343,7 @@ def main():
     p = commands.add_parser("verify-result")
     p.add_argument("group")
     p.add_argument("log", type=Path)
+    p.add_argument("--class", dest="isolated_class")
     for name in ("package", "verify"):
         p = commands.add_parser(name)
         p.add_argument("flavor")
@@ -302,7 +360,7 @@ def main():
         if args.command == "select":
             print(json.dumps(groups[args.group]))
         elif args.command == "verify-result":
-            verify_result(args.group, args.log.read_text(), groups)
+            verify_result(args.group, args.log.read_text(), groups, args.isolated_class)
         else:
             env = os.environ
             plan(env.get("PRIOR", ""), env["GITHUB_REPOSITORY"], env["GITHUB_SHA"],
