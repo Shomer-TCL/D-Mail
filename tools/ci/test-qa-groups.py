@@ -78,6 +78,26 @@ class QaGroupsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 qa.check_prior(run, jobs, REPO, self.matrix, [changed])
 
+    def test_exact_keypad_fixture_reuse_requires_every_affected_edition_group_failed(self):
+        failures = {(flavor, group) for flavor in qa.EDITION for group in qa.KEYPAD_GROUPS}
+        run, jobs = self.prior(failures)
+        run["head_sha"] = qa.KEYPAD_BASE
+        changed = sorted(qa.KEYPAD_DIFF)
+        with self.assertRaises(ValueError):
+            qa.check_prior(run, jobs, REPO, self.matrix, changed)
+        base, retry = qa.check_prior(run, jobs, REPO, self.matrix, changed, True)
+        self.assertEqual(base, qa.KEYPAD_BASE)
+        self.assertEqual({(row["flavor"], row["group"]) for row in retry}, failures)
+        wrong = dict(run, head_sha=SHA)
+        with self.assertRaises(ValueError):
+            qa.check_prior(wrong, jobs, REPO, self.matrix, changed, True)
+        with self.assertRaises(ValueError):
+            qa.check_prior(run, jobs, REPO, self.matrix, changed + ["app/build.gradle.kts"], True)
+        partial, partial_jobs = self.prior(failures - {("kosher", "keys-main")})
+        partial["head_sha"] = qa.KEYPAD_BASE
+        with self.assertRaises(ValueError):
+            qa.check_prior(partial, partial_jobs, REPO, self.matrix, changed, True)
+
     def test_prior_rejects_partial_skipped_bad_build_or_wrong_repository(self):
         run, jobs = self.prior({("plus", "reader-nav")})
         variants = []

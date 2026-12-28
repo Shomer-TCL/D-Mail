@@ -46,6 +46,14 @@ WORKFLOW = ".github/workflows/android-e2e.yml"
 # Treat the standalone setup smoke as the only changeable test harness.
 # A change to build, instrumentation, shared shell or inventory is a full QA.
 REUSE_ALLOWED_DIFF = {WORKFLOW, "tools/ci/android_smoke.py"}
+# One reviewed, exact shell-only fixture repair (not permission to reuse APKs
+# after arbitrary shared harness changes). Both shell blob identities are pinned.
+KEYPAD_BASE = "fcfdfcb6ad993274fd8eb2e015a54ad0e9955cb5"
+KEYPAD_SHELL = "tools/ci/android-e2e.sh"
+KEYPAD_SHELL_BEFORE = "4c233f09bf41f9ef2e079a21230fa1c12d7f0eea"
+KEYPAD_SHELL_AFTER = "68348e053c497dc3e1186bf798fdbe4b4a3f952d"
+KEYPAD_DIFF = {KEYPAD_SHELL, "tools/ci/qa-groups.py", "tools/ci/test-qa-groups.py", "tools/ci/QA-GROUPS.md"}
+KEYPAD_GROUPS = {"keys-main", "keys-controls", "outbox-search"}
 SHA = re.compile(r"[0-9a-f]{40}")
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -118,7 +126,7 @@ def job_name(row):
     return f"Android 11 / {row['edition']} / {row['group']}"
 
 
-def check_prior(run, job_response, repository, matrix, changed):
+def check_prior(run, job_response, repository, matrix, changed, keypad_fixture_verified=False):
     require(run.get("status") == "completed" and run.get("conclusion") == "failure",
             "Reuse requires a completed failed full run")
     require(run.get("event") == "workflow_dispatch" and run.get("path") == WORKFLOW,
@@ -128,7 +136,12 @@ def check_prior(run, job_response, repository, matrix, changed):
     require(run.get("run_attempt") == 1, "Reuse requires an unambiguous first run attempt")
     base = run.get("head_sha", "")
     require(SHA.fullmatch(base), "Missing exact previous source commit")
-    unknown = set(changed) - REUSE_ALLOWED_DIFF
+    permitted = REUSE_ALLOWED_DIFF
+    if keypad_fixture_verified:
+        require(base == KEYPAD_BASE and KEYPAD_SHELL in changed,
+                "Keypad fixture reuse must be the exact reviewed repair")
+        permitted = permitted | KEYPAD_DIFF
+    unknown = set(changed) - permitted
     require(not unknown, f"APK/test input changed; full QA required: {sorted(unknown)}")
     jobs = job_response.get("jobs", [])
     require(job_response.get("total_count") == len(jobs), "Incomplete previous job inventory")
@@ -150,6 +163,10 @@ def check_prior(run, job_response, repository, matrix, changed):
     if "tools/ci/android_smoke.py" in changed:
         require({row["flavor"] for row in retry if row["group"] == "setup"} == set(EDITION),
                 "Setup harness changed but some setup groups passed before; run full QA instead")
+    if keypad_fixture_verified:
+        required = {(flavor, group) for flavor in EDITION for group in KEYPAD_GROUPS}
+        require(required <= {(row["flavor"], row["group"]) for row in retry},
+                "Keypad fixture changed but some affected groups previously passed; full QA required")
     return base, retry
 
 
@@ -239,7 +256,12 @@ def plan(prior, repository, sha, run_id, scratch, groups, output, root=ROOT):
             ("git", "-C", str(root), "diff", "--name-only", "-z", previous, sha),
             text=True).split("\0") if name]
         jobs = json.loads(command("gh", "api", f"repos/{repository}/actions/runs/{prior}/jobs?per_page=100"))
-        base, matrix = check_prior(run, jobs, repository, matrix, changed)
+        keypad_fixture_verified = False
+        if KEYPAD_SHELL in changed and previous == KEYPAD_BASE:
+            old = command("git", "-C", str(root), "rev-parse", f"{previous}:{KEYPAD_SHELL}")
+            new = command("git", "-C", str(root), "rev-parse", f"{sha}:{KEYPAD_SHELL}")
+            keypad_fixture_verified = (old, new) == (KEYPAD_SHELL_BEFORE, KEYPAD_SHELL_AFTER)
+        base, matrix = check_prior(run, jobs, repository, matrix, changed, keypad_fixture_verified)
         source_run = prior
         # Verify each original edition artifact, including editions whose
         # groups already passed, before inheriting those results.

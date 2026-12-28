@@ -36,7 +36,12 @@ Only the workflow file and standalone setup smoke are permitted differences;
 any runtime, unit/instrumentation test, shared emulator shell, inventory, build
 or dependency change requires a new full build and run. A changed setup smoke
 cannot inherit success from an earlier setup harness; all editions' setup
-groups must have failed to reuse artifacts for such a change. Each prior
+groups must have failed to reuse artifacts for such a change. The one reviewed
+keypad-mode fixture correction after the initial split is a narrow exception:
+the previous exact source and both shell blob hashes are pinned, and all twelve
+affected edition/group pairs (keys-main, keys-controls, outbox-search) must have
+failed. It cannot inherit success from a changed group or permit an arbitrary
+shell change. Each prior
 edition's artifact is verified for exact source commit, edition and the
 SHA-256 of both APKs before inheriting any prior evidence. Only failed
 edition/group pairs run again, with the original APK bytes; passed groups are

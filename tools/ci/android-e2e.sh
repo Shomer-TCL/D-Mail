@@ -115,6 +115,18 @@ for flavor in "${flavors[@]}"; do
 
   adb install "${tests[0]}"
   adb shell wm size 240x320
+  # The original unsplit suite exercised D-pad navigation before these tests.
+  # A fresh emulator may still be in touch mode: its first arrow would only
+  # enter keypad mode, and a normal focusable (not touch-focusable) row won't
+  # accept requestFocus(). Establish keypad mode on the launcher, without
+  # opening or modifying the synthetic mail fixture or replacing any test key.
+  case "$group" in
+    keys-main|keys-controls|outbox-search)
+      adb shell input keyevent KEYCODE_HOME
+      adb shell input keyevent KEYCODE_DPAD_DOWN
+      adb shell input keyevent KEYCODE_DPAD_UP
+      ;;
+  esac
   runner_args=()
   if [[ "$group" != all ]]; then
     [[ -n "$selection" ]]
