@@ -113,7 +113,7 @@ class ReaderRasterDeviceTest {
     @Test fun moreThanEightImageReferencesRemainAvailableWithoutRetainingAllRasters() {
         if (!FlavorConfig.IMAGES) return
         val urls = (1..12).map { "cid:extra-$it" }
-        val markup = urls.joinToString("") { "<img src="$it">" }
+        val markup = urls.joinToString("") { "<img src=\"$it\">" }
         val prepared = ReaderMarkup.prepare(null, markup, SafeWebView.RenderMode.HTML, false, false, emptyMap())
         assertEquals(urls, prepared.sources.urls)
         assertTrue(prepared.resources.isEmpty())
