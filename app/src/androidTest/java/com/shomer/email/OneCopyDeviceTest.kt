@@ -300,7 +300,7 @@ class OneCopyDeviceTest {
     private fun notice(): Notification? = ctx.getSystemService(NotificationManager::class.java)
         .activeNotifications.firstOrNull { it.tag == id }?.notification
 
-    /** What the launcher counts for its dot: notifications of this app that can be cleared. */
+    /** The actual active notification records; separate from the publisher's accumulated badge count. */
     private fun dot(): Int = ctx.getSystemService(NotificationManager::class.java)
         .activeNotifications.count { it.isClearable }
 
@@ -516,6 +516,13 @@ class OneCopyDeviceTest {
     @Test fun seeingTheInboxTakesTheNotificationAwayAndLaterMailNotifiesAgain() {
         val first = newMail()
         assertEquals(1, dot())
+        assertEquals(1, notice()?.number)
+        newMail()
+        waitFor("second arrival replaced the same notification") { notice()?.number == 2 }
+        newMail()
+        waitFor("third arrival kept one notification with the exact badge count") {
+            dot() == 1 && notice()?.number == 3 && notice()?.publicVersion?.number == 3
+        }
         icon()
         on(MessageListActivity::class.java)
         waitFor("the notification to go after opening by the icon") { notice() == null }
@@ -533,6 +540,7 @@ class OneCopyDeviceTest {
             notice()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
         assertEquals("it may sound", 0, checkNotNull(notice()).flags and Notification.FLAG_ONLY_ALERT_ONCE)
         assertEquals(1, dot())
+        assertEquals(1, notice()?.number)
         log.append("next mail: notified again, dot=${dot()}\n")
         icon()
         on(MessageListActivity::class.java)
