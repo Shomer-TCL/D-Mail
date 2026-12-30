@@ -193,7 +193,9 @@ class PendingMailNoticeTest {
         val extras = checkNotNull(active()).extras
         assertEquals("New mail", extras.getCharSequence(Notification.EXTRA_TITLE).toString())
         assertNull(extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
-        assertEquals("1 new arrival", extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("7 new arrivals", extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals(7, active()?.number)
+        assertEquals(7, active()?.publicVersion?.number)
     }
 
     @Test fun genuinelyNewArrivalsMayAlertButReconciledOrRepeatedBatchesStaySilent() {
