@@ -476,13 +476,16 @@ object Notifier {
             .setData(noticeUri("dismiss", account.id, state))
         val delete = PendingIntent.getBroadcast(context, 0, dismiss, PendingIntent.FLAG_IMMUTABLE)
         val count = state.count
+        // The launcher must receive the accumulated arrival count independent of preview privacy.
+        val badgeCount = count.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val text = context.resources.getQuantityString(R.plurals.new_messages,
-            count.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), count)
+            badgeCount, count)
         val showDetails = Settings.notifyShowHeader(context)
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(if (showDetails) account.email else context.getString(R.string.notify_channel_name))
             .setContentText(text)
+            .setNumber(badgeCount)
             .setOnlyAlertOnce(!alert)
             .setSilent(!alert)
             .setContentIntent(pi)
@@ -492,6 +495,7 @@ object Notifier {
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(context.getString(R.string.notify_channel_name))
                 .setContentText(text)
+                .setNumber(badgeCount)
                 .build())
 
         if (showDetails) {

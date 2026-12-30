@@ -51,15 +51,19 @@ class PendingMailNoticeTest {
         val first = notice()
         val firstDismiss = shadowOf(checkNotNull(active()?.deleteIntent)).savedIntent.data
         assertEquals("512 new arrivals", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals(512, active()?.number)
+        assertEquals(512, active()?.publicVersion?.number)
         assertTrue(accept(batch(10, 513, listOf(513))))
         assertFalse(accept(batch(10, 512, listOf(512)), initialTicket))
         assertEquals(513L, notice().count)
+        assertEquals(513, active()?.number)
         assertEquals((509L..513L).toList(), notice().previews)
         val secondDismiss = shadowOf(checkNotNull(active()?.deleteIntent)).savedIntent.data
         assertNotEquals(firstDismiss, secondDismiss)
         Notifier.acknowledge(ctx, account.id, first.epoch, first.deliveredThrough)
         assertEquals(1L, notice().count)
         assertEquals("1 new arrival", active()?.extras?.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals(1, active()?.number)
         val latest = notice()
         Notifier.acknowledge(ctx, account.id, latest.epoch, latest.deliveredThrough)
         assertNull(active())
@@ -152,15 +156,17 @@ class PendingMailNoticeTest {
         start()
         Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, true) }
         assertTrue(accept(batch(30, 0, emptyList())))
-        assertTrue(accept(batch(30, 1, listOf(1))))
+        assertTrue(accept(batch(30, 7, (1L..7L).toList())))
         assertNotNull(active())
         assertTrue(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.any {
-            it.contains("Message 1")
+            it.contains("Message 7")
         } == true)
+        assertEquals(7, active()?.number)
         Notifier.updatePolicy(ctx) { Settings.setNotifyShowHeader(ctx, false) }
         assertNotNull(active())
+        assertEquals(7, active()?.number)
         assertNull(active()?.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
-        assertEquals(1L, notice().count)
+        assertEquals(7L, notice().count)
     }
 
     @Test fun failedDiskCommitDoesNotAdvanceInMemoryCursorOrDropArrivals() {
@@ -183,7 +189,7 @@ class PendingMailNoticeTest {
         start()
         assertFalse(Settings.notifyShowHeader(ctx))
         assertTrue(accept(batch(30, 0, emptyList())))
-        assertTrue(accept(batch(30, 1, listOf(1))))
+        assertTrue(accept(batch(30, 7, (1L..7L).toList())))
         val extras = checkNotNull(active()).extras
         assertEquals("New mail", extras.getCharSequence(Notification.EXTRA_TITLE).toString())
         assertNull(extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES))
